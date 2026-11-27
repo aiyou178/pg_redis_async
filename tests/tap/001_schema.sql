@@ -1,0 +1,16 @@
+BEGIN;
+SELECT plan(12);
+SELECT has_extension('pg_redis_async', 'extension is installed');
+SELECT has_type('redis_async', 'receipt', 'exact receipts have a public SQL type');
+SELECT col_type_is('redis_async', 'outbox_active', 'seq', 'bigint', 'receipt sequence is bigint');
+SELECT is((SELECT relpersistence::text FROM pg_class WHERE oid='redis_async.outbox_active'::regclass), 'p', 'active outbox is WAL logged');
+SELECT is((SELECT relpersistence::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass), 'p', 'terminal receipts are WAL logged');
+SELECT is((SELECT desired FROM redis_async.database_control), 'paused', 'installation starts paused');
+SELECT is((SELECT count(*) FROM redis_async.target), 2::bigint, 'only explicitly configured targets exist');
+SELECT ok((SELECT bool_and(NOT enabled AND epoch=0) FROM redis_async.runtime), 'targets start disabled without a sender epoch');
+SELECT is((SELECT count(*) FROM redis_async.outbox_active), 0::bigint, 'installation has no active receipts');
+SELECT is((SELECT count(DISTINCT fence_key) FROM redis_async.stats()), 2::bigint, 'targets have independent fence identities');
+SELECT ok(NOT has_table_privilege('app','redis_async.outbox_active','SELECT'), 'application cannot read queue payloads');
+SELECT ok(NOT has_function_privilege('app','redis_async.configure_target(text,text,integer,integer,text,text,text,text)','EXECUTE'), 'application cannot administer targets');
+SELECT * FROM finish();
+ROLLBACK;

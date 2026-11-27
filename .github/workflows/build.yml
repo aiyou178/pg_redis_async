@@ -1,4 +1,4 @@
-name: Build and verify PostgreSQL 18
+name: Build and verify PostgreSQL 15–19
 
 on:
   workflow_call:
@@ -8,10 +8,12 @@ permissions:
 
 jobs:
   package-and-test:
-    name: PG18 / ${{ matrix.arch }}
+    name: PG${{ matrix.pg }} / ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
+        pg: [15, 16, 17, 18, 19]
+        arch: [amd64, arm64]
         include:
           - arch: amd64
             runner: ubuntu-24.04
@@ -22,8 +24,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
-      PG_CONFIG: /usr/lib/postgresql/18/bin/pg_config
-      PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/18/bin/pg_config
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
       CARGO_BUILD_JOBS: 2
       RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
       CC: clang-18
@@ -50,32 +52,37 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            postgresql-18 postgresql-client-18 postgresql-server-dev-18 \
+            postgresql-${{ matrix.pg }} postgresql-client-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
+            postgresql-${{ matrix.pg }}-pgtap \
             build-essential pkg-config clang-18 libclang-18-dev llvm-18-dev openssl
-          echo '/usr/lib/postgresql/18/bin' >> "$GITHUB_PATH"
+          echo '/usr/lib/postgresql/${{ matrix.pg }}/bin' >> "$GITHUB_PATH"
           "$PG_CONFIG" --version
+          python3 scripts/postgres.py "$PG_CONFIG"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
       - uses: astral-sh/setup-uv@v6
+        with:
+          cache-dependency-glob: '**/*.py'
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: pg18-${{ matrix.arch }}
+          shared-key: pg${{ matrix.pg }}-${{ matrix.arch }}
       - name: Check source
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --features pg${{ matrix.pg }} --all-targets -- -D warnings
           uvx --from ruff==0.14.6 ruff check tests scripts
           uvx --from ruff==0.14.6 ruff format --check tests scripts
+          python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Install cargo-pgrx
         run: cargo install cargo-pgrx --version 0.20.1 --locked
       - name: Generate target bundle and native package
         shell: bash
         run: |
-          cargo pgrx init --pg18 "$PG_CONFIG"
-          cargo pgrx package --bundle-generate --pg-config "$PG_CONFIG" --out-dir target/bundles --cargo=--locked
-          cargo pgrx package --bundle target/bundles/pgrx-0.20.1-pg18-*.tar.gz --out-dir target/package --cargo=--locked
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+          cargo pgrx package --no-default-features --features pg${{ matrix.pg }} --bundle-generate --pg-config "$PG_CONFIG" --out-dir target/bundles --cargo=--locked
+          cargo pgrx package --no-default-features --features pg${{ matrix.pg }} --bundle target/bundles/pgrx-0.20.1-pg${{ matrix.pg }}-*.tar.gz --out-dir target/package --cargo=--locked
           scripts/package.sh target/package dist
           # Check DEB installation paths and metadata without modifying the host.
           dpkg-deb --contents dist/*.deb
@@ -86,11 +93,11 @@ jobs:
           dpkg-deb --extract dist/*.deb target/deb-payload
           set -o pipefail
           uv run --script tests/integration.py --package target/deb-payload \
-            --redis-image redis:8.12.0-alpine 2>&1 | tee acceptance-pg18-${{ matrix.arch }}.log
+            --redis-image redis:8.12.0-alpine 2>&1 | tee acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
       - name: Upload packages and target bundle
         uses: actions/upload-artifact@v7
         with:
-          name: packages-pg18-${{ matrix.arch }}
+          name: packages-pg${{ matrix.pg }}-${{ matrix.arch }}
           if-no-files-found: error
           path: |
             dist/*
@@ -99,6 +106,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: acceptance-pg18-${{ matrix.arch }}
+          name: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}
           if-no-files-found: ignore
-          path: acceptance-pg18-${{ matrix.arch }}.log
+          path: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log

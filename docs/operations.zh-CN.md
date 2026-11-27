@@ -1,15 +1,15 @@
 # 操作与故障语义 · pg_redis_async 0.0.1
 
-在 PostgreSQL 18 的业务事务里记录刷新义务，由原生后台进程按目标投递 Redis。每张 `(target, seq)` 票独立确认；`seq` 不是提交顺序。网络故障不会拖住业务提交，但本地队列配额用尽会让入队事务失败。接口和故障模型见[设计规格](design/pg_redis_async.md)。
+在 PostgreSQL 15–19 的业务事务里记录刷新义务，由原生后台进程按目标投递 Redis。每张 `(target, seq)` 票独立确认；`seq` 不是提交顺序。网络故障不会拖住业务提交，但本地队列配额用尽会让入队事务失败。接口和故障模型见[设计规格](design/pg_redis_async.md)。
 
 ## 构建与安装
 
-使用 Rust ≥1.99.1、PostgreSQL ≥18.7（18.x）、`pgrx`/`cargo-pgrx` **0.20.1**、libclang 和 PG 服务端开发头文件。无需其他 PG 扩展。支持独立可写 Redis；本仓库的真实服务验收使用 Redis 8，有使用 JSON 的投影时目标必须提供 `JSON.SET`。不同架构需各自生成库或使用对应目标的 pgrx bundle。
+使用 Rust ≥1.99.1、PostgreSQL **15.10+ / 16.6+ / 17.2+ / 18.7+ / 19.x**、`pgrx`/`cargo-pgrx` **0.20.1**、libclang 和对应 major 的服务端开发头文件。运行不依赖其他 PG 扩展，SQL 测试使用 pgTAP。支持独立可写 Redis；有使用 JSON 的投影时目标必须提供 `JSON.SET`。每个 PG major / CPU 架构分别构建，不能混用动态库。以下以 PG18 为例：
 
 ```sh
-cargo install cargo-pgrx --version 0.20.0.1 --locked
+cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
-cargo pgrx package --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
 ```
 
 将包中的库和 extension 文件安装到该 PG 配置对应目录，保留现有 `shared_preload_libraries` 并加入 `pg_redis_async`，重启 PG。launcher 使用维护库 `postgres`，只向 `pg_redis_async.databases`（逗号分隔、最多 64 个非模板库名，默认空）派生 sender。`pg_redis_async.max_workers` 默认 4；为 launcher 再留一个 `max_worker_processes` slot。修改 allowlist 或 slot 配额后 reload。部署自己的凭据文件，配置 `pg_redis_async.credentials_file` 为绝对路径。先一次性创建 `CREATE ROLE redis_async_sender NOLOGIN;`，然后在每个选定数据库 `CREATE EXTENSION pg_redis_async;`。不把此角色授予应用；它需要该库 CONNECT，以及投影函数 EXECUTE、业务 schema USAGE 和相关表的最小 SELECT。不要让它继承特权、业务表所有权或绕过 RLS。

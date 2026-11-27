@@ -2,12 +2,8 @@
 # Run from an unpacked release archive, after reviewing its checksums.
 set -euo pipefail
 pg_config=${1:-pg_config}
-version=$("$pg_config" --version)
-if [[ ! $version =~ ^PostgreSQL\ 18\.([0-9]+) ]] || (( BASH_REMATCH[1] < 7 )); then
-  echo 'PostgreSQL 18.7 or newer within major 18 is required' >&2
-  exit 1
-fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python3 "$root/postgres.py" "$pg_config" --build "$root/BUILD.json" > /dev/null
 libdir=$("$pg_config" --pkglibdir)
 sharedir=$("$pg_config" --sharedir)
 install -d "$libdir" "$sharedir/extension"

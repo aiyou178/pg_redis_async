@@ -8,6 +8,7 @@
 import argparse
 import contextlib
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ import time
 from pathlib import Path
 
 import psycopg
+from database import contracts, installation
 from proxy import Relay
 
 
@@ -46,7 +48,7 @@ def rejected(match=None):
         raise AssertionError("expected PostgreSQL rejection")
 
 
-def run(package, image):
+def run(package, image, pgtap_sql=None, sql_only=False):
     root = Path(tempfile.mkdtemp(prefix="pgra-"))
     sock = root / "s"
     sock.mkdir()
@@ -55,18 +57,14 @@ def run(package, image):
     tls = root / "tls"
     tls.mkdir()
     pg = Path(cmd("pg_config", "--bindir"))
-    share = next(package.rglob("pg_redis_async.control")).parent.parent
-    lib = next(
-        p.parent
-        for p in package.rglob("pg_redis_async.*")
-        if p.suffix in (".dylib", ".so")
-    )
+    original_path = os.environ.get("PATH", "")
     tag = "pgra-" + secrets.token_hex(5)
     hosts = []
     relay = None
     started = False
     net = False
     passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
+    creds = root / "credentials.json"
 
     def pgctl(action):
         cmd(
@@ -91,6 +89,48 @@ def run(package, image):
         )
 
     try:
+        pg = installation(root, package)
+        os.environ["PATH"] = str(pg) + os.pathsep + original_path
+        cmd(
+            pg / "initdb",
+            "-D",
+            data,
+            "-A",
+            "trust",
+            "-U",
+            "postgres",
+            "--no-locale",
+            "-E",
+            "UTF8",
+        )
+
+        def literal(x):
+            return "'" + str(x).replace("'", "''") + "'"
+
+        with (data / "postgresql.conf").open("a") as conf:
+            for k, v in {
+                "listen_addresses": "",
+                "unix_socket_directories": sock,
+                "shared_preload_libraries": "pg_redis_async",
+                "pg_redis_async.credentials_file": creds,
+                "pg_redis_async.databases": "",
+                "max_prepared_transactions": "8",
+                "max_worker_processes": "8",
+                "log_min_messages": "warning",
+            }.items():
+                conf.write(f"\n{k} = {literal(v)}\n")
+        pgctl("start")
+        started = True
+        with connect("postgres") as c:
+            c.execute(
+                "CREATE ROLE redis_async_sender NOLOGIN; CREATE ROLE app LOGIN; CREATE ROLE stranger LOGIN; CREATE ROLE redis_async_reader NOLOGIN; CREATE ROLE fixture_monitor LOGIN IN ROLE pg_monitor"
+            )
+            c.execute("CREATE DATABASE contracts")
+            contracts(pg, sock, pgtap_sql)
+            c.execute("DROP DATABASE contracts")
+            if sql_only:
+                return
+            c.execute("CREATE DATABASE queue")
         cmd("docker", "network", "create", tag)
         net = True
         cmd(
@@ -149,7 +189,6 @@ def run(package, image):
         )
         (tls / "server.key").chmod(0o644)
         (tls / "ca.key").unlink()
-        creds = root / "credentials.json"
 
         def credentials(a, b):
             creds.write_text(
@@ -236,43 +275,6 @@ def run(package, image):
             != redis(1, "INFO", "server").split("run_id:")[1][:40]
         )
         relay = Relay(ports[1])
-        cmd(
-            pg / "initdb",
-            "-D",
-            data,
-            "-A",
-            "trust",
-            "-U",
-            "postgres",
-            "--no-locale",
-            "-E",
-            "UTF8",
-        )
-
-        def literal(x):
-            return "'" + str(x).replace("'", "''") + "'"
-
-        with (data / "postgresql.conf").open("a") as conf:
-            for k, v in {
-                "listen_addresses": "",
-                "unix_socket_directories": sock,
-                "shared_preload_libraries": "pg_redis_async",
-                "dynamic_library_path": f"{lib}:$libdir",
-                "extension_control_path": f"{share}:$system",
-                "pg_redis_async.credentials_file": creds,
-                "pg_redis_async.databases": "",
-                "max_prepared_transactions": "8",
-                "max_worker_processes": "8",
-                "log_min_messages": "warning",
-            }.items():
-                conf.write(f"\n{k} = {literal(v)}\n")
-        pgctl("start")
-        started = True
-        with connect("postgres") as c:
-            c.execute(
-                "CREATE ROLE redis_async_sender NOLOGIN; CREATE ROLE app LOGIN; CREATE ROLE stranger LOGIN; CREATE ROLE redis_async_reader NOLOGIN"
-            )
-            c.execute("CREATE DATABASE queue")
         c = connect()
 
         def q(sql, *p):
@@ -346,28 +348,6 @@ def run(package, image):
             "PASS inert installation, explicit targets, verified TLS/auth/select and exact wait",
             flush=True,
         )
-        with connect(user="app", auto=False) as tx:
-            n = enqueue(tx, "a", "never")
-            tx.execute("SAVEPOINT cut")
-            m = enqueue(tx, "b", "never")
-            tx.execute("ROLLBACK TO cut")
-            assert (
-                tx.execute(
-                    "SELECT cardinality(redis_async.transaction_receipts(ARRAY['a','b']))"
-                ).fetchone()[0]
-                == 1
-            )
-            assert status("a", n) == "unknown"
-            tx.rollback()
-            assert status("a", n) == status("b", m) == "unknown"
-            n = enqueue(tx, "a", "one")
-            tx.execute("SAVEPOINT outermost")
-            tx.execute("SAVEPOINT innermost")
-            m = enqueue(tx, "b", "one")
-            tx.execute("RELEASE innermost")
-            tx.execute("ROLLBACK TO outermost")
-            tx.commit()
-            assert wait("a", n) == "applied" and status("b", m) == "unknown"
         with connect(auto=False) as early:
             small = enqueue(early, "a", "one")
             big = enqueue(c, "a", "one")
@@ -389,28 +369,8 @@ def run(package, image):
                 ).fetchone()[0]
                 == "applied"
             )
-        with connect(user="stranger") as u:
-            with rejected("another role"):
-                u.execute(
-                    "SELECT * FROM redis_async.receipt_status(ARRAY[('a',%s)::redis_async.receipt])",
-                    [own],
-                )
-            with rejected():
-                u.execute("SELECT * FROM redis_async.outbox_active")
-        with connect(auto=False) as tx:
-            n = enqueue(tx, "a", "one")
-            with rejected("commit"):
-                tx.execute(
-                    "SELECT redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt])",
-                    [n],
-                )
-            tx.rollback()
-            enqueue(tx, "a", "one")
-            with rejected("PREPARE"):
-                tx.execute("PREPARE TRANSACTION 'test'")
-            tx.rollback()
         print(
-            "PASS rollback/savepoints, out-of-order commits, pooled ownership and PREPARE rejection",
+            "PASS out-of-order commits and pooled receipt waits",
             flush=True,
         )
         relay.online = False
@@ -527,10 +487,6 @@ def run(package, image):
         )
         with rejected():
             c.execute("DROP EXTENSION pg_redis_async")
-        with rejected():
-            c.execute("SELECT redis_async.configure_target('a','other.invalid')")
-        with rejected():
-            c.execute("SELECT redis_async.wait_synced('{}')")
         print("PASS persistent stop/restart and guarded lifecycle", flush=True)
         from boundaries import exercise
 
@@ -601,11 +557,20 @@ def run(package, image):
                 ["docker", "network", "rm", tag], check=False, stdout=subprocess.DEVNULL
             )
         shutil.rmtree(root)
+        os.environ["PATH"] = original_path
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--package", required=True, type=Path)
     ap.add_argument("--redis-image", default="redis:8-alpine")
+    ap.add_argument(
+        "--sql-only", action="store_true", help="Run pgTAP without Docker or Redis"
+    )
+    ap.add_argument(
+        "--pgtap-sql",
+        type=Path,
+        help="Built pgTAP SQL file when pgTAP is not installed in this PostgreSQL",
+    )
     args = ap.parse_args()
-    run(args.package.resolve(), args.redis_image)
+    run(args.package.resolve(), args.redis_image, args.pgtap_sql, args.sql_only)

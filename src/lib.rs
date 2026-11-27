@@ -105,7 +105,12 @@ fn db_oid() -> u32 {
     unsafe { pg_sys::MyDatabaseId.to_u32() }
 }
 fn proc_slot() -> i32 {
-    unsafe { pg_sys::MyProcNumber + 1 }
+    // PostgreSQL renamed the shared process index in PG17.
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    let index = unsafe { (*pg_sys::MyProc).pgprocno };
+    #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
+    let index = unsafe { pg_sys::MyProcNumber };
+    index + 1
 }
 #[derive(Default)]
 struct Changes {

@@ -22,7 +22,7 @@
 
 | 组件 | 要求 |
 | --- | --- |
-| PostgreSQL | **18.7+**，运行时与构建头文件均须为 18.x |
+| PostgreSQL | **15.10+、16.6+、17.2+、18.7+ 或 19.x**；构建和运行的 major 必须匹配 |
 | Rust / pgrx | 源码构建使用 **1.99.1 / 0.20.1** |
 | Redis | 独立可写 endpoint；验收使用 **8.12.0** |
 | 其他 PG 扩展 | 无 |
@@ -31,14 +31,14 @@
 
 ### 服务端软件包
 
-[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上构建 Linux **amd64/arm64** 的 PG18 DEB 和二进制压缩包，要求 glibc 2.39+。`v0.0.1` 发布后，可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载对应架构。发布前需标签流程验证通过。
+[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。`v0.0.1` 发布后，可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。下面以 PG18 为例。
 
 ```sh
 sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
 sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
 ```
 
-也可解压二进制包，在其目录执行 `sudo ./install.sh /path/to/pg_config`。安装器检查 PostgreSQL 18.7+，再复制库和 SQL 文件。包附构建信息与校验和。其他兼容环境可从源码构建。
+也可解压二进制包，在其目录执行 `sudo ./install.sh /path/to/pg_config`。安装器需要 Python 3，核对目标 PostgreSQL major、minor 基线和 CPU 架构后，再复制库和 SQL 文件。包附构建信息与校验和。其他兼容环境可从源码构建。
 
 ### 在 PostgreSQL 中启用
 
@@ -172,20 +172,23 @@ SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
 图片通过 Git LFS 保存。克隆后安装 Git LFS，运行 `git lfs install` 和
 `git lfs pull`，下载 Logo 原图与各尺寸导出。
 
-源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和 PostgreSQL 18.7+ 服务端头文件：
+源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和所选 PostgreSQL major 的服务端头文件。Cargo feature 从 `pg15`、`pg16`、`pg17`、`pg18`、`pg19` 中选择一个，默认 `pg18`。下面以 `PATH` 中的 PG18 为例：
 
 ```sh
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo pgrx package --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
+cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 ```
 
-夹具创建一次性 PG、两个 Redis 容器和受控网络代理，覆盖 worker 崩溃恢复与真实主备提升；不接收已有数据库的连接串。需要 Docker、OpenSSL 和 `uv`。[验收记录](docs/verification.md)区分实测结果与未测分支。
+夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
 
-[CI](.github/workflows/ci.yml) 验证 Linux 两种架构。标签必须匹配 Cargo 版本；`v0.0.1` 标签流程在同样验收通过后才发布包。见[发布说明](docs/releasing.md)。Logo 可用 `uv run --script scripts/render_logo.py` 重新导出。
+需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收记录](docs/verification.md)区分实测结果与未测分支。
+
+[CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，`v0.0.1` 标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
 
 Homebrew LLVM 构建可能需要 `CLANG_NO_DEFAULT_CONFIG=1`、`SDKROOT="$(xcrun --show-sdk-path)"` 和指向 LLVM `lib` 的 `LIBCLANG_PATH`。不同 PostgreSQL major/CPU 架构的动态库不可混用。
 

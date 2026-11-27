@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: packages-pg18-*
+          pattern: packages-pg*-*
           merge-multiple: true
           path: dist
       - name: Verify checksums

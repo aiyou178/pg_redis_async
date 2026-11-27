@@ -57,27 +57,9 @@ def exercise(
         1, "GET", "demo:private"
     )
     c.execute("ALTER TABLE demo.item DISABLE ROW LEVEL SECURITY")
-    c.execute("CREATE ROLE fixture_monitor LOGIN IN ROLE pg_monitor")
-    with connect(user="fixture_monitor") as m:
-        assert m.execute("SELECT count(*) FROM redis_async.stats()").fetchone()[0] == 2
-        assert (
-            m.execute("SELECT redis_async.database_stats()->>'state'").fetchone()[0]
-            == "active"
-        )
-        expect_error(
-            lambda: m.execute("SELECT logical_key FROM redis_async.outbox_active")
-        )
     assert q(
         "SELECT (redis_async.database_stats()#>>'{worker_clock,last_sweep_unix_ms}')::bigint > 0"
     )
-    with connect(auto=False) as tx:
-        tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        expect_error(
-            lambda: tx.execute(
-                "SELECT redis_async.wait_synced(ARRAY[('a',1)::redis_async.receipt])"
-            )
-        )
-        tx.rollback()
     assert quiescent(control("b", False)) == "quiescent"
     put("versioned", "source")
     old = q(
@@ -160,7 +142,6 @@ def exercise(
         c.execute(
             "SELECT redis_async.retire_target(%s,'invalid_configuration')", [target]
         )
-        expect_error(lambda target=target: control(target, True))
     # Admin cannot silently replace a registered function body; failure is local to those tickets.
     c.execute(
         'CREATE OR REPLACE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$SELECT \'{"noop":true,"operations":[]}\'::jsonb$$'

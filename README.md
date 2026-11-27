@@ -26,7 +26,7 @@ The extension does not broadcast to every configured target or run an applicatio
 
 | Component | Requirement |
 | --- | --- |
-| PostgreSQL | **18.7+**, runtime and build headers within major 18 |
+| PostgreSQL | **15.10+, 16.6+, 17.2+, 18.7+, or 19.x**; build and runtime major must match |
 | Rust / pgrx | **1.99.1 / 0.20.1** for source builds |
 | Redis | Standalone writable endpoint; **8.12.0** used in acceptance tests |
 | Other PG extensions | None |
@@ -36,9 +36,9 @@ minimums apply to the running server as well as the headers used by pgrx.
 
 ### Server packages
 
-The [release workflow](.github/workflows/release-packages.yml) prepares PG18 DEBs
-and binary archives with an installer for **Linux amd64 and arm64**, built on
-Ubuntu 24.04 (glibc 2.39+). Download the matching architecture from
+The [release workflow](.github/workflows/release-packages.yml) prepares separate
+DEBs and binary archives for **PostgreSQL 15–19 × Linux amd64/arm64**, built on
+Ubuntu 24.04 (glibc 2.39+). Download the matching PostgreSQL major and architecture from
 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) once
 `v0.0.1` has passed verification and is published.
 
@@ -48,7 +48,8 @@ sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
 ```
 
 For the binary archive, unpack it and run `sudo ./install.sh /path/to/pg_config`
-from its directory. The installer checks PostgreSQL 18.7+ and copies the library
+from its directory. The installer requires Python 3, checks the archive's PostgreSQL
+major and CPU against the host, validates the minor baseline, and copies the library
 and SQL files into that installation. Each asset includes build information and
 checksums. See [development](#development) to build for another compatible host.
 
@@ -225,28 +226,41 @@ Image assets use Git LFS. Install it and run `git lfs install` and `git lfs pull
 after cloning to download the logo master and exports.
 
 Use Rust **1.99.1**, `cargo-pgrx` **0.20.1**, matching Clang/libclang majors and
-PostgreSQL 18.7+ server headers:
+server headers for the chosen PostgreSQL major. Select exactly one Cargo feature:
+`pg15`, `pg16`, `pg17`, `pg18` or `pg19`; the default is `pg18`.
+For example, with PostgreSQL 18 on `PATH`:
 
 ```sh
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo pgrx package --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
+cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 ```
 
-The acceptance harness creates an isolated PG cluster, two Redis containers and
-a controllable network proxy. It also tests native worker crash recovery and
-physical standby promotion; it accepts no existing database connection string.
-Docker, OpenSSL and `uv` are required. The [verification report](docs/verification.md)
+The harness first runs [pgTAP SQL contracts](tests/tap) for registration, transactions,
+savepoints, permissions, exact receipts, quotas and control tokens. It uses Perl's
+standard `prove` runner and `psql`; pgTAP is a test dependency only. Install the
+matching `postgresql-<major>-pgtap` package, or pass `--pgtap-sql /path/to/pgtap.sql`
+from a pgTAP source build. `--sql-only` runs these contracts without Docker or Redis.
+
+Network faults, concurrent sessions, native worker crash recovery and physical
+standby promotion use two Redis containers and a controllable network proxy.
+The harness copies PostgreSQL into a private installation and creates disposable
+clusters; it accepts no existing database connection string and does not install
+files into the host PostgreSQL. Docker, OpenSSL, Perl, pgTAP and `uv` are required.
+The [verification report](docs/verification.md)
 distinguishes measured results from untested branches.
 
-[CI](.github/workflows/ci.yml) builds and tests both Linux architectures. Tagging
+[CI](.github/workflows/ci.yml) builds and tests all ten PostgreSQL/architecture
+combinations, including the extracted DEB payload. `scripts/package.sh` collects
+the staged pgrx files into a DEB, archive, build manifest and SHA-256 checksums.
+Full pgrx target bundles are uploaded with CI artifacts. Tagging
 `v0.0.1` runs the same checks before creating release assets; the tag must match
-Cargo's version. [Release instructions](docs/releasing.md) explain bundles,
-packages and checksums. Regenerate logo exports with
-`uv run --script scripts/render_logo.py`.
+Cargo's version. Each archive installer rejects a different PostgreSQL major or
+CPU architecture; PostgreSQL major upgrades require the matching new package.
 
 On Homebrew LLVM builds, pgrx may require `CLANG_NO_DEFAULT_CONFIG=1`,
 `SDKROOT="$(xcrun --show-sdk-path)"` and `LIBCLANG_PATH` pointing to LLVM's `lib`.

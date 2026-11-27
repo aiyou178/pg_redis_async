@@ -6,13 +6,13 @@
 
 本文只描述 PGRedisAsync 扩展本身的接口、持久化队列、后台投递、故障语义与验收边界。消费者项目的表、业务路由、缓存键和部署方式不属于本文，读者不需要了解任何特定消费者即可评审本规格。
 
-实现基于标准 PostgreSQL 18.7+ 和 `pgrx 0.20.1`。采用自有 logged outbox，逐票查证；同库可注册多个独立 Redis 目标，不依赖特定 PostgreSQL 镜像或附加队列插件。
+实现支持标准 PostgreSQL **15–19** 和 `pgrx 0.20.1`；各 major 基线为 **15.10 / 16.6 / 17.2 / 18.7 / 19.0**，优先使用当前 minor。PG15–17 基线位于已撤回的 ABI 破坏版本之后。每个 major / CPU 架构独立构建和打包，安装器拒绝不匹配的库。采用自有 logged outbox，逐票查证；同库可注册多个独立 Redis 目标，不依赖特定 PostgreSQL 镜像或附加队列插件。
 
 标记约定：**契约**是本版要求保持的外部语义；**建议默认值**需要实测调整；**待决定/验证**必须在实现或发布前闭环，不能据此宣称能力已具备。
 
 ## 1. 目的、边界与保证
 
-`pg_redis_async` 是面向 **PostgreSQL 18（基线 18.7+） / `pgrx 0.20.1`（Rust 1.99.1+）** 的通用扩展，不强依赖其他第三方队列扩展。业务事务把“某个逻辑对象需要刷新”写入同库的 logged outbox；PostgreSQL 原生后台进程在提交后读取最新已提交数据，向一个或多个显式配置、彼此独立的 Redis 目标投递，并保存每个目标的精确回执。业务进程无需另起 Python、Rust 服务或其他应用 worker。
+`pg_redis_async` 是面向 **PostgreSQL 15–19（各 major 基线见上） / `pgrx 0.20.1`（Rust 1.99.1+）** 的通用扩展，不强依赖其他第三方队列扩展。业务事务把“某个逻辑对象需要刷新”写入同库的 logged outbox；PostgreSQL 原生后台进程在提交后读取最新已提交数据，向一个或多个显式配置、彼此独立的 Redis 目标投递，并保存每个目标的精确回执。业务进程无需另起 Python、Rust 服务或其他应用 worker。
 
 ### 1.1 责任划分
 
@@ -59,7 +59,7 @@ V1 使用标准 PostgreSQL 的 logged 表和原生后台进程。`pgmq` 是可�
 
 **选型决定**：V1 **不依赖 `pgmq`（也不依赖 `pg_cron`/`wal2json`）**。本扩展的复杂度集中在单 sender 精确回执状态机、网络与 poison 重试隔离、共享内存唤醒、有界配额和 Redis 会话 fencing，这些均无法由 `pgmq` 代劳；而基础 logged 队列 SQL 本身很小。本版反而**吸收了 `pgmq`“活跃队列与终态归档分离”的核心优点**，将自建存储精简为极小的活跃表与窄行终态表，同时取消不必要的落盘处理租约、热索引和逐行墓碑表。
 
-**后续复用插件的准入门槛**：如果未来要把队列底座替换为其他 PostgreSQL 扩展，必须先做版本锁定与真实 PostgreSQL 18 验证，且同时满足：① 入队与业务 DML 同一 logged 事务，savepoint/回滚与本扩展一致；② 能保留并重放原 `(target, seq)`，支持 `pending/retry/dead/applied/retired` 的精确状态与单快照查票；③ 不把多目标调度、目标 backoff、投影版本和回执账本拆成无法原子协调的双写；④ 不引入单行通知/租约锁或无界归档扫描；⑤ 能在扩展升级、备份恢复、权限隔离和目标退休时维持本文契约。任何插件只满足“把消息存进 PG”而不满足精确回执、原票重放和故障语义，都不能作为 V1 的隐式依赖；重新评估必须更新 O4/O6 并新增对等验收矩阵。
+**后续复用插件的准入门槛**：如果未来要把队列底座替换为其他 PostgreSQL 扩展，必须先做版本锁定与所有受支持 PostgreSQL major 的真实验证，且同时满足：① 入队与业务 DML 同一 logged 事务，savepoint/回滚与本扩展一致；② 能保留并重放原 `(target, seq)`，支持 `pending/retry/dead/applied/retired` 的精确状态与单快照查票；③ 不把多目标调度、目标 backoff、投影版本和回执账本拆成无法原子协调的双写；④ 不引入单行通知/租约锁或无界归档扫描；⑤ 能在扩展升级、备份恢复、权限隔离和目标退休时维持本文契约。任何插件只满足“把消息存进 PG”而不满足精确回执、原票重放和故障语义，都不能作为 V1 的隐式依赖；重新评估必须更新 O4/O6 并新增对等验收矩阵。
 
 ### 2.2 持久化逻辑模型
 
@@ -509,7 +509,7 @@ SELECT redis_async.wait_synced(
 
 | 编号 | 0.0.1 已选方案 | 尚待验证或决定 |
 | --- | --- | --- |
-| O1 工具链 | PG 18.7、pgrx 0.20.1、Rust 1.99.1；Redis 客户端 1.8.0 + rustls；本机运行 Redis 8.12.0 | Linux amd64/arm64 的 DEB、跨目标 bundle 和将来的 SQL 升级；其他 Redis 版本须另行验证 |
+| O1 工具链 | PG15–19、pgrx 0.20.1、Rust 1.99.1；每个 major / amd64、arm64 单独构建、打包并验收；Redis 客户端 1.8.0 + rustls | 具体提交的十组矩阵结果以 CI 为准；将来的 SQL 升级、其他 Redis 版本和生产性能须另行验证 |
 | O2 生命周期 | 持久 SIGHUP allowlist、每库排他锁、超额时 5 秒轮换；持久停止意图 + 共享内存提示 | 部署预留 worker slots，实测大量库同时恢复时的延迟 |
 | O3 迟到写入 | 先提交递增 epoch，再在 Redis 安装，再按 generation 授予写权限；缺键拒写；不依赖 CLIENT KILL | 部署验证保留键 ACL、逐出策略和主机 fencing；断电回档需重建 |
 | O4 存储 | 活跃表、窄终态表、16 个配额桶；入队同时预留终态容量；锁竞争可能保守拒绝。清理后不推断历史 | 测 WAL、autovacuum、bloat 和长期离线后恢复吞吐，再决定是否时间分区 |
@@ -524,7 +524,7 @@ SELECT redis_async.wait_synced(
 
 ### 13.1 环境和判据
 
-使用**真实、一次性 PostgreSQL 18.7+（加载 `pgrx 0.20.1` 构建产物）和两台不同主机的独立 Redis A/B**，主机名、IP/服务身份、认证、DB 可区分。可使用隔离的测试节点/网络命名空间部署，但不能用同 Redis 上两个 DB 替代双主机基础场景；同主机多 DB 另作补充。固定并记录 PG、扩展、Rust/`pgrx` 和 Redis 版本/构建摘要，TLS/ACL、内存逐出策略、持久化设置及全部预算。所有服务、故障注入网络和键空间均为测试独占，禁止指向生产。
+使用**真实、一次性 PostgreSQL 15–19（每个 major / 架构加载对应 `pgrx 0.20.1` 构建产物）和两台不同主机的独立 Redis A/B**，主机名、IP/服务身份、认证、DB 可区分。可使用隔离的测试节点/网络命名空间部署，但不能用同 Redis 上两个 DB 替代双主机基础场景；同主机多 DB 另作补充。固定并记录 PG、扩展、Rust/`pgrx` 和 Redis 版本/构建摘要，TLS/ACL、内存逐出策略、持久化设置及全部预算。所有服务、故障注入网络和键空间均为测试独占，禁止指向生产。
 
 观测必须同时包含 SQL 源状态、outbox/精确回执和**直接读取两端 Redis 的值/删除/TTL**；仅看统计计数不合格。丢回复/迟到请求通过可控网络代理/网络故障层注入，Redis 仍为真实服务。用确定的同步点控制事务、Redis 执行与 PG ack，避免只靠 sleep/概率制造竞态。每项记录输入、故障点、具体票、时间线和判据。标注“不发生”时需观察到设定的调度/超时窗口，而非瞬间检查。
 
@@ -567,11 +567,13 @@ SELECT redis_async.wait_synced(
 
 分别测无扩展基线、单目标、双健康目标、B 故障、B 恢复、大死信队列和清理并发。报告业务提交开销、A/B 各自 p50/p95/p99 ack、目标/数据库公平调度最大延迟、积压增长、WAL/索引/bloat、内存/连接上限及恢复吞吐；逐项对应 §11 的预算调整。没有实测前不写“满足性能目标”。
 
+SQL 内可验证的注册、事务/savepoint、权限、配额、回执和控制 token 契约由 pgTAP 执行；由 Perl 标准 TAP runner 判定结果。网络与多进程故障、并发提交、崩溃恢复和物理提升继续使用真实服务夹具，不能用 SQL 状态注入替代。CI 对 PostgreSQL 15–19 × amd64/arm64 的十个组合分别运行这两部分。
+
 测试报告应列出每条 ID 的通过/失败/未执行、环境摘要、故障注入方法、日志/SQL/两端读值证据和未关闭问题。O1–O8 的验证及必要矩阵通过是发布条件。可重复执行的测试入口和当前实现参数见 [README](../../README.md)，实测记录见[验收记录](../verification.md)。
 
 ## 14. 参考资料
 
-- [pgrx v0.20.0.1 Release Notes](https://github.com/pgcentralfoundation/pgrx/releases/tag/v0.20.1) 与 [pgrx v0.20.0 Migration Guide](https://github.com/pgcentralfoundation/pgrx/blob/v0.20.1/v0.20.0-MIGRATION.md)：Rust 1.99.1+、PostgreSQL 18.7+、target bundle 跨平台打包及错误展开安全要求。
+- [pgrx v0.20.1 Release Notes](https://github.com/pgcentralfoundation/pgrx/releases/tag/v0.20.1) 与 [pgrx v0.20.0 Migration Guide](https://github.com/pgcentralfoundation/pgrx/blob/v0.20.1/v0.20.0-MIGRATION.md)：Rust 1.99.1+、PostgreSQL 15–19 feature、target bundle 跨平台打包及错误展开安全要求。
 - [pgmq v1.13.1 SQL 源码](https://github.com/pgmq/pgmq/blob/v1.13.1/pgmq-extension/sql/pgmq.sql)：上游版本的队列、归档、通知与权限实现，用于 §2.1 选型评估。
 - [PostgreSQL 18 Background Worker Processes](https://www.postgresql.org/docs/18/bgworker.html)：原生 launcher/dynamic worker 生命周期与 recovery start 条件；0.0.1 使用这些原生机制及其 pgrx 绑定。
 - [Redis pipelining](https://redis.io/docs/latest/develop/using-commands/pipelining/)：pipeline 是批量往返优化。
