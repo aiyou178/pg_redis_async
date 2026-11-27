@@ -43,4 +43,4 @@
 | A29 | 部分 | 活动期 DROP EXTENSION 被拒；停机、移出 allowlist、确认后可正常卸载；首版没有真实的升级来源版本。 |
 | A30 | 通过 | 并发观察 97 张票从 active 移入 terminal，不出现假 unknown；pg_dump/pg_restore 后没有旧票，新库为 paused，目标未启用。 |
 
-Linux amd64/arm64 构建及服务测试已写入 [CI](../.github/workflows/ci.yml)，本轮没有触发远端 CI。生产 ACL、CA 轮换、真实业务负载下的 p95/p99、WAL/bloat 和大规模恢复吞吐仍需单独验收。
+Linux amd64/arm64 构建及服务测试已写入 [CI](../.github/workflows/ci.yml)，对应提交的远端执行结果以 PR 的 GitHub Checks 为准。生产 ACL、CA 轮换、真实业务负载下的 p95/p99、WAL/bloat 和大规模恢复吞吐仍需单独验收。

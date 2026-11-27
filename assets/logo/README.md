@@ -9,7 +9,7 @@ is not an official PostgreSQL or Redis logo.
 - PNG exports: 16, 24, 32, 48, 64, 96, 128, 180, 192, 256, 512 and 1024 px.
 - [favicon.ico](favicon.ico): 16, 32, 48, 64 and 256 px.
 
-Blue `#1672B3`, coral `#EB454D`, water `#42C5EA`, navy `#081F35`.
+Blue `#1672B3`, coral `#E84150`, water `#42C5EA`, navy `#081F35`.
 Keep the tile proportions and padding; use the SVG or a PNG appropriate for the
 rendered size. The README uses the 512 px asset at 160 px.
 
