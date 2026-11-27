@@ -60,6 +60,40 @@ def exercise(
     assert q(
         "SELECT (redis_async.database_stats()#>>'{worker_clock,last_sweep_unix_ms}')::bigint > 0"
     )
+    # Exercise the native sender identity, including the PG15/16 connection
+    # bootstrap path. Consumer SQL must never recover its initial privileges.
+    c.execute("""CREATE FUNCTION demo.sender_identity(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+      SELECT jsonb_build_object('operations',jsonb_build_array(jsonb_build_object('kind','set','key','demo:identity','value',current_user||':'||session_user||':'||current_setting('session_authorization')||':'||current_setting('is_superuser'),'expiry',jsonb_build_object('kind','none'))))$$;
+      CREATE FUNCTION demo.escalate(k text,ctx jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$BEGIN
+        PERFORM set_config(k,'postgres',false);
+        RETURN '{"operations":[{"kind":"set","key":"demo:escalated","value":"unsafe","expiry":{"kind":"none"}}]}'::jsonb;
+      END$$;
+      SELECT redis_async.register_projector('identity','v1','demo.sender_identity(text,jsonb)');
+      SELECT redis_async.configure_projector_policy('identity',ARRAY['postgres']::regrole[],ARRAY['a'],ARRAY['demo:']);
+      SELECT redis_async.activate_projector('identity','v1');
+      SELECT redis_async.register_projector('escalation','v1','demo.escalate(text,jsonb)');
+      SELECT redis_async.configure_projector_policy('escalation',ARRAY['postgres']::regrole[],ARRAY['a'],ARRAY['demo:']);
+      SELECT redis_async.activate_projector('escalation','v1');""")
+    identity = q("SELECT (redis_async.enqueue('a','identity','check')).seq")
+    assert wait("a", identity) == "applied"
+    assert redis(0, "GET", "demo:identity") == (
+        "redis_async_sender:redis_async_sender:redis_async_sender:off"
+    )
+    for setting in ("role", "session_authorization"):
+        attempt = q("SELECT (redis_async.enqueue('a','escalation',%s)).seq", setting)
+        eventually(
+            lambda: q(
+                "SELECT event_attempts>0 FROM redis_async.outbox_active WHERE seq=%s",
+                attempt,
+            )
+        )
+        assert not redis(0, "GET", "demo:escalated")
+        assert quiescent(control("a", False)) == "quiescent"
+        q(
+            "SELECT redis_async.retire_receipts(ARRAY[('a',%s)::redis_async.receipt],'forbidden_role_change')",
+            attempt,
+        )
+        control("a", True)
     assert quiescent(control("b", False)) == "quiescent"
     put("versioned", "source")
     old = q(

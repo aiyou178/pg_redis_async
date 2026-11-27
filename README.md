@@ -81,6 +81,13 @@ The sender role needs database `CONNECT`, consumer schema `USAGE`, projection
 `EXECUTE`, and only the source `SELECT` privileges it needs. Keep it `NOLOGIN`,
 without superuser, RLS bypass or inherited privileged roles.
 
+PG15/16 initialize the native worker connection first, then immediately switch
+both session and effective identity to the NOLOGIN sender before running any
+projection. Every subsequent SQL transaction runs in a PostgreSQL security-restricted
+context that forbids switching back through role or session-authorization settings. PG17–19 use the native
+NOLOGIN connection flag. Real-worker acceptance checks identity and attempted
+privilege escalation on every supported major.
+
 ## Usage
 
 ### Configure an explicit target

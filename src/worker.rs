@@ -18,8 +18,52 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+#[cfg(any(feature = "pg15", feature = "pg16"))]
+thread_local! {
+    static RESTRICT_SENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(any(feature = "pg15", feature = "pg16"))]
+struct SenderRestriction {
+    user: pg_sys::Oid,
+    context: i32,
+}
+#[cfg(any(feature = "pg15", feature = "pg16"))]
+impl SenderRestriction {
+    fn enter() -> Option<Self> {
+        if !RESTRICT_SENDER.get() {
+            return None;
+        }
+        unsafe {
+            let mut saved = Self {
+                user: pg_sys::InvalidOid,
+                context: 0,
+            };
+            pg_sys::GetUserIdAndSecContext(&mut saved.user, &mut saved.context);
+            pg_sys::SetUserIdAndSecContext(
+                saved.user,
+                saved.context | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
+            );
+            Some(saved)
+        }
+    }
+}
+#[cfg(any(feature = "pg15", feature = "pg16"))]
+impl Drop for SenderRestriction {
+    fn drop(&mut self) {
+        // PG requires the original security context at transaction boundaries.
+        unsafe { pg_sys::SetUserIdAndSecContext(self.user, self.context) };
+    }
+}
+
 fn tx<R, F: FnOnce() -> R + UnwindSafe + RefUnwindSafe>(f: F) -> Option<R> {
-    pg_sys::PgTryBuilder::new(|| Some(BW::transaction(f)))
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    let call = || {
+        let _restriction = SenderRestriction::enter();
+        f()
+    };
+    #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
+    let call = f;
+    pg_sys::PgTryBuilder::new(|| Some(BW::transaction(call)))
         .catch_others(|_| {
             unsafe { pg_sys::AbortCurrentTransaction() };
             warn_limited(
@@ -270,12 +314,33 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     BW::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
     let id = unsafe { pg_sys::Oid::from_datum(arg, false) }.expect("database oid");
     let db = CString::new(BW::get_extra()).unwrap();
+    #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
+    {
+        unsafe {
+            pg_sys::BackgroundWorkerInitializeConnection(
+                db.as_ptr(),
+                c"redis_async_sender".as_ptr(),
+                pg_sys::BGWORKER_BYPASS_ROLELOGINCHECK,
+            );
+        }
+    }
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    {
+        // These majors cannot initialize a BGW connection as a NOLOGIN role.
+        // Complete connection setup without consumer SQL, then drop session and
+        // effective identity. Every subsequent SQL transaction forbids
+        // SET/RESET ROLE or SESSION AUTHORIZATION back to the bootstrap identity.
+        BW::connect_worker_to_spi(Some(db.to_str().unwrap()), None);
+        BW::transaction(|| {
+            Spi::run("SET SESSION AUTHORIZATION redis_async_sender")
+                .expect("restrict sender session");
+        });
+        RESTRICT_SENDER.set(true);
+    }
     unsafe {
-        pg_sys::BackgroundWorkerInitializeConnection(
-            db.as_ptr(),
-            c"redis_async_sender".as_ptr(),
-            pg_sys::BGWORKER_BYPASS_ROLELOGINCHECK,
-        );
+        #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
+        pg_sys::pqsignal(libc::SIGINT, Some(statement_cancel_handler));
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
         pg_sys::pqsignal_be(libc::SIGINT, Some(statement_cancel_handler));
     }
     if db_oid() != id.to_u32() || !listed(BW::get_extra()) {
@@ -561,5 +626,8 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
 // Install the native signal handler directly; Rust FFI error wrappers are not signal-safe.
 unsafe extern "C-unwind" {
     #[link_name = "StatementCancelHandler"]
-    fn statement_cancel_handler(sig: libc::c_int);
+    fn statement_cancel_handler(
+        sig: libc::c_int,
+        #[cfg(feature = "pg19")] info: *const pg_sys::pg_signal_info,
+    );
 }

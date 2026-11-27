@@ -2,6 +2,24 @@
 
 当前入口先运行 [pgTAP SQL 契约](../tests/tap)，再运行真实 Redis、多连接与进程故障用例。测试使用私有 PostgreSQL 安装，兼容 PG15–19。五种 major × amd64/arm64 的结果按具体提交查看 [CI](../.github/workflows/ci.yml)，不能把下方 PG18 历史记录外推到其他版本。
 
+## PG15–19 本机兼容验收 · 2026-11-27
+
+在 macOS arm64、Rust 1.99.1、pgrx/cargo-pgrx 0.20.1 上分别构建并加载对应 major 的产物。PG15、16、17、19 由官方源码构建，启用 PostgreSQL 原生断言；PG18 使用本机 Homebrew 安装。pgTAP 为 1.3.4，按各 major 分别生成测试 SQL，使用 Perl 标准 `prove` 执行。
+
+| PostgreSQL | release 构建 | Clippy `-D warnings` | pgTAP | 真实服务 |
+| --- | --- | --- | --- | --- |
+| 15.20 | 通过 | 通过 | 83 条通过 | 12 组通过 |
+| 16.16 | 通过 | 通过 | 83 条通过 | 12 组通过 |
+| 17.12 | 通过 | 通过 | 83 条通过 | 12 组通过 |
+| 18.7 | 通过 | 通过 | 83 条通过 | 12 组通过 |
+| 19.0 | 通过 | 通过 | 83 条通过 | 12 组通过 |
+
+各组均使用一次性 PostgreSQL、两个独立 Redis 8.12.0 主机和受控代理。除原有故障用例外，真实 sender 投影还验证了 `current_user`、`session_user`、session authorization GUC 均为 `redis_async_sender`，`is_superuser=off`；尝试把 role 或 session authorization 改成管理员时投影失败，Redis 无越权写入。PG15/16 的受限上下文按每笔 SQL 事务的作用域管理；原生断言构建中的正常投递、SQL 超时和被拒提权场景均通过。
+
+另已单独验证 PG18 的 `--sql-only` 入口，不启动 Docker/Redis；安装器的五组版本/major/架构兼容性检查，以及 Rust/Python 格式、actionlint、shellcheck 和文档链接检查通过。
+
+这些是本机 macOS arm64 的已执行结果。当前 Linux DEB/压缩包的十组合验收仍以对应提交的 GitHub Checks 为准；本机结果不代替 Linux 包或生产性能验收。
+
 ## PG18 历史本地验收 · 2026-11-27
 
 在 macOS 27.2.1 arm64 上，用 Rust 1.99.1、pgrx/cargo-pgrx 0.20.1 和标准 PostgreSQL 18.7 构建并重新验收了 `0.0.1` 优化版本。加载该包的真实服务测试 **12 组全部通过**。这是一次本地功能和故障验收，不是吞吐认证或 Linux 发布证明。

@@ -110,6 +110,7 @@ def run(package, image, pgtap_sql=None, sql_only=False):
         with (data / "postgresql.conf").open("a") as conf:
             for k, v in {
                 "listen_addresses": "",
+                "port": "5432",
                 "unix_socket_directories": sock,
                 "shared_preload_libraries": "pg_redis_async",
                 "pg_redis_async.credentials_file": creds,

@@ -61,6 +61,8 @@ launcher 连接维护库 `postgres`，只派生 allowlist 中的非模板数据�
 
 这些设置支持 reload；首次加载库需要重启。sender 角色只授予数据库 CONNECT、业务 schema USAGE、投影 EXECUTE 和所需表 SELECT。保持 NOLOGIN，不授予超级用户、RLS bypass 或继承特权角色。
 
+PG15/16 在完成原生 worker 连接初始化后，立即把会话和有效身份切换为 NOLOGIN sender，再执行投影；后续每笔 SQL 事务均使用 PostgreSQL security-restricted 上下文，禁止通过 role / session_authorization 配置切回初始化身份。PG17–19 使用原生 NOLOGIN 连接标志。真实 worker 验收会验证执行身份及角色提升被拒。
+
 ## 使用
 
 ### 配置明确的 Redis 目标

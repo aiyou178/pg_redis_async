@@ -14,6 +14,8 @@
 
 `pg_redis_async` 是面向 **PostgreSQL 15–19（各 major 基线见上） / `pgrx 0.20.1`（Rust 1.99.1+）** 的通用扩展，不强依赖其他第三方队列扩展。业务事务把“某个逻辑对象需要刷新”写入同库的 logged outbox；PostgreSQL 原生后台进程在提交后读取最新已提交数据，向一个或多个显式配置、彼此独立的 Redis 目标投递，并保存每个目标的精确回执。业务进程无需另起 Python、Rust 服务或其他应用 worker。
 
+PG15/16 的原生 BGW API 不提供 NOLOGIN 连接绕过标志：sender 只在连接初始化期间使用原生初始身份，随后立即执行会话身份降权；每笔后续 SQL 事务均使用 security-restricted 上下文，事务边界恢复原生上下文。任何投影或消费者 SQL 都在降权后执行；禁止通过 SET/RESET ROLE、SESSION AUTHORIZATION 恢复初始身份。PG17–19 使用原生 NOLOGIN 连接标志。所有 major 的真实服务用例均须验证 current_user、session_user、会话授权 GUC 和非超级用户状态，并尝试被禁止的提权。
+
 ### 1.1 责任划分
 
 | 扩展负责 | 消费者与运维负责 |
