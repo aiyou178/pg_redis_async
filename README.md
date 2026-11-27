@@ -221,6 +221,9 @@ after cleanup a ticket is `unknown`.
 
 ## Development
 
+Image assets use Git LFS. Install it and run `git lfs install` and `git lfs pull`
+after cloning to download the logo master and exports.
+
 Use Rust **1.99.1**, `cargo-pgrx` **0.20.1**, matching Clang/libclang majors and
 PostgreSQL 18.7+ server headers:
 

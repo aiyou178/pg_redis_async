@@ -21,6 +21,14 @@ cp "$package_dir$libdir/pg_redis_async.so" "$stage/$name/lib/"
 cp "$package_dir$sharedir/extension/pg_redis_async.control" \
    "$package_dir$sharedir/extension/pg_redis_async--${version}.sql" "$stage/$name/extension/"
 cp LICENSE CHANGELOG.md README.md README.zh-CN.md "$stage/$name/"
+python3 - <<'PY'
+from pathlib import Path
+for asset in Path("assets").rglob("*"):
+    if asset.is_file():
+        with asset.open("rb") as source:
+            if source.read(64).startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+                raise SystemExit(f"Unresolved Git LFS asset: {asset}; run git lfs pull")
+PY
 cp -R docs assets "$stage/$name/"
 cp scripts/install.sh "$stage/$name/"
 python3 - "$stage/$name/BUILD.json" <<'PY'

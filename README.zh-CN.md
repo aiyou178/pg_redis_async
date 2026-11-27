@@ -169,6 +169,9 @@ SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
 
 ## 开发与发布
 
+图片通过 Git LFS 保存。克隆后安装 Git LFS，运行 `git lfs install` 和
+`git lfs pull`，下载 Logo 原图与各尺寸导出。
+
 源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和 PostgreSQL 18.7+ 服务端头文件：
 
 ```sh

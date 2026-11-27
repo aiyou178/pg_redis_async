@@ -5,7 +5,7 @@
 - Initial PostgreSQL 18 extension: transactional logged outbox, exact per-target receipts,
   independent Redis delivery and fresh SQL projections.
 - Redis session fencing, bounded retries, dead-letter replay, quotas and lifecycle controls.
-- English and Chinese documentation, original vector logo and multi-size exports.
+- English and Chinese documentation, a custom logo and multi-size exports in Git LFS.
 - Native Linux amd64/arm64 CI, DEB payload acceptance and tag-triggered package releases.
 
 This is the first version. No upgrade path from a previously published version exists.

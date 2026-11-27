@@ -1,36 +1,31 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["cairosvg==2.8.2", "pillow==12.0.0"]
+# dependencies = ["pillow==12.0.0"]
 # ///
-"""Export the original SVG mark. No external fonts, image inputs or network assets."""
+"""Downsample the selected raster master without changing its artwork or alpha."""
 
-from io import BytesIO
 from pathlib import Path
 
-import cairosvg
 from PIL import Image
 
 root = Path(__file__).resolve().parents[1] / "assets" / "logo"
-source = (root / "pg-redis-async.svg").read_bytes()
+master = root / "pg-redis-async-master.png"
+if master.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+    raise SystemExit("Logo master is an LFS pointer; run git lfs pull first")
+
+source = Image.open(master).convert("RGBA")
 sizes = (16, 24, 32, 48, 64, 96, 128, 180, 192, 256, 512, 1024)
+if source.width != source.height or source.width < max(sizes):
+    raise SystemExit("Logo master must be square and at least 1024 px")
+
 for size in sizes:
-    cairosvg.svg2png(
-        bytestring=source,
-        output_width=size,
-        output_height=size,
-        write_to=str(root / f"pg-redis-async-{size}.png"),
+    source.resize((size, size), Image.Resampling.LANCZOS).save(
+        root / f"pg-redis-async-{size}.png", optimize=True
     )
-# ICO stores PNG-compressed, exact-size exports of the same vector source.
-icons = [
-    Image.open(
-        BytesIO(cairosvg.svg2png(bytestring=source, output_width=s, output_height=s))
-    )
-    for s in (16, 32, 48, 64, 256)
-]
-icons[-1].save(
+# Pillow embeds all requested icon sizes from the same RGBA master.
+source.save(
     root / "favicon.ico",
     format="ICO",
-    append_images=icons[:-1],
     sizes=[(s, s) for s in (16, 32, 48, 64, 256)],
 )

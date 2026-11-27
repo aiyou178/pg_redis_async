@@ -7,7 +7,9 @@ major 18 and uses Rust 1.99.1 / pgrx 0.20.1.
 ## CI and artifacts
 
 `ci.yml` runs on PRs targeting `main`, pushes to `main`, and manual dispatch.
-It calls `build.yml` for native amd64 and arm64 Ubuntu 24.04 runners. Each job:
+It calls `build.yml` for native amd64 and arm64 Ubuntu 24.04 runners. Checkout
+downloads Git LFS objects so release archives contain images rather than pointers.
+Each job:
 
 1. Checks Cargo/lockfile versions, and validates the tag when present.
 2. Installs PG18 plus matching LLVM 18 tools and checks Rust/Python sources.
