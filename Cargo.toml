@@ -1,0 +1,38 @@
+[package]
+name = "pg_redis_async"
+version = "0.0.1"
+edition = "2024"
+authors = ["PGRedisAsync maintainers"]
+license = "MIT"
+repository = "https://github.com/aiyou178/pg_redis_async"
+readme = "README.md"
+publish = false
+rust-version = "1.99.1"
+description = "Transactional PostgreSQL outbox for independent Redis targets"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg18"]
+pg18 = ["pgrx/pg18"]
+
+[dependencies]
+pgrx = "=0.20.1"
+redis = { version = "=1.8.0", default-features = false, features = ["tokio-comp"] }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+regex = "1"
+libc = "0.2"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+
+[package.metadata.deb]
+maintainer = "PGRedisAsync maintainers"
+depends = ["postgresql-18 (>= 18.7)", "libc6 (>= 2.39)"]

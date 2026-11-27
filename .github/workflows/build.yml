@@ -1,0 +1,102 @@
+name: Build and verify PostgreSQL 18
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-test:
+    name: PG18 / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            cpu: x86-64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cpu: generic
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PG_CONFIG: /usr/lib/postgresql/18/bin/pg_config
+      CARGO_BUILD_JOBS: 2
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+      CC: clang-18
+      CLANG: clang-18
+      AR: llvm-ar-18
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+      CLANG_NO_DEFAULT_CONFIG: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/version.py "${args[@]}"
+      - name: Install PostgreSQL and matching LLVM tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-18 postgresql-client-18 postgresql-server-dev-18 \
+            build-essential pkg-config clang-18 libclang-18-dev llvm-18-dev openssl
+          echo '/usr/lib/postgresql/18/bin' >> "$GITHUB_PATH"
+          "$PG_CONFIG" --version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v6
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pg18-${{ matrix.arch }}
+      - name: Check source
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          uvx --from ruff==0.14.6 ruff check tests scripts
+          uvx --from ruff==0.14.6 ruff format --check tests scripts
+      - name: Install cargo-pgrx
+        run: cargo install cargo-pgrx --version 0.20.1 --locked
+      - name: Generate target bundle and native package
+        shell: bash
+        run: |
+          cargo pgrx init --pg18 "$PG_CONFIG"
+          cargo pgrx package --bundle-generate --pg-config "$PG_CONFIG" --out-dir target/bundles --cargo=--locked
+          cargo pgrx package --bundle target/bundles/pgrx-0.20.1-pg18-*.tar.gz --out-dir target/package --cargo=--locked
+          scripts/package.sh target/package dist
+          # Check DEB installation paths and metadata without modifying the host.
+          dpkg-deb --contents dist/*.deb
+      - name: Test the DEB payload with disposable services
+        shell: bash
+        run: |
+          mkdir -p target/deb-payload
+          dpkg-deb --extract dist/*.deb target/deb-payload
+          set -o pipefail
+          uv run --script tests/integration.py --package target/deb-payload \
+            --redis-image redis:8.12.0-alpine 2>&1 | tee acceptance-pg18-${{ matrix.arch }}.log
+      - name: Upload packages and target bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-pg18-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/*
+            target/bundles/*.tar.gz
+      - name: Upload acceptance log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: acceptance-pg18-${{ matrix.arch }}
+          if-no-files-found: ignore
+          path: acceptance-pg18-${{ matrix.arch }}.log

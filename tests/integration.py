@@ -1,0 +1,611 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["psycopg[binary]>=3.2,<4"]
+# ///
+"""Real PostgreSQL + two disposable Redis hosts. No connection string or existing service accepted."""
+
+import argparse
+import contextlib
+import json
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import psycopg
+from proxy import Relay
+
+
+def cmd(*args, **kw):
+    try:
+        return subprocess.check_output([str(x) for x in args], text=True, **kw).strip()
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"{Path(args[0]).name} returned {e.returncode}") from None
+
+
+def until(f, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if result := f():
+            return result
+        time.sleep(0.03)
+    raise AssertionError(f"timed out: {f.__code__.co_firstlineno}")
+
+
+@contextlib.contextmanager
+def rejected(match=None):
+    try:
+        yield
+    except psycopg.Error as e:
+        if match:
+            assert match in str(e), e
+    else:
+        raise AssertionError("expected PostgreSQL rejection")
+
+
+def run(package, image):
+    root = Path(tempfile.mkdtemp(prefix="pgra-"))
+    sock = root / "s"
+    sock.mkdir()
+    data = root / "pg"
+    log = root / "postgres.log"
+    tls = root / "tls"
+    tls.mkdir()
+    pg = Path(cmd("pg_config", "--bindir"))
+    share = next(package.rglob("pg_redis_async.control")).parent.parent
+    lib = next(
+        p.parent
+        for p in package.rglob("pg_redis_async.*")
+        if p.suffix in (".dylib", ".so")
+    )
+    tag = "pgra-" + secrets.token_hex(5)
+    hosts = []
+    relay = None
+    started = False
+    net = False
+    passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
+
+    def pgctl(action):
+        cmd(
+            pg / "pg_ctl",
+            "-D",
+            data,
+            "-l",
+            log,
+            "-w",
+            action,
+            *(["-m", "fast"] if action in ("stop", "restart") else []),
+        )
+
+    def connect(db="queue", user="postgres", auto=True):
+        return psycopg.connect(
+            dbname=db,
+            user=user,
+            host=str(sock),
+            port=5432,
+            autocommit=auto,
+            connect_timeout=3,
+        )
+
+    try:
+        cmd("docker", "network", "create", tag)
+        net = True
+        cmd(
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=fixture-ca",
+            "-keyout",
+            tls / "ca.key",
+            "-out",
+            tls / "ca.crt",
+            stderr=subprocess.DEVNULL,
+        )
+        cmd(
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=cache-a.test",
+            "-keyout",
+            tls / "server.key",
+            "-out",
+            tls / "server.csr",
+            stderr=subprocess.DEVNULL,
+        )
+        (tls / "san").write_text(
+            "subjectAltName=DNS:cache-a.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"
+        )
+        cmd(
+            "openssl",
+            "x509",
+            "-req",
+            "-days",
+            "2",
+            "-in",
+            tls / "server.csr",
+            "-CA",
+            tls / "ca.crt",
+            "-CAkey",
+            tls / "ca.key",
+            "-CAcreateserial",
+            "-extfile",
+            tls / "san",
+            "-out",
+            tls / "server.crt",
+            stderr=subprocess.DEVNULL,
+        )
+        (tls / "server.key").chmod(0o644)
+        (tls / "ca.key").unlink()
+        creds = root / "credentials.json"
+
+        def credentials(a, b):
+            creds.write_text(
+                json.dumps(
+                    {
+                        "credentials": {
+                            "a": {"username": "default", "password": a},
+                            "b": {"username": "default", "password": b},
+                        },
+                        "cas": {"ca": (tls / "ca.crt").read_text()},
+                    }
+                )
+            )
+            creds.chmod(0o600)
+
+        credentials(*passwords)
+        ports = []
+        for i in range(2):
+            name = f"{tag}-{i}"
+            inner = 6380 if i == 0 else 6379
+            ssl = (
+                [
+                    "--tls-port",
+                    "6380",
+                    "--tls-cert-file",
+                    "/tls/server.crt",
+                    "--tls-key-file",
+                    "/tls/server.key",
+                    "--tls-ca-cert-file",
+                    "/tls/ca.crt",
+                    "--tls-auth-clients",
+                    "no",
+                ]
+                if i == 0
+                else []
+            )
+            cmd(
+                "docker",
+                "create",
+                "--name",
+                name,
+                "--network",
+                tag,
+                "--hostname",
+                f"cache-{i}",
+                "-p",
+                f"127.0.0.1::{inner}",
+                image,
+                "redis-server",
+                "--requirepass",
+                passwords[i],
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                *ssl,
+            )
+            hosts.append(name)
+            if i == 0:
+                cmd("docker", "cp", tls, f"{name}:/tls")
+            cmd("docker", "start", name)
+            ports.append(
+                int(cmd("docker", "port", name, f"{inner}/tcp").split(":")[-1])
+            )
+
+        def redis(i, *args, db=None):
+            return cmd(
+                "docker",
+                "exec",
+                "-e",
+                "REDISCLI_AUTH=" + passwords[i],
+                hosts[i],
+                "redis-cli",
+                "--raw",
+                "-n",
+                str(i + 2 if db is None else db),
+                *args,
+            )
+
+        for i in range(2):
+            until(lambda i=i: redis(i, "PING") == "PONG")
+        assert (
+            redis(0, "INFO", "server").split("run_id:")[1][:40]
+            != redis(1, "INFO", "server").split("run_id:")[1][:40]
+        )
+        relay = Relay(ports[1])
+        cmd(
+            pg / "initdb",
+            "-D",
+            data,
+            "-A",
+            "trust",
+            "-U",
+            "postgres",
+            "--no-locale",
+            "-E",
+            "UTF8",
+        )
+
+        def literal(x):
+            return "'" + str(x).replace("'", "''") + "'"
+
+        with (data / "postgresql.conf").open("a") as conf:
+            for k, v in {
+                "listen_addresses": "",
+                "unix_socket_directories": sock,
+                "shared_preload_libraries": "pg_redis_async",
+                "dynamic_library_path": f"{lib}:$libdir",
+                "extension_control_path": f"{share}:$system",
+                "pg_redis_async.credentials_file": creds,
+                "pg_redis_async.databases": "",
+                "max_prepared_transactions": "8",
+                "max_worker_processes": "8",
+                "log_min_messages": "warning",
+            }.items():
+                conf.write(f"\n{k} = {literal(v)}\n")
+        pgctl("start")
+        started = True
+        with connect("postgres") as c:
+            c.execute(
+                "CREATE ROLE redis_async_sender NOLOGIN; CREATE ROLE app LOGIN; CREATE ROLE stranger LOGIN; CREATE ROLE redis_async_reader NOLOGIN"
+            )
+            c.execute("CREATE DATABASE queue")
+        c = connect()
+
+        def q(sql, *p):
+            return c.execute(sql, p or None).fetchone()[0]
+
+        c.execute("CREATE EXTENSION pg_redis_async")
+        c.execute(
+            "SELECT redis_async.configure_target('a','localhost',%s,2,'verify_full','cache-a.test','ca','a')",
+            [ports[0]],
+        )
+        c.execute(
+            "SELECT redis_async.configure_target('b','127.0.0.1',%s,3,'disabled',NULL,NULL,'b')",
+            [relay.port],
+        )
+        c.execute(Path(__file__).with_name("consumer.sql").read_text())
+
+        def enqueue(conn, t, k):
+            return conn.execute(
+                "SELECT (redis_async.enqueue(%s,'item',%s)).seq", (t, k)
+            ).fetchone()[0]
+
+        def status(t, n):
+            return q(
+                "SELECT status FROM redis_async.receipt_status(ARRAY[ROW(%s,%s)::redis_async.receipt])",
+                t,
+                n,
+            )
+
+        def wait(t, n, ms=15000):
+            return q(
+                "SELECT (redis_async.wait_synced(ARRAY[ROW(%s,%s)::redis_async.receipt],%s)).outcome",
+                t,
+                n,
+                ms,
+            )
+
+        def configure_allow(names):
+            c.execute("ALTER SYSTEM SET pg_redis_async.databases = " + literal(names))
+            c.execute("SELECT pg_reload_conf()")
+
+        def control(t, on):
+            return q("SELECT redis_async.set_enabled(%s,%s)::text", t, on)
+
+        def quiescent(token, ms=5000):
+            return q(
+                "SELECT (redis_async.wait_quiescent(%s::redis_async.control_token,%s)).outcome",
+                token,
+                ms,
+            )
+
+        def put(k, v):
+            c.execute(
+                "INSERT INTO demo.item VALUES(%s,%s) ON CONFLICT (k) DO UPDATE SET v=excluded.v",
+                (k, v),
+            )
+
+        for i, t in enumerate("ab"):
+            fence = q("SELECT fence_key FROM redis_async.stats(%s)", t)
+            assert redis(i, "SET", fence, "0" * 20, "NX") == "OK"
+            control(t, True)
+        c.execute("SELECT redis_async.request_worker_start()")
+        put("one", "first")
+        a = enqueue(c, "a", "one")
+        assert wait("a", a, 50) == "timeout"
+        configure_allow("queue")
+        assert wait("a", a) == "applied"
+        assert redis(0, "GET", "demo:one") == "first" and not redis(
+            1, "GET", "demo:one"
+        )
+        print(
+            "PASS inert installation, explicit targets, verified TLS/auth/select and exact wait",
+            flush=True,
+        )
+        with connect(user="app", auto=False) as tx:
+            n = enqueue(tx, "a", "never")
+            tx.execute("SAVEPOINT cut")
+            m = enqueue(tx, "b", "never")
+            tx.execute("ROLLBACK TO cut")
+            assert (
+                tx.execute(
+                    "SELECT cardinality(redis_async.transaction_receipts(ARRAY['a','b']))"
+                ).fetchone()[0]
+                == 1
+            )
+            assert status("a", n) == "unknown"
+            tx.rollback()
+            assert status("a", n) == status("b", m) == "unknown"
+            n = enqueue(tx, "a", "one")
+            tx.execute("SAVEPOINT outermost")
+            tx.execute("SAVEPOINT innermost")
+            m = enqueue(tx, "b", "one")
+            tx.execute("RELEASE innermost")
+            tx.execute("ROLLBACK TO outermost")
+            tx.commit()
+            assert wait("a", n) == "applied" and status("b", m) == "unknown"
+        with connect(auto=False) as early:
+            small = enqueue(early, "a", "one")
+            big = enqueue(c, "a", "one")
+            assert (
+                small < big
+                and wait("a", big) == "applied"
+                and status("a", small) == "unknown"
+            )
+            early.commit()
+            assert wait("a", small) == "applied"
+        with connect(user="app", auto=False) as tx:
+            own = enqueue(tx, "a", "one")
+            tx.commit()
+        with connect(user="app") as other:
+            assert (
+                other.execute(
+                    "SELECT (redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt],5000)).outcome",
+                    [own],
+                ).fetchone()[0]
+                == "applied"
+            )
+        with connect(user="stranger") as u:
+            with rejected("another role"):
+                u.execute(
+                    "SELECT * FROM redis_async.receipt_status(ARRAY[('a',%s)::redis_async.receipt])",
+                    [own],
+                )
+            with rejected():
+                u.execute("SELECT * FROM redis_async.outbox_active")
+        with connect(auto=False) as tx:
+            n = enqueue(tx, "a", "one")
+            with rejected("commit"):
+                tx.execute(
+                    "SELECT redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt])",
+                    [n],
+                )
+            tx.rollback()
+            enqueue(tx, "a", "one")
+            with rejected("PREPARE"):
+                tx.execute("PREPARE TRANSACTION 'test'")
+            tx.rollback()
+        print(
+            "PASS rollback/savepoints, out-of-order commits, pooled ownership and PREPARE rejection",
+            flush=True,
+        )
+        relay.online = False
+        put("one", "partition")
+        b = enqueue(c, "b", "one")
+        a = enqueue(c, "a", "one")
+        assert wait("a", a) == "applied" and wait("b", b, 100) == "timeout"
+        combined = q(
+            "SELECT to_jsonb(r) FROM redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt,('b',%s)::redis_async.receipt],20) r",
+            a,
+            b,
+        )
+        assert combined["outcome"] == "timeout" and {
+            x["target"]: x["status"] for x in combined["items"]
+        } == {"a": "applied", "b": "pending"}
+        with connect() as bounded:
+            bounded.execute("SET statement_timeout='80ms'")
+            with rejected("statement timeout"):
+                bounded.execute(
+                    "SELECT redis_async.wait_synced(ARRAY[('b',%s)::redis_async.receipt],30000)",
+                    [b],
+                )
+        assert redis(0, "GET", "demo:one") == "partition"
+        assert (
+            q("SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s", b)
+            == 0
+        )
+        relay.online = True
+        assert wait("b", b) == "applied" and redis(1, "GET", "demo:one") == "partition"
+        for fault in ["lost_reply", "late_write"]:
+            put("one", "old")
+            relay.fault(fault)
+            old = enqueue(c, "b", "one")
+            assert relay.hit.wait(10)
+            assert status("b", old) == "pending"
+            put("one", fault)
+            new = enqueue(c, "b", "one")
+            assert wait("b", new) == "applied"
+            relay.release.set()
+            assert wait("b", old) == "applied"
+            assert redis(1, "GET", "demo:one") == fault
+        redis(1, "SCRIPT", "FLUSH")
+        assert wait("b", enqueue(c, "b", "one")) == "applied"
+        token = control("b", False)
+        assert quiescent(token) == "quiescent"
+        held = enqueue(c, "b", "one")
+        assert wait("b", held, 100) == "timeout"
+        control("b", True)
+        assert quiescent(token) == "superseded" and wait("b", held) == "applied"
+        print(
+            "PASS target outage and idle recovery, lost replies, late writes, NOSCRIPT, pause/fence",
+            flush=True,
+        )
+        # Use the real queue clock, accelerating only the poison backoff for this test.
+        bad = enqueue(c, "b", "invalid")
+
+        def poisoned():
+            c.execute(
+                "UPDATE redis_async.outbox_active SET next_attempt_at='-infinity' WHERE seq=%s AND state='retry'",
+                [bad],
+            )
+            return status("b", bad) == "dead"
+
+        until(poisoned)
+        assert wait("b", bad) == "terminal"
+        put("invalid", "repaired")
+        c.execute("SELECT redis_async.replay_dead_letter('b',1)")
+        assert wait("b", bad) == "applied"
+        control("b", False)
+        t = control("b", False)
+        assert quiescent(t) == "quiescent"
+        hold = enqueue(c, "b", "retire")
+        assert (
+            q(
+                "SELECT redis_async.retire_receipts(ARRAY[('b',%s)::redis_async.receipt],'operator_cancelled')",
+                hold,
+            )
+            == 1
+        )
+        assert status("b", hold) == "retired"
+        c.execute(
+            "UPDATE redis_async.receipt_terminal SET terminal_at=now()-interval '8 days' WHERE seq=%s",
+            [hold],
+        )
+        until(lambda: status("b", hold) == "unknown")
+        control("b", True)
+        aepoch = q("SELECT epoch FROM redis_async.stats('a')")
+        credentials(passwords[0], "wrong-fixture-password")
+        c.execute("SELECT redis_async.reload_credentials()")
+        until(lambda: q("SELECT error_code='auth' FROM redis_async.stats('b')"))
+        assert q("SELECT epoch FROM redis_async.stats('a')") == aepoch
+        credentials(*passwords)
+        c.execute("SELECT redis_async.reload_credentials()")
+        b = enqueue(c, "b", "one")
+        assert wait("b", b) == "applied"
+        print(
+            "PASS poison/replay, retirement/expiry and targeted credential reload",
+            flush=True,
+        )
+        stop = q("SELECT redis_async.request_worker_stop()::text")
+        assert (
+            q("SELECT (redis_async.wait_worker_stopped(%s,5000)).outcome", stop)
+            == "stopped"
+        )
+        put("one", "after restart")
+        n = enqueue(c, "a", "one")
+        c.close()
+        pgctl("restart")
+        c = connect()
+        assert wait("a", n, 700) == "timeout"
+        c.execute("SELECT redis_async.request_worker_start()")
+        assert (
+            wait("a", n) == "applied" and redis(0, "GET", "demo:one") == "after restart"
+        )
+        with rejected():
+            c.execute("DROP EXTENSION pg_redis_async")
+        with rejected():
+            c.execute("SELECT redis_async.configure_target('a','other.invalid')")
+        with rejected():
+            c.execute("SELECT redis_async.wait_synced('{}')")
+        print("PASS persistent stop/restart and guarded lifecycle", flush=True)
+        from boundaries import exercise
+
+        exercise(
+            c,
+            connect,
+            enqueue,
+            wait,
+            status,
+            redis,
+            relay,
+            control,
+            quiescent,
+            put,
+            q,
+            ports,
+        )
+        from identities import identities
+
+        identities(
+            c, connect, enqueue, wait, status, redis, relay, control, quiescent, put, q
+        )
+        from cases import extra
+
+        extra(
+            c,
+            connect,
+            enqueue,
+            wait,
+            status,
+            redis,
+            relay,
+            control,
+            quiescent,
+            put,
+            q,
+            configure_allow,
+            pgctl,
+        )
+        c.close()
+    except BaseException:
+        for h in hosts:
+            subprocess.run(["docker", "logs", "--tail", "5", h], check=False)
+        if log.exists():
+            print(
+                "\n".join(log.read_text(errors="replace").splitlines()[-30:]),
+                flush=True,
+            )
+        raise
+    finally:
+        if started:
+            subprocess.run(
+                [pg / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if relay:
+            relay.close()
+        if hosts:
+            subprocess.run(
+                ["docker", "rm", "-f", "-v", *hosts],
+                check=False,
+                stdout=subprocess.DEVNULL,
+            )
+        if net:
+            subprocess.run(
+                ["docker", "network", "rm", tag], check=False, stdout=subprocess.DEVNULL
+            )
+        shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--package", required=True, type=Path)
+    ap.add_argument("--redis-image", default="redis:8-alpine")
+    args = ap.parse_args()
+    run(args.package.resolve(), args.redis_image)

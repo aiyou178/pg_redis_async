@@ -1,0 +1,7 @@
+comment = 'Transactional PostgreSQL delivery to independent Redis targets'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_redis_async'
+schema = 'redis_async'
+relocatable = false
+superuser = true
+trusted = false

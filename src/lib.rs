@@ -1,0 +1,234 @@
+use pgrx::bgworkers::BackgroundWorkerBuilder;
+use pgrx::prelude::*;
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PgLwLock};
+use std::{
+    cell::RefCell,
+    ffi::CString,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+mod delivery;
+mod plan;
+mod utility;
+mod worker;
+pgrx::pg_module_magic!(name, version);
+pgrx::extension_sql_file!("../sql/storage.sql", name = "storage", bootstrap);
+pgrx::extension_sql_file!("../sql/api.sql", name = "api", requires = ["storage"]);
+pgrx::extension_sql_file!("../sql/sender.sql", name = "sender", requires = ["api"]);
+pgrx::extension_sql_file!("../sql/grants.sql", name = "grants", finalize);
+
+static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static SECRETS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static WORKERS: GucSetting<i32> = GucSetting::<i32>::new(4);
+static PRELOADED: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    db: u32,
+    proc_slot: i32,
+    stopped: bool,
+    change: u64,
+    flying: u32,
+    requested_us: i64,
+    started_us: i64,
+    sweep_us: i64,
+}
+#[derive(Clone, Copy)]
+struct Registry {
+    launcher: i32,
+    slots: [Slot; 64],
+}
+unsafe impl pgrx::PGRXSharedMemory for Registry {}
+static REG: PgLwLock<Registry> = unsafe { PgLwLock::new(c"pg_redis_async.registry") };
+
+#[pg_guard]
+#[allow(non_snake_case)]
+pub extern "C-unwind" fn _PG_init() {
+    if !unsafe { pg_sys::process_shared_preload_libraries_in_progress } {
+        return;
+    }
+    PRELOADED.store(true, Ordering::Relaxed);
+    unsafe {
+        utility::init();
+    }
+    GucRegistry::define_string_guc(
+        c"pg_redis_async.databases",
+        c"Comma-separated database allowlist (up to 64).",
+        c"Empty disables discovery.",
+        &DATABASES,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"pg_redis_async.credentials_file",
+        c"Absolute path to private credential JSON.",
+        c"Opened by sender only.",
+        &SECRETS,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_redis_async.max_workers",
+        c"Maximum simultaneous database senders.",
+        c"The launcher uses one extra slot.",
+        &WORKERS,
+        1,
+        32,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    pgrx::pg_shmem_init!(
+        REG = Registry {
+            launcher: 0,
+            slots: [Slot::default(); 64]
+        }
+    );
+    BackgroundWorkerBuilder::new("pg_redis_async launcher")
+        .set_library("pg_redis_async")
+        .set_function("redis_async_launcher")
+        .enable_spi_access()
+        .set_restart_time(Some(Duration::from_secs(1)))
+        .load();
+}
+
+// A PGPROC latch lives in a fixed shared array until postmaster exit. A recycled
+// slot at worst receives a harmless hint; no pointer to backend-private data escapes.
+fn wake(slot: i32) {
+    if slot > 0 {
+        unsafe {
+            let p = (*pg_sys::ProcGlobal).allProcs.add((slot - 1) as usize);
+            pg_sys::SetLatch(&raw mut (*p).procLatch);
+        }
+    }
+}
+fn db_oid() -> u32 {
+    unsafe { pg_sys::MyDatabaseId.to_u32() }
+}
+fn proc_slot() -> i32 {
+    unsafe { pg_sys::MyProcNumber + 1 }
+}
+#[derive(Default)]
+struct Changes {
+    registered: bool,
+    rows: Vec<(u32, String, i64)>,
+}
+thread_local! {static TX: RefCell<Changes> = RefCell::new(Changes::default());}
+#[pg_guard]
+unsafe extern "C-unwind" fn at_sub(
+    event: pg_sys::SubXactEvent::Type,
+    child: u32,
+    parent: u32,
+    _arg: *mut libc::c_void,
+) {
+    use pg_sys::SubXactEvent::*;
+    TX.with_borrow_mut(|s| match event {
+        SUBXACT_EVENT_ABORT_SUB => s.rows.retain(|x| x.0 != child),
+        SUBXACT_EVENT_COMMIT_SUB => {
+            for x in &mut s.rows {
+                if x.0 == child {
+                    x.0 = parent;
+                }
+            }
+        }
+        _ => (),
+    });
+}
+#[pg_guard]
+unsafe extern "C-unwind" fn at_xact(event: pg_sys::XactEvent::Type, _arg: *mut libc::c_void) {
+    use pg_sys::XactEvent::*;
+    TX.with_borrow_mut(|s| match event {
+        XACT_EVENT_PRE_PREPARE if !s.rows.is_empty() => {
+            error!("pg_redis_async does not support PREPARE with surviving changes")
+        }
+        XACT_EVENT_COMMIT | XACT_EVENT_ABORT | XACT_EVENT_PREPARE => {
+            if event == XACT_EVENT_COMMIT && !s.rows.is_empty() {
+                let restart = s.rows.iter().any(|r| r.1 == "@start");
+                if restart {
+                    let mut g = REG.exclusive();
+                    if let Some(x) = g.slots.iter_mut().find(|x| x.db == db_oid()) {
+                        x.stopped = false;
+                        x.change = x.change.wrapping_add(1);
+                    }
+                    wake(g.launcher);
+                }
+                let g = REG.share();
+                if let Some(x) = g.slots.iter().find(|x| x.db == db_oid()) {
+                    wake(x.proc_slot);
+                }
+            }
+            s.rows.clear();
+        }
+        _ => (),
+    });
+}
+#[pg_extern(sql = false)]
+fn track(target: &str, seq: i64) {
+    if !PRELOADED.load(Ordering::Relaxed) {
+        error!("add pg_redis_async to shared_preload_libraries and restart PostgreSQL");
+    }
+    TX.with_borrow_mut(|s| {
+        if !s.registered {
+            unsafe {
+                pg_sys::RegisterXactCallback(Some(at_xact), std::ptr::null_mut());
+                pg_sys::RegisterSubXactCallback(Some(at_sub), std::ptr::null_mut());
+            }
+            s.registered = true;
+        }
+        if s.rows.len() >= 65536 {
+            error!("transaction receipt limit exceeded");
+        }
+        s.rows.push((
+            unsafe { pg_sys::GetCurrentSubTransactionId() },
+            target.into(),
+            seq,
+        ));
+    });
+}
+#[pg_extern(sql = false)]
+fn local_tickets() -> pgrx::JsonB {
+    pgrx::JsonB(TX.with_borrow(|s| {
+        s.rows
+            .iter()
+            .map(|(_, t, n)| serde_json::json!({"target":t,"seq":n}))
+            .collect()
+    }))
+}
+#[pg_extern(sql = false)]
+fn compile_script(source: &str) -> pgrx::JsonB {
+    pgrx::JsonB(
+        serde_json::to_value(
+            plan::script(source).unwrap_or_else(|_| error!("invalid registered script template")),
+        )
+        .unwrap(),
+    )
+}
+#[pg_extern(sql = false)]
+fn in_flight(slot: i32) -> bool {
+    PRELOADED.load(Ordering::Relaxed)
+        && (0..16).contains(&slot)
+        && REG
+            .share()
+            .slots
+            .iter()
+            .any(|s| s.db == db_oid() && s.flying & (1 << slot) != 0)
+}
+
+#[pg_extern(sql = false)]
+fn monotonic_ms() -> i64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
+}
+#[pg_extern(sql = false)]
+fn worker_clock() -> pgrx::JsonB {
+    if PRELOADED.load(Ordering::Relaxed)
+        && let Some(s) = REG.share().slots.iter().find(|s| s.db == db_oid()).copied()
+    {
+        return pgrx::JsonB(
+            serde_json::json!({"last_sweep_unix_ms":(s.sweep_us>0).then_some(s.sweep_us/1000+946684800000),"spawn_latency_ms":(s.started_us>=s.requested_us && s.requested_us>0).then_some((s.started_us-s.requested_us)/1000)}),
+        );
+    }
+    pgrx::JsonB(serde_json::Value::Null)
+}
