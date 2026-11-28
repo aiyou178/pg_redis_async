@@ -106,7 +106,7 @@ V1 使用标准 PostgreSQL 的 logged 表和原生后台进程。`pgmq` 是可�
 
 每目标使用 bb8 0.9.1 管理独立连接池、认证状态、DB、TLS 会话、pipeline、deadline 与 backoff。不得跨目标共用 SELECT 过的 socket。不同目标可指向不同主机，或同主机不同 DB；禁止把同一物理 keyspace 的别名当独立目标并发写入。扩展只能校验配置中的明显重复，DNS 别名/代理后的实际重叠由运维确认。
 
-Redis 版本兼容范围随 redis-rs 1.8.0 客户端，扩展不设置最低服务器版本门槛。使用者必须核对实际 server 的命令、模块及 ACL；客户端能连接不代表投影所需命令存在。握手验证 AUTH（配置时）、SELECT、CONFIG GET maxmemory-policy、EVAL fence 与 SCRIPT LOAD，借用时校验持久 fence；投影声明的 required_capabilities 用 COMMAND INFO 检查。按计划使用 SET/DEL/PEXPIREAT/PERSIST/JSON.SET 等命令。8.12.0 仅为已验收的 Redis 版本，不是最低要求。客户端上游的 Cluster/Sentinel 能力不代表本扩展提供相应发现或路由。
+Redis 版本兼容范围随 redis-rs 1.8.0 客户端，扩展不设置最低服务器版本门槛。使用者必须核对实际 server 的命令、模块及 ACL；客户端能连接不代表投影所需命令存在。握手验证 AUTH（配置时）、SELECT、CONFIG GET maxmemory-policy、EVAL fence 与 SCRIPT LOAD，借用时校验持久 fence；投影声明的 required_capabilities 用 COMMAND INFO 检查。按计划使用 SET/DEL/PEXPIREAT/PERSIST/JSON.SET 等命令。8.12.0 仅为测试镜像示例，不是最低要求。客户端上游的 Cluster/Sentinel 能力不代表本扩展提供相应发现或路由。
 
 ### 3.2 配置修改、暂停与轮换
 

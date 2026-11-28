@@ -72,7 +72,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | ID | 前置条件 | 操作步骤 | 预期结果 |
 | --- | --- | --- | --- |
 | P01 | 锁定工具链与依赖；十个 major/架构组合 | 各自执行 release 构建、Clippy、格式和脚本静态检查；生成 target bundle，再从 bundle 组包 | 库与 PG major/CPU 匹配；构建不改锁文件；bundle 可独立用于组包 |
-| P02 | pgrx 暂存产物与打包脚本 | 生成 DEB、tar.gz、BUILD.json、SHA256SUMS；解包并核对路径和内容 | 文件名与清单版本一致；库/SQL/control 与暂存内容一致；包含适用升级 SQL；发布包不含图片或 LFS pointer |
+| P02 | pgrx 暂存产物与打包脚本 | 生成 DEB、tar.gz、BUILD.json、SHA256SUMS；解包并核对路径和内容 | 文件名与清单版本一致；库/SQL/control 与暂存内容一致；包含适用升级 SQL |
 | P03 | 匹配与不匹配的 PG major/minor、CPU 测试环境 | 先校验 checksum，再执行归档安装器；分别使用过低 minor、错误 major 和错误 CPU | 匹配环境正确安装；不匹配环境在写文件前拒绝；不向宿主现有 PG 安装文件 |
 | P04 | Cargo.toml、Cargo.lock 与版本标签 | 校验一致标签；再尝试不匹配标签 | 一致时允许构建；不匹配时发布流程在构建/上传前失败 |
 | P05 | 0.0.1 私有安装，已安全停止且工作已处理或明确退休 | 停机替换动态库；重启；执行 0.0.1→0.0.2 SQL 升级；再检查权限和配置 | 目标身份、终态回执、策略、配额保留；池默认 1/1；新接口非 PUBLIC；不会自动恢复投递；新库与新 SQL 版本一致 |

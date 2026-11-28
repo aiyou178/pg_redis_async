@@ -29,7 +29,7 @@
 | Redis | 版本范围随 redis-rs 客户端；配置独立可写 endpoint |
 | 其他 PG 扩展 | 无 |
 
-扩展不硬编码 Redis 最低版本，版本兼容范围随 [redis-rs](https://docs.rs/redis/1.8.0/redis/)。使用者须自行核对实际目标支持所需命令、模块和 ACL；`JSON.SET` 仅在使用它的计划中必需。**8.12.0** 是验收版本，不是版本下限；当前不做 Cluster/Sentinel 拓扑发现。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
+扩展不硬编码 Redis 最低版本，版本兼容范围随 [redis-rs](https://docs.rs/redis/1.8.0/redis/)。使用者须自行核对实际目标支持所需命令、模块和 ACL；`JSON.SET` 仅在使用它的计划中必需。**8.12.0** 是测试镜像示例，不是版本下限；当前不做 Cluster/Sentinel 拓扑发现。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
 
 ### 服务端软件包
 

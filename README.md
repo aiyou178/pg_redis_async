@@ -38,7 +38,7 @@ The extension does not broadcast to every configured target or run an applicatio
 There is no hardcoded Redis server version gate. Server-version compatibility follows
 [redis-rs](https://docs.rs/redis/1.8.0/redis/); validate every command, module and ACL
 needed by the extension and your projections against the actual target server.
-`JSON.SET` is needed only by plans using it. Redis **8.12.0** is test evidence,
+`JSON.SET` is needed only by plans using it. Redis **8.12.0** is the example fixture version,
 not a minimum version. Cluster/Sentinel topology discovery is not implemented. PostgreSQL minor
 minimums apply to the running server as well as the headers used by pgrx.
 
