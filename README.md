@@ -6,9 +6,8 @@
 
 [中文](README.zh-CN.md) | [Design](docs/design/pg_redis_async.md) | [Acceptance requirements](docs/acceptance.md)
 
-> **Early beta — not suitable for production use.** The **0.0.2** source version is unreleased
-> and intended only for development, testing and evaluation. APIs and behavior may change.
-> The published **0.0.1** packages do not include the pool/retention configuration APIs below.
+> **Early beta — not suitable for production use.** Intended for development,
+> testing and evaluation. APIs and behavior may change.
 
 Transactional PostgreSQL outbox for independent Redis targets, delivered by native
 PostgreSQL background workers.
@@ -47,12 +46,13 @@ minimums apply to the running server as well as the headers used by pgrx.
 The [release workflow](.github/workflows/release-packages.yml) prepares separate
 DEBs and binary archives for **PostgreSQL 15–19 × Linux amd64/arm64**, built on
 Ubuntu 24.04 (glibc 2.39+). Download the matching PostgreSQL major and architecture from
-[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases). The published
-version is `v0.0.1`; build the unreleased source to use the new configuration APIs.
+[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases).
+For example, after downloading a PG18/amd64 package:
 
 ```sh
-sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
-sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
+PGRA_PACKAGE_VERSION='<downloaded-package-version>'
+sha256sum -c "pg_redis_async-${PGRA_PACKAGE_VERSION}-pg18-linux-amd64.SHA256SUMS"
+sudo apt install "./postgresql-18-pg-redis-async_${PGRA_PACKAGE_VERSION}_amd64.deb"
 ```
 
 For the binary archive, unpack it and run `sudo ./install.sh /path/to/pg_config`
@@ -74,7 +74,6 @@ CREATE ROLE redis_async_sender NOLOGIN;
 SELECT current_database(); -- your existing business database
 CREATE EXTENSION pg_redis_async;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
--- 0.0.2 (source build)
 ```
 
 The extension is named `pg_redis_async`; its dedicated schema in the current
@@ -113,13 +112,6 @@ These settings accept reloads; loading the library initially requires a restart.
 The sender role needs database `CONNECT`, consumer schema `USAGE`, projection
 `EXECUTE`, and only the source `SELECT` privileges it needs. Keep it `NOLOGIN`,
 without superuser, RLS bypass or inherited privileged roles.
-
-PG15/16 initialize the native worker connection first, then immediately switch
-both session and effective identity to the NOLOGIN sender before running any
-projection. Every subsequent SQL transaction runs in a PostgreSQL security-restricted
-context that forbids switching back through role or session-authorization settings. PG17–19 use the native
-NOLOGIN connection flag. Real-worker acceptance checks identity and attempted
-privilege escalation on every supported major.
 
 ## Usage
 
@@ -377,18 +369,17 @@ rows per state per sweep; paused/stopped senders can delay cleanup, so retention
 is not an exact deletion deadline. After cleanup a ticket is `unknown`.
 Pending, retry and dead tickets never expire through this setting.
 
-### Offline upgrade from 0.0.1
+### Offline extension updates
 
 Stop new enqueue, settle or explicitly retire pending work, request stop and wait
 for the committed stop token, then remove this database from the allowlist and
-reload. Stop PostgreSQL, install the matching 0.0.2 library/SQL package for its
+reload. Stop PostgreSQL, install the matching library/SQL package for its
 major and CPU, and restart. In each affected database run
-`ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2';`, then verify configuration,
+`ALTER EXTENSION pg_redis_async UPDATE;` using the packaged migration, then inspect configuration,
 re-add the database to the allowlist and explicitly start delivery. All databases
 using this shared library must be upgraded before resuming their senders.
 The SQL upgrade preserves target identities, receipts, policies and quotas;
-existing targets receive pool defaults 1/1. Never replace a loaded library in a
-running PostgreSQL process. This procedure does not upgrade PostgreSQL's major.
+never replace a loaded library in a running PostgreSQL process.
 
 ## Development
 
@@ -411,7 +402,7 @@ The harness first runs [pgTAP SQL contracts](tests/tap) for registration, transa
 savepoints, permissions, exact receipts, quotas and control tokens. It uses Perl's
 standard `prove` runner and `psql`; pgTAP is a test dependency only. Install the
 matching `postgresql-<major>-pgtap` package, or pass `--pgtap-sql /path/to/pgtap.sql`
-from a pgTAP source build. `--upgrade-from /path/to/0.0.1-payload` also runs an
+from a pgTAP source build. `--upgrade-from /path/to/previous-payload` also runs an
 offline binary replacement and SQL upgrade in the private cluster. `--sql-only` runs these contracts without Docker or Redis.
 
 Network faults, concurrent sessions, native worker crash recovery and physical

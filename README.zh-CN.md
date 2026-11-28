@@ -6,7 +6,7 @@
 
 [English](README.md) | [设计规格](docs/design/pg_redis_async.md) | [验收要求](docs/acceptance.md)
 
-> **早期 Beta 阶段，不适合生产环境使用。** 源码版本 **0.0.2 尚未发布**，仅用于开发、测试和评估，接口与行为可能变更。已发布的 **0.0.1** 包不含下文新增的连接池/保留期配置接口。
+> **早期 Beta 阶段，不适合生产环境使用。** 仅用于开发、测试和评估，接口与行为可能变更。
 
 由 PostgreSQL 原生后台进程投递的事务性 Redis outbox。
 
@@ -33,11 +33,12 @@
 
 ### 服务端软件包
 
-[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。已发布的 `v0.0.1` 可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。新增配置接口需构建尚未发布的源码。下面以 PG18 为例。
+[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。下面以已下载的 PG18/amd64 包为例。
 
 ```sh
-sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
-sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
+PGRA_PACKAGE_VERSION='<已下载包的版本号>'
+sha256sum -c "pg_redis_async-${PGRA_PACKAGE_VERSION}-pg18-linux-amd64.SHA256SUMS"
+sudo apt install "./postgresql-18-pg-redis-async_${PGRA_PACKAGE_VERSION}_amd64.deb"
 ```
 
 也可解压二进制包，在其目录执行 `sudo ./install.sh /path/to/pg_config`。安装器需要 Python 3，核对目标 PostgreSQL major、minor 基线和 CPU 架构后，再复制库和 SQL 文件。包附构建信息与校验和。其他兼容环境可从源码构建。
@@ -51,7 +52,6 @@ CREATE ROLE redis_async_sender NOLOGIN;
 SELECT current_database(); -- 当前业务数据库
 CREATE EXTENSION pg_redis_async;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
--- 0.0.2（源码构建）
 ```
 
 扩展名是 `pg_redis_async`，它在**当前业务数据库内**使用的专用 schema 名是 `redis_async`。以已有业务库 `appdb` 为例：
@@ -75,8 +75,6 @@ launcher 仅使用现有维护库 `postgres` 发现目标库，不在那里存�
 | `pg_redis_async.credentials_file` | 受保护 JSON 凭据/CA 文件的绝对路径 |
 
 这些设置支持 reload；首次加载库需要重启。sender 角色只授予数据库 CONNECT、业务 schema USAGE、投影 EXECUTE 和所需表 SELECT。保持 NOLOGIN，不授予超级用户、RLS bypass 或继承特权角色。
-
-PG15/16 在完成原生 worker 连接初始化后，立即把会话和有效身份切换为 NOLOGIN sender，再执行投影；后续每笔 SQL 事务均使用 PostgreSQL security-restricted 上下文，禁止通过 role / session_authorization 配置切回初始化身份。PG17–19 使用原生 NOLOGIN 连接标志。真实 worker 验收会验证执行身份及角色提升被拒。
 
 ## 使用
 
@@ -239,9 +237,9 @@ SELECT redis_async.database_stats()->'retention';
 
 默认 applied **24 小时**、retired **7 天**，从 `terminal_at` 起算。要求正且有限的时长，不接受日历月/年；天换算为固定 24 小时。配置同事务提交，并随逻辑配置备份恢复。缩短窗口会在下一次有界清理时作用于已有终态时间，因此可能使原本保留中的证明过期；延长不能找回已删除证明。每轮每种终态最多删 100 行，暂停/停止 sender 可能延后清理，因此保留期不是精确删除期限。清理后为 unknown；pending、retry、dead 不按该配置过期。
 
-### 从 0.0.1 离线升级
+### 离线更新扩展
 
-停止新入队，处理或明确退休积压；提交 stop 并等 stopped，移出 allowlist 并 reload。停止 PostgreSQL，安装匹配 major/CPU 的 0.0.2 库及 SQL 后重启，在每个使用此扩展的库执行 `ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2';`。核对配置后重新加入 allowlist 并显式启动投递。共享该库的所有数据库均升级后才恢复 sender。SQL 升级保留目标身份、回执、策略和配额，旧目标补充 1/1 默认连接池。不要在线覆盖已加载的动态库；该流程不改变 PostgreSQL major。
+停止新入队，处理或明确退休积压；提交 stop 并等 stopped，移出 allowlist 并 reload。停止 PostgreSQL，安装匹配 major/CPU 的库及 SQL 后重启，在每个使用此扩展的库通过包内迁移执行 `ALTER EXTENSION pg_redis_async UPDATE;`。核对配置后重新加入 allowlist 并显式启动投递。共享该库的所有数据库均升级后才恢复 sender。SQL 升级保留目标身份、回执、策略和配额；不要在线覆盖已加载的动态库。
 
 ## 开发与发布
 
@@ -257,7 +255,7 @@ uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 ```
 
-夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--upgrade-from /path/to/0.0.1-payload` 可同时验证私有集群离线换库及 SQL 升级。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
+夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--upgrade-from /path/to/previous-payload` 可同时验证私有集群离线换库及 SQL 升级。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
 
 需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收要求](docs/acceptance.md)按用例列出前置条件、步骤和预期结果，不记录执行结果。
 
