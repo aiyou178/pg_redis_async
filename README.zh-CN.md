@@ -1,0 +1,201 @@
+<p align="center">
+  <img src="assets/logo/pg-redis-async-512.png" alt="pg_redis_async 标志" width="160" height="160">
+</p>
+
+# pg_redis_async
+
+[English](README.md) | [Logo 素材](assets/logo) | [设计规格](docs/design/pg_redis_async.md) | [验收记录](docs/verification.md)
+
+由 PostgreSQL 原生后台进程投递的事务性 Redis outbox。**0.0.1** 是首个候选版本。
+
+业务事务只记录“哪个对象需要刷新”。提交后，sender 用已注册的 SQL 投影读取最新已提交状态，向各个显式指定的 Redis 目标投递。业务提交不等待 Redis 网络响应。
+
+- logged 队列与业务 DML 同提交，支持回滚和 savepoint。
+- `(target, seq)` 精确回执，提交后可以换连接等待。
+- 每个目标独立连接、TLS 校验、超时与退避。
+- 至少一次投递，Redis 会话屏障阻止旧请求迟到覆盖。
+- 有限配额、逐目标死信、原票重放、暂停和持久停机。
+
+消费者负责业务表、触发器、路由、缓存键和上线策略。扩展只投递显式入队的目标，无需独立应用 worker。
+
+## 安装
+
+| 组件 | 要求 |
+| --- | --- |
+| PostgreSQL | **15.10+、16.6+、17.2+、18.7+ 或 19.x**；构建和运行的 major 必须匹配 |
+| Rust / pgrx | 源码构建使用 **1.99.1 / 0.20.1** |
+| Redis | 独立可写 endpoint；验收使用 **8.12.0** |
+| 其他 PG 扩展 | 无 |
+
+使用 `JSON.SET` 的计划要求目标提供该命令。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
+
+### 服务端软件包
+
+[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。`v0.0.1` 发布后，可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。下面以 PG18 为例。
+
+```sh
+sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
+sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
+```
+
+也可解压二进制包，在其目录执行 `sudo ./install.sh /path/to/pg_config`。安装器需要 Python 3，核对目标 PostgreSQL major、minor 基线和 CPU 架构后，再复制库和 SQL 文件。包附构建信息与校验和。其他兼容环境可从源码构建。
+
+### 在 PostgreSQL 中启用
+
+保留现有配置，把 `pg_redis_async` 加入 `shared_preload_libraries` 并重启。每集群先创建一次受限 sender 角色，再在需要管理的数据库创建扩展：
+
+```sql
+CREATE ROLE redis_async_sender NOLOGIN;
+CREATE EXTENSION pg_redis_async;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
+-- 0.0.1
+```
+
+launcher 连接维护库 `postgres`，只派生 allowlist 中的非模板数据库。新库默认 paused，新目标默认 disabled。
+
+| 设置 | 默认值与含义 |
+| --- | --- |
+| `pg_redis_async.databases` | 空；显式数据库名用逗号分隔，最多 64 个 |
+| `pg_redis_async.max_workers` | 4 个数据库 sender，launcher 另占一个 PG worker slot |
+| `pg_redis_async.credentials_file` | 受保护 JSON 凭据/CA 文件的绝对路径 |
+
+这些设置支持 reload；首次加载库需要重启。sender 角色只授予数据库 CONNECT、业务 schema USAGE、投影 EXECUTE 和所需表 SELECT。保持 NOLOGIN，不授予超级用户、RLS bypass 或继承特权角色。
+
+PG15/16 在完成原生 worker 连接初始化后，立即把会话和有效身份切换为 NOLOGIN sender，再执行投影；后续每笔 SQL 事务均使用 PostgreSQL security-restricted 上下文，禁止通过 role / session_authorization 配置切回初始化身份。PG17–19 使用原生 NOLOGIN 连接标志。真实 worker 验收会验证执行身份及角色提升被拒。
+
+## 使用
+
+### 配置明确的 Redis 目标
+
+由扩展管理员创建绑定固定 endpoint 的目标：
+
+```sql
+SELECT redis_async.configure_target(
+  name => 'cache', redis_host => 'redis.example.invalid',
+  tls_mode => 'verify_full', ca_ref => 'internal_ca',
+  credentials_ref => 'cache_writer');
+SELECT fence_key FROM redis_async.stats('cache');
+```
+
+凭据文件必须由 PostgreSQL OS 用户拥有，为权限 `0600` 的普通文件。事件里只有引用名：
+
+```json
+{
+  "credentials": {"cache_writer": {"username": "writer", "password": "replace-me"}},
+  "cas": {"internal_ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
+}
+```
+
+省略 `ca_ref` 时使用公共根证书。`credentials_ref => NULL` 明确表示无 AUTH；明文 TCP 必须显式设为 `tls_mode => 'disabled'`。连接失败不会回退到匿名认证、关闭 TLS 校验或其他目标。
+
+**仅在全新、已隔离的键空间初始化返回的 fence key。** 在指定 Redis DB 用 `SET <key> 00000000000000000000 NX` 写入 20 个零，不设 TTL。使用 `noeviction` 或 `volatile-*`，保护 `__pg_redis_async:*` 不被其他写入者修改，sender ACL 只覆盖自己的保留键和业务前缀。键丢失或 Redis 回档时，先隔离旧会话，再用新目标身份重建，不直接将旧 fence 重置为零。完整命令/ACL 要求见[操作说明](docs/operations.zh-CN.md)。
+
+### 注册读取当前状态的投影
+
+示例将当前管理员登录身份加入入队策略；应用应单独配置策略和最小 SQL 授权。
+
+```sql
+CREATE SCHEMA demo;
+CREATE TABLE demo.product (id bigint PRIMARY KEY, name text NOT NULL);
+GRANT USAGE ON SCHEMA demo TO redis_async_sender;
+GRANT SELECT ON demo.product TO redis_async_sender;
+
+CREATE FUNCTION demo.product_v1(logical_key text, context jsonb)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $$
+  SELECT jsonb_build_object('operations', jsonb_build_array(COALESCE(
+    (SELECT jsonb_build_object(
+       'kind', 'set', 'key', 'demo:product:' || p.id,
+       'value', jsonb_build_object('name', p.name)::text,
+       'expiry', jsonb_build_object('kind', 'none'))
+     FROM demo.product p WHERE p.id = logical_key::bigint),
+    jsonb_build_object('kind', 'delete',
+      'keys', jsonb_build_array('demo:product:' || logical_key))
+  )));
+$$;
+
+SELECT redis_async.register_projector('product', 'v1',
+  'demo.product_v1(text,jsonb)'::regprocedure);
+SELECT redis_async.configure_projector_policy('product',
+  ARRAY[session_user]::regrole[], ARRAY['cache'], ARRAY['demo:product:']);
+SELECT redis_async.activate_projector('product', 'v1');
+```
+
+sender 以受限身份执行投影，每次尝试读取新的已提交快照。注册的函数定义与版本固定；计划支持有界的 `set`、`json_set`、`delete` 和可重试脚本模板。JSON 形态、TTL 和限制见[操作说明](docs/operations.zh-CN.md)。
+
+fence 初始化后，启用目标、启动库投递，并更新 allowlist：
+
+```sql
+SELECT redis_async.set_enabled('cache', true);
+SELECT redis_async.request_worker_start();
+-- 改为实际数据库名。ALTER SYSTEM 要在事务外执行。
+ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
+SELECT pg_reload_conf();
+```
+
+### 入队与提交后等待
+
+在 `psql` 中，最后一次相关 DML 后收集实际回执：
+
+```sql
+BEGIN;
+INSERT INTO demo.product VALUES (42, 'tea');
+SELECT redis_async.enqueue('cache', 'product', '42');
+SELECT redis_async.transaction_receipts(ARRAY['cache']) AS tickets
+\gset
+COMMIT;
+
+SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
+```
+
+等待可换到同数据库、同 `session_user` 的池连接，或显式授予跨主体读票权限的连接。多目标需要传入全部精确回执。序号分配不是提交顺序，`max(seq)` 和序号范围不能作为屏障。
+
+| 结果 | 含义 |
+| --- | --- |
+| `applied` | 全部目标收到 Redis 成功回复，且 PG 已提交确认 |
+| `timeout` | 仍有 pending，已提交业务不会撤销 |
+| `terminal` | 至少一票为 dead、retired 或 unknown，逐项查看原因 |
+
+`applied` 是历史证据，不证明 Redis 当前还持有值或 AOF/副本已经持久化。投影必须可幂等重试。Lua 执行可防穿插，但运行错误仍可能留下部分写入；丢回复时重新投影重试。
+
+## 运维
+
+- 暂停：`set_enabled(name,false)`，提交后等待 `wait_quiescent(token)`。旧会话需已被有效屏障隔离；无法联系目标时可能超时。
+- 观测：`stats()`、`database_stats()` 提供脱敏聚合，`pg_monitor` 不可读原表或 logical key。修复后用 `replay_dead_letter` 重放原票；退休票需要暂停屏障已完成。
+- 轮换：原子替换凭据文件并 `reload_credentials()`，只使材料变化的目标重连。更换服务身份必须创建新目标名。
+- 卸载/离线升级：先停止新入队，处理或明确退休积压；提交 stop 并等 stopped，再移出 allowlist、reload 后操作。
+- **提升新主前先隔离旧主的 Redis 写路径。** 逻辑恢复生成新安装身份，保持 paused，不带旧回执。
+
+队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。applied 至少保留 24 小时，retired 至少 7 天，清理后查询为 unknown。
+
+## 开发与发布
+
+图片通过 Git LFS 保存。克隆后安装 Git LFS，运行 `git lfs install` 和
+`git lfs pull`，下载 Logo 原图与各尺寸导出。
+
+源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和所选 PostgreSQL major 的服务端头文件。Cargo feature 从 `pg15`、`pg16`、`pg17`、`pg18`、`pg19` 中选择一个，默认 `pg18`。下面以 `PATH` 中的 PG18 为例：
+
+```sh
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg18 "$(command -v pg_config)"
+cargo fmt --all --check
+cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
+cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+uv run --script tests/integration.py --package target/package --sql-only
+uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
+```
+
+夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
+
+需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收记录](docs/verification.md)区分实测结果与未测分支。
+
+[CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，`v0.0.1` 标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
+
+Homebrew LLVM 构建可能需要 `CLANG_NO_DEFAULT_CONFIG=1`、`SDKROOT="$(xcrun --show-sdk-path)"` 和指向 LLVM `lib` 的 `LIBCLANG_PATH`。不同 PostgreSQL major/CPU 架构的动态库不可混用。
+
+## 致谢与许可证
+
+基于 [PostgreSQL](https://www.postgresql.org/)、[pgrx](https://github.com/pgcentralfoundation/pgrx)、[redis-rs](https://github.com/redis-rs/redis-rs) 和 [rustls](https://rustls.dev/)。README、Logo 素材组织及原生双架构发布流程参考 [pg_eviltransform](https://github.com/aiyou178/pg_eviltransform)。
+
+源码与原创 Logo 使用 [MIT 许可证](LICENSE)，依赖保留各自许可证。

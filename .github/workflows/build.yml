@@ -1,0 +1,111 @@
+name: Build and verify PostgreSQL 15–19
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-test:
+    name: PG${{ matrix.pg }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18, 19]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            cpu: x86-64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cpu: generic
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+      CARGO_BUILD_JOBS: 2
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+      CC: clang-18
+      CLANG: clang-18
+      AR: llvm-ar-18
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+      CLANG_NO_DEFAULT_CONFIG: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          lfs: true
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/version.py "${args[@]}"
+      - name: Install PostgreSQL and matching LLVM tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-${{ matrix.pg }} postgresql-client-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
+            postgresql-${{ matrix.pg }}-pgtap \
+            build-essential pkg-config clang-18 libclang-18-dev llvm-18-dev openssl
+          echo '/usr/lib/postgresql/${{ matrix.pg }}/bin' >> "$GITHUB_PATH"
+          "$PG_CONFIG" --version
+          python3 scripts/postgres.py "$PG_CONFIG"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v6
+        with:
+          cache-dependency-glob: '**/*.py'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pg${{ matrix.pg }}-${{ matrix.arch }}
+      - name: Check source
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --no-default-features --features pg${{ matrix.pg }} --all-targets -- -D warnings
+          uvx --from ruff==0.14.6 ruff check tests scripts
+          uvx --from ruff==0.14.6 ruff format --check tests scripts
+          python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Install cargo-pgrx
+        run: cargo install cargo-pgrx --version 0.20.1 --locked
+      - name: Generate target bundle and native package
+        shell: bash
+        run: |
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+          cargo pgrx package --no-default-features --features pg${{ matrix.pg }} --bundle-generate --pg-config "$PG_CONFIG" --out-dir target/bundles --cargo=--locked
+          cargo pgrx package --no-default-features --features pg${{ matrix.pg }} --bundle target/bundles/pgrx-0.20.1-pg${{ matrix.pg }}-*.tar.gz --out-dir target/package --cargo=--locked
+          scripts/package.sh target/package dist
+          # Check DEB installation paths and metadata without modifying the host.
+          dpkg-deb --contents dist/*.deb
+      - name: Test the DEB payload with disposable services
+        shell: bash
+        run: |
+          mkdir -p target/deb-payload
+          dpkg-deb --extract dist/*.deb target/deb-payload
+          set -o pipefail
+          uv run --script tests/integration.py --package target/deb-payload \
+            --redis-image redis:8.12.0-alpine 2>&1 | tee acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
+      - name: Upload packages and target bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-pg${{ matrix.pg }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/*
+            target/bundles/*.tar.gz
+      - name: Upload acceptance log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}
+          if-no-files-found: ignore
+          path: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log

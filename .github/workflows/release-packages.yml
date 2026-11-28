@@ -1,0 +1,43 @@
+name: Release Packages
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-package:
+    uses: ./.github/workflows/build.yml
+
+  publish-release:
+    needs: verify-and-package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-pg*-*
+          merge-multiple: true
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        run: |
+          sha256sum -c pg_redis_async-*.SHA256SUMS
+      - name: Publish verified packages
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.deb
+            dist/pg_redis_async-*.tar.gz
+            dist/*.BUILD.json
+            dist/*.SHA256SUMS

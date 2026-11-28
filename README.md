@@ -1,0 +1,285 @@
+<p align="center">
+  <img src="assets/logo/pg-redis-async-512.png" alt="pg_redis_async logo" width="160" height="160">
+</p>
+
+# pg_redis_async
+
+[中文](README.zh-CN.md) | [Logo assets](assets/logo) | [Design](docs/design/pg_redis_async.md) | [Verification](docs/verification.md)
+
+Transactional PostgreSQL outbox for independent Redis targets, delivered by native
+PostgreSQL background workers. **Version 0.0.1** is the first release candidate.
+
+A business transaction records *what needs refreshing*. After commit, a sender
+reads the current committed state through a registered SQL projection and updates
+each explicitly selected Redis target. Business commits never wait for Redis.
+
+- Logged outbox with transaction and savepoint rollback.
+- Exact `(target, seq)` receipts, including waits from another pooled connection.
+- Independent target connections, TLS verification, deadlines and retry backoff.
+- At-least-once delivery with Redis session fencing against late requests.
+- Bounded storage, per-target dead letters, replay, pause and persistent stop.
+
+Consumers own their tables, triggers, routing, cache keys and deployment policy.
+The extension does not broadcast to every configured target or run an application worker.
+
+## Installation
+
+| Component | Requirement |
+| --- | --- |
+| PostgreSQL | **15.10+, 16.6+, 17.2+, 18.7+, or 19.x**; build and runtime major must match |
+| Rust / pgrx | **1.99.1 / 0.20.1** for source builds |
+| Redis | Standalone writable endpoint; **8.12.0** used in acceptance tests |
+| Other PG extensions | None |
+
+Plans using `JSON.SET` require that command on their target. PostgreSQL minor
+minimums apply to the running server as well as the headers used by pgrx.
+
+### Server packages
+
+The [release workflow](.github/workflows/release-packages.yml) prepares separate
+DEBs and binary archives for **PostgreSQL 15–19 × Linux amd64/arm64**, built on
+Ubuntu 24.04 (glibc 2.39+). Download the matching PostgreSQL major and architecture from
+[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) once
+`v0.0.1` has passed verification and is published.
+
+```sh
+sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
+sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
+```
+
+For the binary archive, unpack it and run `sudo ./install.sh /path/to/pg_config`
+from its directory. The installer requires Python 3, checks the archive's PostgreSQL
+major and CPU against the host, validates the minor baseline, and copies the library
+and SQL files into that installation. Each asset includes build information and
+checksums. See [development](#development) to build for another compatible host.
+
+### Enable in PostgreSQL
+
+Add the extension to `shared_preload_libraries`, preserving existing entries,
+and restart PostgreSQL. Install the sender role once per cluster, then the SQL
+extension in each database you intend to register:
+
+```sql
+CREATE ROLE redis_async_sender NOLOGIN;
+CREATE EXTENSION pg_redis_async;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
+-- 0.0.1
+```
+
+The launcher connects to the maintenance database `postgres`. Only non-template
+databases explicitly listed in `pg_redis_async.databases` are eligible. A new
+extension starts paused, and a new target starts disabled.
+
+| Setting | Default / meaning |
+| --- | --- |
+| `pg_redis_async.databases` | Empty; comma-separated database allowlist, up to 64 names |
+| `pg_redis_async.max_workers` | 4 database senders; reserve another PG worker slot for the launcher |
+| `pg_redis_async.credentials_file` | Absolute path to the protected JSON credential/CA file |
+
+These settings accept reloads; loading the library initially requires a restart.
+The sender role needs database `CONNECT`, consumer schema `USAGE`, projection
+`EXECUTE`, and only the source `SELECT` privileges it needs. Keep it `NOLOGIN`,
+without superuser, RLS bypass or inherited privileged roles.
+
+PG15/16 initialize the native worker connection first, then immediately switch
+both session and effective identity to the NOLOGIN sender before running any
+projection. Every subsequent SQL transaction runs in a PostgreSQL security-restricted
+context that forbids switching back through role or session-authorization settings. PG17–19 use the native
+NOLOGIN connection flag. Real-worker acceptance checks identity and attempted
+privilege escalation on every supported major.
+
+## Usage
+
+### Configure an explicit target
+
+As the extension administrator, create a target with a stable name and endpoint:
+
+```sql
+SELECT redis_async.configure_target(
+  name => 'cache', redis_host => 'redis.example.invalid',
+  tls_mode => 'verify_full', ca_ref => 'internal_ca',
+  credentials_ref => 'cache_writer');
+SELECT fence_key FROM redis_async.stats('cache');
+```
+
+The credential file is owned by the PostgreSQL OS user, a regular file with mode
+`0600`. References resolve only here, never inside queued payloads:
+
+```json
+{
+  "credentials": {"cache_writer": {"username": "writer", "password": "replace-me"}},
+  "cas": {"internal_ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
+}
+```
+
+Omit `ca_ref` to use public roots. `credentials_ref => NULL` explicitly means no
+AUTH; plain TCP requires explicit `tls_mode => 'disabled'`. Failed authentication
+or TLS never falls back to another target, anonymous access or unverified TLS.
+
+**Provision the returned fence key exactly once on a fresh, isolated keyspace.**
+In the configured Redis DB, set it to `00000000000000000000` with `NX`, without a
+TTL. Use `noeviction` or `volatile-*`. Protect `__pg_redis_async:*` from other
+writers and limit the sender's Redis ACL to its fence and consumer key prefixes.
+After key loss or restoring an older Redis snapshot, isolate old sessions and
+rebuild using a new target identity; never blindly reset an old fence to zero.
+See the [operations guide](docs/operations.zh-CN.md) for the Redis command/ACL requirements.
+
+### Register a current-state projection
+
+This example uses the administrator's login as the enqueue identity. Applications
+should receive a dedicated policy and the narrow SQL grants they need.
+
+```sql
+CREATE SCHEMA demo;
+CREATE TABLE demo.product (id bigint PRIMARY KEY, name text NOT NULL);
+GRANT USAGE ON SCHEMA demo TO redis_async_sender;
+GRANT SELECT ON demo.product TO redis_async_sender;
+
+CREATE FUNCTION demo.product_v1(logical_key text, context jsonb)
+RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog
+AS $$
+  SELECT jsonb_build_object('operations', jsonb_build_array(COALESCE(
+    (SELECT jsonb_build_object(
+       'kind', 'set', 'key', 'demo:product:' || p.id,
+       'value', jsonb_build_object('name', p.name)::text,
+       'expiry', jsonb_build_object('kind', 'none'))
+     FROM demo.product p WHERE p.id = logical_key::bigint),
+    jsonb_build_object('kind', 'delete',
+      'keys', jsonb_build_array('demo:product:' || logical_key))
+  )));
+$$;
+
+SELECT redis_async.register_projector('product', 'v1',
+  'demo.product_v1(text,jsonb)'::regprocedure);
+SELECT redis_async.configure_projector_policy('product',
+  ARRAY[session_user]::regrole[], ARRAY['cache'], ARRAY['demo:product:']);
+SELECT redis_async.activate_projector('product', 'v1');
+```
+
+The sender invokes projections with its own restricted privileges and a fresh
+committed snapshot on each attempt. Registered definitions and versions are
+immutable. Plans support bounded `set`, `json_set`, `delete` and registered
+retry-safe script templates. The [plan and resource reference](docs/operations.zh-CN.md#001-的操作格式与资源上限)
+describes the exact JSON and TTL forms.
+
+After provisioning the fence, enable delivery and register the database:
+
+```sql
+SELECT redis_async.set_enabled('cache', true);
+SELECT redis_async.request_worker_start();
+-- Substitute the actual database name. ALTER SYSTEM runs outside a transaction.
+ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
+SELECT pg_reload_conf();
+```
+
+### Enqueue and wait after commit
+
+In `psql`, save the actual receipt array after the final related DML:
+
+```sql
+BEGIN;
+INSERT INTO demo.product VALUES (42, 'tea');
+SELECT redis_async.enqueue('cache', 'product', '42');
+SELECT redis_async.transaction_receipts(ARRAY['cache']) AS tickets
+\gset
+COMMIT;
+
+SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
+```
+
+The wait may run on another connection to the **same database with the same
+`session_user`**, or an explicitly authorized receipt reader. Pass all target
+receipts to wait for multiple targets. `seq` allocation is not commit order;
+maximum sequence numbers and ranges are not barriers.
+
+| Result | Meaning |
+| --- | --- |
+| `applied` | All requested tickets received successful Redis replies and PG committed their acknowledgments |
+| `timeout` | Some tickets are pending; the business commit remains committed |
+| `terminal` | At least one ticket is dead, retired or unknown; inspect the returned items |
+
+`applied` is historical evidence, not a guarantee that Redis still holds the value
+or has persisted it to AOF/replicas. Repeated attempts must be idempotent. A Lua
+operation group prevents interleaving, but runtime errors can leave partial
+writes. Reply loss causes re-projection and retry, not an assumed success.
+
+## Operations
+
+- Pause a target with `set_enabled(name, false)`; commit, then call
+  `wait_quiescent(token)`. A previous writer must be fenced before success;
+  an unreachable target may time out.
+- Inspect sanitized `stats()` / `database_stats()`. `pg_monitor` can read these
+  aggregates, not logical keys or raw outbox data. Replay dead tickets with
+  `replay_dead_letter`; explicit retirement requires a completed pause barrier.
+- Rotate protected files atomically and call `reload_credentials()`. Only
+  targets whose referenced materials changed reconnect. Endpoint identity
+  changes require a new target name.
+- Before drop/offline upgrade, stop new enqueue, settle or retire outstanding
+  work, commit `request_worker_stop()`, wait for `wait_worker_stopped(token)`,
+  remove the database from the allowlist, then reload.
+- **Fence the old PostgreSQL primary before promoting another writer.** Logical
+  restore starts paused with a fresh installation identity and no old receipts.
+
+Storage is finite. Per-target and database quotas reserve future receipt space
+at enqueue. Exhaustion or concurrent reservation pressure raises `53000` and
+fails the business transaction; pending/dead work is never silently discarded.
+Applied receipts remain at least 24 hours, retired receipts at least 7 days;
+after cleanup a ticket is `unknown`.
+
+## Development
+
+Image assets use Git LFS. Install it and run `git lfs install` and `git lfs pull`
+after cloning to download the logo master and exports.
+
+Use Rust **1.99.1**, `cargo-pgrx` **0.20.1**, matching Clang/libclang majors and
+server headers for the chosen PostgreSQL major. Select exactly one Cargo feature:
+`pg15`, `pg16`, `pg17`, `pg18` or `pg19`; the default is `pg18`.
+For example, with PostgreSQL 18 on `PATH`:
+
+```sh
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg18 "$(command -v pg_config)"
+cargo fmt --all --check
+cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
+cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+uv run --script tests/integration.py --package target/package --sql-only
+uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
+```
+
+The harness first runs [pgTAP SQL contracts](tests/tap) for registration, transactions,
+savepoints, permissions, exact receipts, quotas and control tokens. It uses Perl's
+standard `prove` runner and `psql`; pgTAP is a test dependency only. Install the
+matching `postgresql-<major>-pgtap` package, or pass `--pgtap-sql /path/to/pgtap.sql`
+from a pgTAP source build. `--sql-only` runs these contracts without Docker or Redis.
+
+Network faults, concurrent sessions, native worker crash recovery and physical
+standby promotion use two Redis containers and a controllable network proxy.
+The harness copies PostgreSQL into a private installation and creates disposable
+clusters; it accepts no existing database connection string and does not install
+files into the host PostgreSQL. Docker, OpenSSL, Perl, pgTAP and `uv` are required.
+The [verification report](docs/verification.md)
+distinguishes measured results from untested branches.
+
+[CI](.github/workflows/ci.yml) builds and tests all ten PostgreSQL/architecture
+combinations, including the extracted DEB payload. `scripts/package.sh` collects
+the staged pgrx files into a DEB, archive, build manifest and SHA-256 checksums.
+Full pgrx target bundles are uploaded with CI artifacts. Tagging
+`v0.0.1` runs the same checks before creating release assets; the tag must match
+Cargo's version. Each archive installer rejects a different PostgreSQL major or
+CPU architecture; PostgreSQL major upgrades require the matching new package.
+
+On Homebrew LLVM builds, pgrx may require `CLANG_NO_DEFAULT_CONFIG=1`,
+`SDKROOT="$(xcrun --show-sdk-path)"` and `LIBCLANG_PATH` pointing to LLVM's `lib`.
+Never copy a library built for one PostgreSQL major or CPU architecture to another.
+
+## Acknowledgments and license
+
+Built with [PostgreSQL](https://www.postgresql.org/),
+[pgrx](https://github.com/pgcentralfoundation/pgrx),
+[redis-rs](https://github.com/redis-rs/redis-rs) and [rustls](https://rustls.dev/).
+The README, logo asset layout and native-architecture release workflow follow
+[pg_eviltransform](https://github.com/aiyou178/pg_eviltransform).
+
+Project source and original logo assets are [MIT licensed](LICENSE).
+Dependencies retain their respective licenses.

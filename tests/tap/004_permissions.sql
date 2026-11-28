@@ -1,0 +1,21 @@
+BEGIN;
+SELECT plan(10);
+SET SESSION AUTHORIZATION app;
+SELECT (redis_async.enqueue('a','item','owned')).seq AS owned \gset
+SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:owned)::redis_async.receipt])), 'pending', 'enqueue owner can inspect its receipt');
+SELECT throws_ok($$SELECT * FROM redis_async.outbox_active$$, '42501', NULL, 'application cannot read raw queue rows');
+SELECT throws_ok($$SELECT redis_async.request_worker_stop()$$, '42501', NULL, 'application cannot stop a worker');
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION stranger;
+SELECT throws_ok(format('SELECT * FROM redis_async.receipt_status(ARRAY[(''a'',%s)::redis_async.receipt])',:owned), '42501', 'receipt belongs to another role', 'another login role cannot inspect the receipt');
+SELECT throws_ok($$SELECT * FROM redis_async.outbox_active$$, '42501', NULL, 'unrelated roles cannot inspect payloads');
+SELECT throws_ok($$SELECT redis_async.enqueue('a','item','unauthorized')$$, '42501', NULL, 'enqueue execution is explicitly granted');
+RESET SESSION AUTHORIZATION;
+SET SESSION AUTHORIZATION fixture_monitor;
+SELECT is((SELECT count(*) FROM redis_async.stats()), 2::bigint, 'pg_monitor can read aggregate target stats');
+SELECT is(redis_async.database_stats()->>'state', 'paused', 'pg_monitor can read database state');
+SELECT throws_ok($$SELECT logical_key FROM redis_async.outbox_active$$, '42501', NULL, 'monitoring does not expose logical keys');
+SELECT throws_ok($$SELECT redis_async.configure_limits('{"active_rows":1}')$$, '42501', NULL, 'monitoring is not administration');
+RESET SESSION AUTHORIZATION;
+SELECT * FROM finish();
+ROLLBACK;
