@@ -2,6 +2,12 @@
 
 当前入口先运行 [pgTAP SQL 契约](../tests/tap)，再运行真实 Redis、多连接与进程故障用例。测试使用私有 PostgreSQL 安装，兼容 PG15–19。下方分别记录本地 Linux 发布包验收、macOS 兼容验收及 PG18 历史场景覆盖；远端执行结果另见对应提交的 [CI](../.github/workflows/ci.yml)。
 
+## 0.0.2 未发布修订 · 验证已暂停 · 2026-11-28
+
+按要求停止后续验证，未完成 PostgreSQL 15–19 × arm64/amd64 矩阵。当前版本不能据此标记为完整验收通过。
+
+停止前，`ea7801cc1f71eb98b4e65e7fc98dee7b9e7e5b1d` 的 PG18.7 / Linux arm64 解包 DEB 已通过 117 条 pgTAP 契约、10 条离线二进制/SQL 升级断言及 13 组真实双 Redis 场景。随后 `f89b417` 增加了空闲 sender 驱动连接池维护，以及无新入队时的空闲回收用例；该修订尚未执行验证。amd64 和其余 PostgreSQL major 的本轮结果不作完成声明。下方 0.0.1 记录是历史证据，不覆盖当前源码。
+
 ## Linux 0.0.1 发布包验收 · 2026-11-28
 
 在本机 Docker 中使用 Ubuntu 24.04、LLVM/Clang 18、Rust 1.99.1 和 pgrx/cargo-pgrx 0.20.1，分别构建 PG15–19 的 Linux arm64 与 amd64 产物。arm64 原生运行，amd64 通过本地 Rosetta 模拟运行。编译源码固定在 `1e587b33f4a1457274360aee5995543cbcc5750f`；之后的发布提交仅修正 Actions 附件下载目录及更新验收记录，扩展源码、SQL、依赖和打包脚本保持一致。
