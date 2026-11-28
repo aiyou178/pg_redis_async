@@ -25,6 +25,54 @@ each explicitly selected Redis target. Business commits never wait for Redis.
 Consumers own their tables, triggers, routing, cache keys and deployment policy.
 The extension does not broadcast to every configured target or run an application worker.
 
+## When to use this?
+
+Use `pg_redis_async` when PostgreSQL is the source of truth and you want to
+**reduce the application code needed to maintain dirty Redis caches**. A source
+change can make cached objects stale; each relevant change needs a durable
+refresh or deletion obligation, including when Redis is unavailable or an
+application process exits after committing the database transaction.
+
+Maintaining that lifecycle separately in API handlers, jobs and scripts means
+maintaining commit hooks, retry workers, recovery jobs, connection pools and
+per-target completion tracking. Here, consumers record dirty logical keys in the
+business transaction. Native PostgreSQL workers then read the latest committed
+state through SQL projections, update the selected Redis targets and retain exact
+receipts. Retry, dead letters, replay and pause controls share one delivery model.
+
+This fits applications that:
+
+- Rebuild Redis values from PostgreSQL and can express refresh/delete operations
+  as idempotent current-state projections.
+- Want a common dirty-key contract across write paths, using database triggers
+  or explicit enqueue calls, with delivery managed inside PostgreSQL.
+- Accept asynchronous cache convergence and need to inspect or wait for specific
+  committed updates without making every business commit wait for Redis.
+- Deliver to independent Redis targets and need isolated retries and completion
+  tracking when one target is unavailable.
+
+### How existing PostgreSQL/Redis extensions fit
+
+SQL access and message transport cover parts of this problem. For dirty-cache
+maintenance, applications often still need to assemble the commit-aware refresh
+and recovery lifecycle. The following comparison concerns the linked projects'
+documented integration models:
+
+| Approach | Documented focus | Work remaining for this dirty-cache use case |
+| --- | --- | --- |
+| [redis_fdw](https://github.com/pg-redis-fdw/redis_fdw#limitations) | SQL queries and writes over Redis foreign tables; Redis writes are not rolled back by PostgreSQL | Add a durable post-commit refresh obligation, background retries and cache-application acknowledgements |
+| [pg_redis_pubsub](https://github.com/brettlaforge/pg_redis_pubsub#usage) | Publish channel messages from SQL or triggers | Subscribers still perform the cache update and provide recovery/completion tracking; publishing alone does not confirm the cache was refreshed |
+| [ulak](https://github.com/zeybek/ulak#why-ulak) with its [Redis adapter](https://github.com/zeybek/ulak/wiki/Protocol-Redis) | Transactional outbox, native workers, retries and dead letters; Redis delivery uses Streams `XADD` | Add a cache consumer to turn stream messages into latest-state projections and Redis replacements/deletions |
+| `pg_redis_async` | Transactional dirty keys, latest-state SQL projections and direct Redis refresh/delete delivery | Define business key mapping, dependency expansion, projections/TTL and read-side cache policy |
+
+The goal is to bring the dirty-cache delivery lifecycle into one PostgreSQL
+extension, reducing repeated maintenance code around those lower-level building
+blocks. Consumers still decide which related objects become dirty, how reads fill
+or bypass caches, and how external writers coordinate. Delivery is eventual and
+at least once: choose this model for reconstructible current-state caches.
+Applications that need every historical event or synchronous cross-system
+atomicity need a different integration contract.
+
 ## Installation
 
 | Component | Requirement |

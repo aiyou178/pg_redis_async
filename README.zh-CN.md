@@ -20,6 +20,32 @@
 
 消费者负责业务表、触发器、路由、缓存键和上线策略。扩展只投递显式入队的目标，无需独立应用 worker。
 
+## 什么时候使用？
+
+当 PostgreSQL 是数据权威源，并且希望**减少业务代码维护 dirty cache（脏缓存）的负担**时，可以考虑 `pg_redis_async`。源数据变化会使相关缓存过时；即使 Redis 不可用，或应用在数据库提交后退出，这些对象需要刷新或删除的义务也应保留下来。
+
+如果在 API、后台任务和脚本里分别维护这个生命周期，就要重复处理提交回调、重试 worker、恢复补偿、连接池和逐目标完成状态。本扩展让消费者在业务事务内记录 dirty logical key，由 PostgreSQL 原生 worker 通过 SQL 投影读取最新已提交状态，直接更新指定 Redis 目标并保存精确回执。重试、死信、重放和暂停统一按同一套投递语义处理。
+
+适合以下情况：
+
+- Redis 数据可从 PostgreSQL 重建，刷新或删除可表达为幂等的当前状态投影。
+- 希望 API、任务、SQL 脚本等写入路径共用 dirty-key 契约，通过数据库触发器或显式 enqueue 接入，由 PostgreSQL 管理投递。
+- 接受缓存异步收敛，同时需要查询或等待某笔已提交变更的准确结果，让业务提交无需等待 Redis 网络。
+- 需要投递到多个独立 Redis 目标，并分别处理故障重试和完成确认。
+
+### 与现有 PostgreSQL/Redis 扩展的关系
+
+SQL 访问和消息投递能解决其中一部分问题；针对 dirty cache，提交后刷新及故障恢复的完整生命周期通常仍需额外组装。下面按各项目公开文档中的接口定位比较：
+
+| 方案 | 公开接口的侧重点 | 用于 dirty cache 时仍需补充的部分 |
+| --- | --- | --- |
+| [redis_fdw](https://github.com/pg-redis-fdw/redis_fdw#limitations) | 通过外部表查询或写入 Redis；Redis 写入不会随 PostgreSQL 事务回滚 | 提交后可恢复的刷新义务、后台重试和缓存应用确认 |
+| [pg_redis_pubsub](https://github.com/brettlaforge/pg_redis_pubsub#usage) | 从 SQL 或触发器向 Redis channel 发布消息 | 订阅者执行缓存更新，并实现恢复及完成追踪；发布成功本身不代表缓存已刷新 |
+| [ulak](https://github.com/zeybek/ulak#why-ulak) 及其 [Redis 适配器](https://github.com/zeybek/ulak/wiki/Protocol-Redis) | 事务性 outbox、原生 worker、重试和死信；通过 Streams `XADD` 投递到 Redis | 缓存消费者将消息转换为最新状态投影，再执行 Redis 替换或删除 |
+| `pg_redis_async` | 事务性 dirty key、最新状态 SQL 投影，以及直接刷新/删除 Redis 的投递闭环 | 定义业务键映射、依赖展开、投影/TTL 和读侧缓存策略 |
+
+本扩展希望把 dirty cache 的投递生命周期集中到 PostgreSQL 插件中，减轻围绕这些基础能力重复编写维护代码的负担。哪些关联对象变脏、读请求如何填充或绕过缓存、其他写入者如何协调，仍由消费者定义。投递是最终一致、至少一次，适用于可重建的当前状态缓存；需要完整历史事件或跨系统同步原子提交的场景，应选择相应的集成契约。
+
 ## 安装
 
 | 组件 | 要求 |
