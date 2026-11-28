@@ -10,7 +10,7 @@ CREATE FUNCTION redis_async._settings ()
   SELECT
     jsonb_build_object('desired', d.desired, 'generation', d.generation, 'sealed', d.sealed, 'reload', d.reload_generation, 'targets', coalesce((
         SELECT
-          jsonb_agg(jsonb_build_object('name', t.name, 'host', t.host, 'port', t.port, 'db', t.db, 'tls', t.tls, 'server', t.server_name, 'cred', t.cred, 'ca', t.ca, 'slot', r.slot, 'gen', r.generation, 'epoch', r.epoch, 'may_write', r.writer_epoch > r.sealed_epoch, 'sealed', r.sealed, 'active', r.enabled
+          jsonb_agg(jsonb_build_object('name', t.name, 'host', t.host, 'port', t.port, 'db', t.db, 'tls', t.tls, 'server', t.server_name, 'cred', t.cred, 'ca', t.ca, 'min_pool_size', t.min_pool_size, 'max_pool_size', t.max_pool_size, 'slot', r.slot, 'gen', r.generation, 'epoch', r.epoch, 'may_write', r.writer_epoch > r.sealed_epoch, 'sealed', r.sealed, 'active', r.enabled
               AND d.desired = 'active', 'ready', r.retry_at IS NULL
               OR r.retry_at <= statement_timestamp(), 'fence', '__pg_redis_async:' || d.instance || ':' || _database_oid() || ':' || t.name)
       ORDER BY r.slot)
@@ -469,6 +469,8 @@ CREATE FUNCTION redis_async._clean ()
 DECLARE
   a receipt_terminal;
   n int := 0;
+  applied_window interval := coalesce((SELECT applied FROM retention_policy), interval '24 hours');
+  retired_window interval := coalesce((SELECT retired FROM retention_policy), interval '168 hours');
 BEGIN
   FOR a IN WITH due AS (
     SELECT
@@ -478,7 +480,7 @@ BEGIN
       receipt_terminal
     WHERE
       state = 'applied'
-      AND terminal_at <= now() - interval '24 hours'
+      AND terminal_at <= statement_timestamp() - applied_window
     LIMIT 100
 ),
 audit AS (
@@ -489,7 +491,7 @@ audit AS (
     receipt_terminal
   WHERE
     state = 'retired'
-    AND terminal_at <= now() - interval '168 hours'
+    AND terminal_at <= statement_timestamp() - retired_window
   LIMIT 100)
 DELETE FROM receipt_terminal t USING (
   SELECT
@@ -901,7 +903,9 @@ CREATE FUNCTION redis_async.stats (target text DEFAULT NULL)
           AND granted
         LIMIT 1),
     r.last_dispatch,
-    b.limits
+    b.limits || jsonb_build_object('pool', (
+      SELECT jsonb_build_object('min_pool_size', t.min_pool_size, 'max_pool_size', t.max_pool_size)
+      FROM target t WHERE t.name=r.target))
   FROM
     runtime r
   CROSS JOIN database_control d
@@ -935,7 +939,7 @@ CREATE FUNCTION redis_async.database_stats ()
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
   SELECT
-    jsonb_build_object('state', d.desired, 'generation', d.generation, 'sealed', d.sealed, 'pending', b.active - b.retry - b.dead, 'retry', b.retry, 'dead', b.dead, 'applied', b.applied, 'retired', b.retired, 'active_bytes', b.bytes, 'reserved_terminal_bytes', b.reserved * 256, 'limits', b.limits, 'worker_clock',_worker_clock(),'target_failures', (
+    jsonb_build_object('retention', jsonb_build_object('applied', coalesce((SELECT applied FROM retention_policy), interval '24 hours')::text, 'retired', coalesce((SELECT retired FROM retention_policy), interval '168 hours')::text), 'state', d.desired, 'generation', d.generation, 'sealed', d.sealed, 'pending', b.active - b.retry - b.dead, 'retry', b.retry, 'dead', b.dead, 'applied', b.applied, 'retired', b.retired, 'active_bytes', b.bytes, 'reserved_terminal_bytes', b.reserved * 256, 'limits', b.limits, 'worker_clock',_worker_clock(),'target_failures', (
         SELECT
           coalesce(sum(total_failures), 0)
         FROM runtime), 'worker_pid', w.pid, 'worker_started', w.backend_start, 'allowlist', current_setting('pg_redis_async.databases', TRUE))

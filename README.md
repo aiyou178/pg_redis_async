@@ -4,10 +4,11 @@
 
 # pg_redis_async
 
-[中文](README.zh-CN.md) | [Logo assets](assets/logo) | [Design](docs/design/pg_redis_async.md) | [Verification](docs/verification.md)
+[中文](README.zh-CN.md) | [Design](docs/design/pg_redis_async.md) | [Verification](docs/verification.md)
 
-> **Early beta — not suitable for production use.** Version **0.0.1** is intended
-> only for development, testing and evaluation. APIs and behavior may change.
+> **Early beta — not suitable for production use.** The **0.0.2** source version is unreleased
+> and intended only for development, testing and evaluation. APIs and behavior may change.
+> The published **0.0.1** packages do not include the pool/retention configuration APIs below.
 
 Transactional PostgreSQL outbox for independent Redis targets, delivered by native
 PostgreSQL background workers.
@@ -18,7 +19,7 @@ each explicitly selected Redis target. Business commits never wait for Redis.
 
 - Logged outbox with transaction and savepoint rollback.
 - Exact `(target, seq)` receipts, including waits from another pooled connection.
-- Independent target connections, TLS verification, deadlines and retry backoff.
+- Independent target connection pools with configurable min/max, TLS verification, deadlines and retry backoff.
 - At-least-once delivery with Redis session fencing against late requests.
 - Bounded storage, per-target dead letters, replay, pause and persistent stop.
 
@@ -31,10 +32,14 @@ The extension does not broadcast to every configured target or run an applicatio
 | --- | --- |
 | PostgreSQL | **15.10+, 16.6+, 17.2+, 18.7+, or 19.x**; build and runtime major must match |
 | Rust / pgrx | **1.99.1 / 0.20.1** for source builds |
-| Redis | Standalone writable endpoint; **8.12.0** used in acceptance tests |
+| Redis | Server versions supported by redis-rs; standalone writable endpoint |
 | Other PG extensions | None |
 
-Plans using `JSON.SET` require that command on their target. PostgreSQL minor
+There is no hardcoded Redis server version gate. Server-version compatibility follows
+[redis-rs](https://docs.rs/redis/1.8.0/redis/); validate every command, module and ACL
+needed by the extension and your projections against the actual target server.
+`JSON.SET` is needed only by plans using it. Redis **8.12.0** is test evidence,
+not a minimum version. Cluster/Sentinel topology discovery is not implemented. PostgreSQL minor
 minimums apply to the running server as well as the headers used by pgrx.
 
 ### Server packages
@@ -42,8 +47,8 @@ minimums apply to the running server as well as the headers used by pgrx.
 The [release workflow](.github/workflows/release-packages.yml) prepares separate
 DEBs and binary archives for **PostgreSQL 15–19 × Linux amd64/arm64**, built on
 Ubuntu 24.04 (glibc 2.39+). Download the matching PostgreSQL major and architecture from
-[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) once
-`v0.0.1` has passed verification and is published.
+[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases). The published
+version is `v0.0.1`; build the unreleased source to use the new configuration APIs.
 
 ```sh
 sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
@@ -60,16 +65,20 @@ checksums. See [development](#development) to build for another compatible host.
 
 Add the extension to `shared_preload_libraries`, preserving existing entries,
 and restart PostgreSQL. Install the sender role once per cluster, then the SQL
-extension in each database you intend to register:
+extension directly in your existing business database. No separate delivery
+database is needed: the logged outbox and source tables must share a database for
+atomic enqueue with business DML. Connect to that database first:
 
 ```sql
 CREATE ROLE redis_async_sender NOLOGIN;
+SELECT current_database(); -- your existing business database
 CREATE EXTENSION pg_redis_async;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
--- 0.0.1
+-- 0.0.2 (source build)
 ```
 
-The launcher connects to the maintenance database `postgres`. Only non-template
+The launcher uses the existing maintenance database `postgres` only for discovery;
+it does not store delivery work there. Only non-template
 databases explicitly listed in `pg_redis_async.databases` are eligible. A new
 extension starts paused, and a new target starts disabled.
 
@@ -102,6 +111,7 @@ SELECT redis_async.configure_target(
   name => 'cache', redis_host => 'redis.example.invalid',
   tls_mode => 'verify_full', ca_ref => 'internal_ca',
   credentials_ref => 'cache_writer');
+SELECT redis_async.set_target_pool('cache', min_pool_size => 1, max_pool_size => 4);
 SELECT fence_key FROM redis_async.stats('cache');
 ```
 
@@ -126,6 +136,24 @@ writers and limit the sender's Redis ACL to its fence and consumer key prefixes.
 After key loss or restoring an older Redis snapshot, isolate old sessions and
 rebuild using a new target identity; never blindly reset an old fence to zero.
 See the [operations guide](docs/operations.zh-CN.md) for the Redis command/ACL requirements.
+
+`set_target_pool(target, min_pool_size, max_pool_size)` configures a real pool
+per target and per database sender. Defaults are **1/1**; valid bounds are
+`0 <= min <= max <= 32`, with `max >= 1`. Min is the idle connection count the
+pool tries to maintain; max includes checked-out connections. An active target
+first performs one fenced handshake even with min zero. Extra idle connections
+expire after 60 seconds (checked every 5 seconds); checkout plus execution has a
+2-second deadline. An unreachable endpoint cannot guarantee the configured minimum.
+Pool limits do not add concurrent batches: each target still has at most one
+in-flight batch. Increasing max therefore does not promise higher throughput.
+
+Changed bounds take effect after commit, close the old pool and establish a new
+fencing epoch. Unconfirmed work is retried. Identical bounds are a no-op.
+Credential/security rotation or an uncertain request discards the entire affected
+pool; additional sockets share its epoch and only validate the existing fence.
+`stats(target).limits->'pool'` exposes configured bounds. Connections are never
+shared across targets or Redis DBs. Redis DB 0 can be used directly; another
+logical DB is optional, with key-prefix and fence isolation still required.
 
 ### Register a current-state projection
 
@@ -163,7 +191,7 @@ SELECT redis_async.activate_projector('product', 'v1');
 The sender invokes projections with its own restricted privileges and a fresh
 committed snapshot on each attempt. Registered definitions and versions are
 immutable. Plans support bounded `set`, `json_set`, `delete` and registered
-retry-safe script templates. The [plan and resource reference](docs/operations.zh-CN.md#001-的操作格式与资源上限)
+retry-safe script templates. The [plan and resource reference](docs/operations.zh-CN.md#操作格式与资源上限)
 describes the exact JSON and TTL forms.
 
 After provisioning the fence, enable delivery and register the database:
@@ -171,7 +199,8 @@ After provisioning the fence, enable delivery and register the database:
 ```sql
 SELECT redis_async.set_enabled('cache', true);
 SELECT redis_async.request_worker_start();
--- Substitute the actual database name. ALTER SYSTEM runs outside a transaction.
+-- Use the current business database name and preserve any existing allowlist entries.
+-- ALTER SYSTEM runs outside a transaction; appdb is an example.
 ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
 SELECT pg_reload_conf();
 ```
@@ -227,13 +256,37 @@ writes. Reply loss causes re-projection and retry, not an assumed success.
 Storage is finite. Per-target and database quotas reserve future receipt space
 at enqueue. Exhaustion or concurrent reservation pressure raises `53000` and
 fails the business transaction; pending/dead work is never silently discarded.
-Applied receipts remain at least 24 hours, retired receipts at least 7 days;
-after cleanup a ticket is `unknown`.
+Configure database-wide terminal retention as the extension administrator:
+
+```sql
+SELECT redis_async.set_retention(applied => interval '48 hours', retired => interval '14 days');
+SELECT redis_async.database_stats()->'retention';
+```
+
+Defaults are **24 hours applied / 7 days retired**, measured from `terminal_at`.
+Durations must be positive and finite, without calendar months/years; days are
+normalized to fixed 24-hour durations. Changes are transactional and persist in
+logical configuration dumps. Shortening a window applies to existing terminal
+timestamps at the next bounded cleanup, so it can expire previously retained
+proofs. Increasing it cannot recover deleted proofs. Cleanup removes at most 100
+rows per state per sweep; paused/stopped senders can delay cleanup, so retention
+is not an exact deletion deadline. After cleanup a ticket is `unknown`.
+Pending, retry and dead tickets never expire through this setting.
+
+### Offline upgrade from 0.0.1
+
+Stop new enqueue, settle or explicitly retire pending work, request stop and wait
+for the committed stop token, then remove this database from the allowlist and
+reload. Stop PostgreSQL, install the matching 0.0.2 library/SQL package for its
+major and CPU, and restart. In each affected database run
+`ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2';`, then verify configuration,
+re-add the database to the allowlist and explicitly start delivery. All databases
+using this shared library must be upgraded before resuming their senders.
+The SQL upgrade preserves target identities, receipts, policies and quotas;
+existing targets receive pool defaults 1/1. Never replace a loaded library in a
+running PostgreSQL process. This procedure does not upgrade PostgreSQL's major.
 
 ## Development
-
-Image assets use Git LFS. Install it and run `git lfs install` and `git lfs pull`
-after cloning to download the logo master and exports.
 
 Use Rust **1.99.1**, `cargo-pgrx` **0.20.1**, matching Clang/libclang majors and
 server headers for the chosen PostgreSQL major. Select exactly one Cargo feature:
@@ -254,7 +307,8 @@ The harness first runs [pgTAP SQL contracts](tests/tap) for registration, transa
 savepoints, permissions, exact receipts, quotas and control tokens. It uses Perl's
 standard `prove` runner and `psql`; pgTAP is a test dependency only. Install the
 matching `postgresql-<major>-pgtap` package, or pass `--pgtap-sql /path/to/pgtap.sql`
-from a pgTAP source build. `--sql-only` runs these contracts without Docker or Redis.
+from a pgTAP source build. `--upgrade-from /path/to/0.0.1-payload` also runs an
+offline binary replacement and SQL upgrade in the private cluster. `--sql-only` runs these contracts without Docker or Redis.
 
 Network faults, concurrent sessions, native worker crash recovery and physical
 standby promotion use two Redis containers and a controllable network proxy.
@@ -268,7 +322,7 @@ distinguishes measured results from untested branches.
 combinations, including the extracted DEB payload. `scripts/package.sh` collects
 the staged pgrx files into a DEB, archive, build manifest and SHA-256 checksums.
 Full pgrx target bundles are uploaded with CI artifacts. Tagging
-`v0.0.1` runs the same checks before creating release assets; the tag must match
+a version matching Cargo runs the same checks before creating release assets; the tag must match
 Cargo's version. Each archive installer rejects a different PostgreSQL major or
 CPU architecture; PostgreSQL major upgrades require the matching new package.
 
@@ -276,13 +330,6 @@ On Homebrew LLVM builds, pgrx may require `CLANG_NO_DEFAULT_CONFIG=1`,
 `SDKROOT="$(xcrun --show-sdk-path)"` and `LIBCLANG_PATH` pointing to LLVM's `lib`.
 Never copy a library built for one PostgreSQL major or CPU architecture to another.
 
-## Acknowledgments and license
+## License
 
-Built with [PostgreSQL](https://www.postgresql.org/),
-[pgrx](https://github.com/pgcentralfoundation/pgrx),
-[redis-rs](https://github.com/redis-rs/redis-rs) and [rustls](https://rustls.dev/).
-The README, logo asset layout and native-architecture release workflow follow
-[pg_eviltransform](https://github.com/aiyou178/pg_eviltransform).
-
-Project source and original logo assets are [MIT licensed](LICENSE).
-Dependencies retain their respective licenses.
+[MIT](LICENSE).

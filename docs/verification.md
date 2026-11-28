@@ -14,11 +14,11 @@
 | 18.7 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
 | 19.0 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
 
-每组均先生成完整 target bundle，再从 bundle 构建扩展，用仓库的 `scripts/package.sh` 生成 DEB、二进制 tar.gz、BUILD.json 和 SHA256SUMS。测试直接加载 DEB 解包内容，使用一次性 PostgreSQL、两个独立 Redis 8.12.0 主机和故障代理。另通过 Rust/Python 格式检查、安装器五组兼容性测试及包内无图片检查。
+每组均先生成完整 target bundle，再从 bundle 构建扩展，用仓库的 `scripts/package.sh` 生成 DEB、二进制 tar.gz、BUILD.json 和 SHA256SUMS。测试直接加载 DEB 解包内容，使用一次性 PostgreSQL、两个独立 Redis 8.12.0 主机和故障代理。另通过 Rust/Python 格式检查、安装器五组兼容性测试。
 
 十组均已执行回滚与 savepoint、乱序提交、单目标故障及空闲恢复、丢回复与迟到请求、TLS/身份校验、RLS 与 sender 权限、配额、SIGKILL/重启、逻辑恢复、多数据库调度、隔离旧主后的物理提升和卸载验收。每组的 83 条 SQL 断言及 12 组服务用例是重复的平台验证，不扩充下方 A01–A30 的场景分支；原有“部分”缺口仍保留。
 
-本轮对应的远端 Actions 矩阵因账户计费限制未启动；这里记录的是本地 Linux 容器中的已执行结果，不表示远端 CI 成功。发布附件格式与 Actions 一致，Logo 及其他图片不进入二进制发布包。
+本轮对应的远端 Actions 矩阵因账户计费限制未启动；这里记录的是本地 Linux 容器中的已执行结果，不表示远端 CI 成功。发布附件格式与 Actions 一致。
 
 ## PG15–19 本机兼容验收 · 2026-11-27
 

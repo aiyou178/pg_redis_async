@@ -1,0 +1,14 @@
+BEGIN;
+SELECT plan(10);
+SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.0.2','SQL version is upgraded');
+SELECT is((SELECT desired FROM redis_async.database_control),'stopped','upgrade does not reactivate delivery');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE state='retired' AND reason='upgrade_fixture'),1::bigint,'terminal receipt survives upgrade');
+SELECT is((SELECT retired FROM redis_async.stats('a')),1::bigint,'existing quota counts survive');
+SELECT is((SELECT limits->>'active_rows' FROM redis_async.stats('a')),'32','existing capacity configuration survives');
+SELECT is((SELECT min_pool_size FROM redis_async.target WHERE name='a'),1,'old target gets default pool');
+SELECT lives_ok($$SELECT redis_async.set_target_pool('a',2,4)$$,'new pool API works after upgrade');
+SELECT lives_ok($$SELECT redis_async.set_retention('2 days','8 days')$$,'new retention API works after upgrade');
+SELECT ok(NOT has_function_privilege('app','redis_async.set_target_pool(text,integer,integer)','EXECUTE'),'new pool API is not public');
+SELECT ok(NOT has_function_privilege('app','redis_async.set_retention(interval,interval)','EXECUTE'),'new retention API is not public');
+SELECT * FROM finish();
+ROLLBACK;

@@ -225,6 +225,49 @@ BEGIN
 END
 $$;
 
+-- Pool bounds are mutable settings, separate from immutable endpoint identity.
+CREATE FUNCTION redis_async.set_target_pool (target text, min_pool_size integer, max_pool_size integer)
+  RETURNS redis_async.control_token
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, redis_async, pg_temp
+  AS $$
+DECLARE
+  t redis_async.target;
+  d database_control;
+BEGIN
+  IF $1 IS NULL OR $2 IS NULL OR $3 IS NULL OR $2 < 0 OR $3 NOT BETWEEN 1 AND 32 OR $2 > $3 THEN
+    RAISE EXCEPTION 'pool bounds require 0 <= min <= max <= 32 and max >= 1';
+  END IF;
+  PERFORM _track ('@control', 0);
+  SELECT * INTO d FROM database_control FOR UPDATE;
+  SELECT * INTO t FROM redis_async.target a WHERE a.name=$1 AND NOT a.retired;
+  IF NOT FOUND THEN RAISE EXCEPTION 'unknown or retired target'; END IF;
+  IF t.min_pool_size=$2 AND t.max_pool_size=$3 THEN
+    RETURN ROW(d.instance, _database_oid(), $1, (SELECT generation FROM runtime r WHERE r.target=$1), 'pool')::redis_async.control_token;
+  END IF;
+  UPDATE redis_async.target a SET min_pool_size=$2, max_pool_size=$3 WHERE a.name=$1;
+  RETURN _control ($1, 'pool');
+END
+$$;
+
+CREATE FUNCTION redis_async.set_retention (applied interval, retired interval)
+  RETURNS void
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, redis_async, pg_temp
+  AS $$
+BEGIN
+  IF $1 IS NULL OR $2 IS NULL OR NOT isfinite($1) OR NOT isfinite($2) OR $1 <= interval '0' OR $2 <= interval '0' OR extract(year FROM $1) <> 0 OR extract(month FROM $1) <> 0 OR extract(year FROM $2) <> 0 OR extract(month FROM $2) <> 0 THEN
+    RAISE EXCEPTION 'retention intervals must be positive, finite and have no calendar months';
+  END IF;
+  PERFORM _track ('@control', 0);
+  PERFORM FROM database_control FOR UPDATE;
+  INSERT INTO retention_policy (singleton, applied, retired) VALUES (TRUE, make_interval(secs => extract(epoch FROM $1)::double precision), make_interval(secs => extract(epoch FROM $2)::double precision))
+    ON CONFLICT (singleton) DO UPDATE SET applied=EXCLUDED.applied, retired=EXCLUDED.retired;
+END
+$$;
+
 CREATE FUNCTION redis_async._prefixes (p text[])
   RETURNS boolean
   LANGUAGE sql

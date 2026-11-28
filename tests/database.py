@@ -8,7 +8,7 @@ from pathlib import Path
 import psycopg
 
 
-def installation(root, package):
+def installation(root, package, previous=None):
     # Preserve the compiled bin/share/lib relative layout. PG15–17 have no
     # extension_control_path; relocation keeps tests away from the host install.
     paths = {
@@ -30,9 +30,14 @@ def installation(root, package):
     extensions.mkdir(exist_ok=True)
     for source in control.parent.glob("pg_redis_async*"):
         shutil.copy2(source, extensions / source.name)
+    if previous:
+        for source in next(previous.rglob("pg_redis_async.control")).parent.glob(
+            "pg_redis_async--*.sql"
+        ):
+            shutil.copy2(source, extensions / source.name)
     library = next(
         path
-        for path in package.rglob("pg_redis_async.*")
+        for path in (previous or package).rglob("pg_redis_async.*")
         if path.suffix in (".so", ".dylib")
     )
     shutil.copy2(library, private["pkglibdir"] / library.name)
@@ -59,6 +64,10 @@ def contracts(pg, socket, pgtap_sql=None):
                 (target, f"tap-{target}.invalid"),
             )
         connection.execute((tests / "consumer.sql").read_text())
+    tap(pg, socket, "contracts", sorted(tests.glob("tap/*.sql")))
+
+
+def tap(pg, socket, database, files):
     # Use Perl's official TAP harness, not a Python TAP/assertion implementation.
     runner = shlex.join(
         [
@@ -68,12 +77,12 @@ def contracts(pg, socket, pgtap_sql=None):
             "--host=" + str(socket),
             "--username=postgres",
             "--port=5432",
-            "--dbname=contracts",
+            "--dbname=" + database,
             "--file",
         ]
     )
     subprocess.run(
-        ["prove", "--verbose", "--exec", runner, *sorted(tests.glob("tap/*.sql"))],
+        ["prove", "--verbose", "--exec", runner, *files],
         check=True,
     )
     print("PASS pgTAP SQL contracts", flush=True)

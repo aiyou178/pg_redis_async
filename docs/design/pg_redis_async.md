@@ -1,8 +1,8 @@
 # pg_redis_async 第一版设计规格
 
-状态：**V1 契约，首个实现版本 0.0.1**。日期：2026-11-27。项目：PGRedisAsync。
+状态：**V1 契约，0.0.2 未发布修订（首发 0.0.1）**。日期：2026-11-28。项目：PGRedisAsync。
 
-本文规定设计与验收要求。0.0.1 实现的安装步骤、SQL 约束与运维流程见 [README](../../README.md)；验收矩阵是发布判据，不代表通过结果。
+本文规定设计与验收要求。当前源码的安装步骤、SQL 约束与运维流程见 [README](../../README.md)；验收矩阵是发布判据，不代表通过结果。
 
 本文只描述 PGRedisAsync 扩展本身的接口、持久化队列、后台投递、故障语义与验收边界。消费者项目的表、业务路由、缓存键和部署方式不属于本文，读者不需要了解任何特定消费者即可评审本规格。
 
@@ -12,7 +12,7 @@
 
 ## 1. 目的、边界与保证
 
-`pg_redis_async` 是面向 **PostgreSQL 15–19（各 major 基线见上） / `pgrx 0.20.1`（Rust 1.99.1+）** 的通用扩展，不强依赖其他第三方队列扩展。业务事务把“某个逻辑对象需要刷新”写入同库的 logged outbox；PostgreSQL 原生后台进程在提交后读取最新已提交数据，向一个或多个显式配置、彼此独立的 Redis 目标投递，并保存每个目标的精确回执。业务进程无需另起 Python、Rust 服务或其他应用 worker。
+`pg_redis_async` 是面向 **PostgreSQL 15–19（各 major 基线见上） / `pgrx 0.20.1`（Rust 1.99.1+）** 的通用扩展，不强依赖其他第三方队列扩展。业务事务把“某个逻辑对象需要刷新”写入同库的 logged outbox；PostgreSQL 原生后台进程在提交后读取最新已提交数据，向一个或多个显式配置、彼此独立的 Redis 目标投递，并保存每个目标的精确回执。业务进程无需另起 Python、Rust 服务或其他应用 worker。直接在现有业务数据库安装扩展，无需单独建立投递数据库；outbox 与源表同库。launcher 只使用现有 `postgres` 维护库发现 allowlist，不把工作搬到维护库。Redis 逻辑 DB 默认为 0，也无需专门新建 DB；前缀/fence 隔离仍不可省。
 
 PG15/16 的原生 BGW API 不提供 NOLOGIN 连接绕过标志：sender 只在连接初始化期间使用原生初始身份，随后立即执行会话身份降权；每笔后续 SQL 事务均使用 security-restricted 上下文，事务边界恢复原生上下文。任何投影或消费者 SQL 都在降权后执行；禁止通过 SET/RESET ROLE、SESSION AUTHORIZATION 恢复初始身份。PG17–19 使用原生 NOLOGIN 连接标志。所有 major 的真实服务用例均须验证 current_user、session_user、会话授权 GUC 和非超级用户状态，并尝试被禁止的提权。
 
@@ -101,13 +101,17 @@ V1 使用标准 PostgreSQL 的 logged 表和原生后台进程。`pgmq` 是可�
 | `tls_mode` | `verify_full` 或显式 `disabled`；默认建议 `verify_full`，不提供跳过证书验证模式 |
 | `tls_server_name`, `ca_ref` | TLS 校验期望名称默认取 host；校验 CA 链及主机名/IP SAN，发送适用的 SNI。引用无效即失败；证书/CA 材料同样不得嵌入业务事件 |
 | `credentials_ref` | 引用受保护凭据文件中的 ACL username/password 或经审核的同类材料；NULL 明确表示无 AUTH，仅管理员可选，不因认证失败改用 NULL |
+| `min_pool_size`, `max_pool_size` | 每目标独立物理连接池的最小空闲/最大总连接数，默认 1/1；`0 <= min <= max <= 32` 且 max≥1；不跨目标、数据库、凭据 generation 共池 |
 | `enabled` | 创建时 false；只控制发送，false 时仍可入队。与消费者是否继续产生该目标的路由无关 |
 
-每目标独立 socket、认证状态、DB、TLS 会话、pipeline、deadline 与 backoff。不得跨目标共用 SELECT 过的 socket。不同目标可指向不同主机，或同主机不同 DB；禁止把同一物理 keyspace 的别名当独立目标并发写入。扩展只能校验配置中的明显重复，DNS 别名/代理后的实际重叠由运维确认。
+每目标使用 bb8 0.9.1 管理独立连接池、认证状态、DB、TLS 会话、pipeline、deadline 与 backoff。不得跨目标共用 SELECT 过的 socket。不同目标可指向不同主机，或同主机不同 DB；禁止把同一物理 keyspace 的别名当独立目标并发写入。扩展只能校验配置中的明显重复，DNS 别名/代理后的实际重叠由运维确认。
+
+Redis 版本兼容范围随 redis-rs 1.8.0 客户端，扩展不设置最低服务器版本门槛。使用者必须核对实际 server 的命令、模块及 ACL；客户端能连接不代表投影所需命令存在。握手验证 AUTH（配置时）、SELECT、CONFIG GET maxmemory-policy、EVAL fence 与 SCRIPT LOAD，借用时校验持久 fence；投影声明的 required_capabilities 用 COMMAND INFO 检查。按计划使用 SET/DEL/PEXPIREAT/PERSIST/JSON.SET 等命令。8.12.0 仅为已验收的 Redis 版本，不是最低要求。客户端上游的 Cluster/Sentinel 能力不代表本扩展提供相应发现或路由。
 
 ### 3.2 配置修改、暂停与轮换
 
 - endpoint 身份（host/port/DB、TLS 模式和期望服务身份）创建后固定。`configure_target` 遇到已存在且身份不同的名称必须拒绝，即使当前没有 pending 行；绝不能把旧回执悄悄重定向。
+- `set_target_pool(target,min_pool_size,max_pool_size)` 仅管理员可调用，同事务提交且支持回滚/savepoint。相同数值不变更 generation；改变数值使目标 generation 递增，旧池关闭，未确认 batch 保留重试，新池取得新 epoch。它不替换 endpoint 身份，也不是 quiescent 屏障。
 - 凭据或 CA 轮换仅适用于同一服务身份。管理员提交新引用/加载新文件 generation 后，仅该目标停止取新 batch、排空或中止旧连接、重连验证。此前无法确认的 batch 保留待重试；不标记成功、不把所有行转成 dead。
 - `set_enabled(false)` 在提交后生效，阻止该目标取新 batch。已投递的 batch 可能仍在完成；它不是立即停止 Redis 写入的屏障。
 - 需要切换写入者时，提交暂停请求后调用 `wait_quiescent` 等待具体控制 generation。只有本地无 in-flight 且旧会话已排空/隔离，才能返回 quiescent；单纯关闭客户端 socket 不足以证明服务端不再执行旧命令，见 §5.4。
@@ -166,7 +170,7 @@ launcher 与 per-DB worker 在启动、崩溃重启、提升后和周期 sweep �
 }
 ```
 
-允许的语义原语为：字符串权威替换 SET、JSON 根文档权威替换 JSON.SET、明确键集合 DEL、值与 TTL 的原子组合、注册命名脚本。JSON/HEXPIRE 等命令能力仅在使用它的投影要求时启用，不要求所有 Redis 安装模块；缺少能力使该投影/目标失败，不退回不等价操作。具体协议和最小 Redis 版本见 §12 待决定项。
+允许的语义原语为：字符串权威替换 SET、JSON 根文档权威替换 JSON.SET、明确键集合 DEL、值与 TTL 的原子组合、注册命名脚本。JSON/HEXPIRE 等命令能力仅在使用它的投影要求时启用，不要求所有 Redis 安装模块；缺少能力使该投影/目标失败，不退回不等价操作。Redis 版本兼容与目标命令验证见 §3.1。
 
 没有源对象时应返回明确 DEL/负值计划，不能把 SQL NULL 当“同步成功”；空计划仅可用显式 `{"operations":[],"noop":true}` 表示经投影验证无需写入，回执记录 noop 原因。相同 identity 的刷新应为可重复替换/删除；不接受 INCR、LPUSH、发消息等不可重复事件。命名脚本也须满足重试安全，注册并不自动证明幂等。
 
@@ -174,9 +178,11 @@ TTL 必须显式为 none/PERSIST、绝对到期时间，或经业务批准可在
 
 V1 单次计划有界；超过上限返回明确错误，不能截断后标 applied。跨大量子对象的依赖展开由消费者分页、持久化游标、入队各 identity，并在自身定义的父任务层聚合回执；V1 不内置消费者的父子关系，也不把“第一页已发送”当整个展开完成。
 
+连接池 min 指尽力维持的空闲连接数，max 包含借出连接。即使 min=0，活跃目标也先完成一次 fenced 连接。超出 min 的空闲连接 60 秒后可回收，5 秒检查一次；网络不可用时不能保证 min。借用/校验/执行共享 2 秒 command 截止时间，物理握手各受 2 秒 connect 限制；不会在业务线程建立池。池 owner 销毁时先关闭生命周期标志并 abort 所有已登记 driver；迟到的新连接也必须丢弃。总配置上限为每库 16×32 个 Redis socket，另计 PostgreSQL 自身连接及临时连接拆除延迟，不得据此当吞吐承诺。
+
 ### 5.2 公平调度和准确确认
 
-每个数据库至多一个活动 sender。它对 enabled 且有到期工作的目标轮转调度；每目标至多一个 in-flight batch，有独立非阻塞连接状态机。入队配额已满不应禁止存量投递或清理，否则无法释放容量。DNS、TLS、AUTH、connect/read/write 均须可中断且有截止时间，不能在一个目标上阻塞整个进程等待 2 秒后才服务其他目标。
+每个数据库至多一个活动 sender。它对 enabled 且有到期工作的目标轮转调度；每目标至多一个 in-flight batch，有独立非阻塞连接池状态机。池上限不改变 batch 并发数。入队配额已满不应禁止存量投递或清理，否则无法释放容量。DNS、TLS、AUTH、connect/read/write 均须可中断且有截止时间，不能在一个目标上阻塞整个进程等待 2 秒后才服务其他目标。
 
 每轮采用**单 sender、无落盘处理租约**模型：在短只读 `READ COMMITTED` 事务中按行数、操作数、字节数与 CPU/SQL 时间预算读取一批 `outbox_active` 中**已提交且可见**的 pending/due retry 行，完成 SQL 投影后立即释放 SQL 事务，不向 PG 写中间处理租约更新；`in_flight` 仅存于共享内存供观测与 `wait_quiescent` 判定。消息本身只经过一次入队 INSERT 和一次确认迁移；同事务另有配额桶与统计更新。
 
@@ -198,7 +204,7 @@ Redis 已执行但回复丢失、PG ack 事务失败、worker 在 Redis 成功�
 
 还有一个必须单独解决的竞态：旧连接超时后其服务端命令可能迟到，新连接的刷新可能先完成。仅有“每目标一个本地 batch”或关闭 socket 不能证明旧命令不会随后覆盖新值。V1 的要求是：**重连切换及 quiescent 成功前必须建立旧会话隔离，旧会话不能在新会话之后继续有效写入**。不能以唯一 seq、最大 ack 或幂等 SET 取代该隔离。
 
-0.0.1 使用保留键 `__pg_redis_async:<安装 UUID>:<数据库 OID>:<目标名>`。由管理员在隔离的新键空间中用 20 个零和 `NX` 初始化，无 TTL。sender 在 PG 单独提交递增 epoch，把它编码为等宽十进制字符串。Redis 安装脚本要求保留键存在且持久，并且新值严格大于旧值。确认安装后，sender 才在 PG 按当前配置 generation 登记该会话获准发送。每个写入脚本在同一原子单元内检查 epoch。丢失安装回复时不能发送；新连接分配更大的 epoch，迟到安装也不能恢复旧会话。PG 控制 token 同时绑定安装 UUID 和数据库 OID。
+0.0.1 使用保留键 `__pg_redis_async:<安装 UUID>:<数据库 OID>:<目标名>`。由管理员在隔离的新键空间中用 20 个零和 `NX` 初始化，无 TTL。sender 在 PG 单独提交递增 epoch，把它编码为等宽十进制字符串。Redis 安装脚本要求保留键存在且持久，并且新值严格大于旧值。确认安装后，sender 才在 PG 按当前配置 generation 登记该会话获准发送。每个写入脚本在同一原子单元内检查 epoch。丢失安装回复时不能发送；新连接分配更大的 epoch，迟到安装也不能恢复旧会话。PG 控制 token 同时绑定安装 UUID 和数据库 OID。0.0.2 的池内所有连接共用同一 epoch：只有首次握手安装该 epoch，补建连接只确认 fence 当前等于 token 且 PTTL=-1，绝不重新安装。补建连接失败不能恢复旧 epoch；任一投递发生目标错误/响应不确定时整池失效，下一次投递必须提交新 epoch。确定的事件错误可以保留健康池。
 
 暂停时，有写权限的旧会话必须被新的 Redis 屏障隔离。如果从未授予写权限，或最近一次写权限已被确认隔离，PG 持久记录可以证明静止，即使其后有未成功的握手。运行时永不重建缺失的保留键。
 
@@ -456,7 +462,7 @@ SELECT redis_async.wait_synced(
 
 ### 9.3 可观测性
 
-`stats` 至少提供每目标与数据库维度的 pending/retry/dead/applied/retired 数、最老待办年龄（含暂停/backoff）、最近成功 ack 时间、下一次重试、连续连接失败、事件错误计数、积压字节预算、共享内存 `in_flight` 数、配置/连接 generation、`oldest_retained_terminal_at`、pause/stop 期望与完成状态、worker PID/启动时间/发现延迟、最近一轮调度时间。计数可分精确与估计，但必须标明，不能像 `pgmq.metrics()` 那样在每次监控抓取时无界全表扫描大表。监控角色（如 `pg_monitor`）仅可获授脱敏聚合入口 `stats`，严禁直接授予 `outbox_active` 或 `logical_key` 列的 `SELECT` 权限。
+`stats(target).limits.pool` 暴露配置的 min/max（非实时连接计数），`database_stats().retention` 暴露生效的 applied/retired 时长。`stats` 至少提供每目标与数据库维度的 pending/retry/dead/applied/retired 数、最老待办年龄（含暂停/backoff）、最近成功 ack 时间、下一次重试、连续连接失败、事件错误计数、积压字节预算、共享内存 `in_flight` 数、配置/连接 generation、`oldest_retained_terminal_at`、pause/stop 期望与完成状态、worker PID/启动时间/发现延迟、最近一轮调度时间。计数可分精确与估计，但必须标明，不能像 `pgmq.metrics()` 那样在每次监控抓取时无界全表扫描大表。监控角色（如 `pg_monitor`）仅可获授脱敏聚合入口 `stats`，严禁直接授予 `outbox_active` 或 `logical_key` 列的 `SELECT` 权限。
 
 日志用稳定错误类别、目标名、受限 ticket/控制 generation；不记录密码、DSN、logical key、Redis 值、命令参数或可能含秘密的原始 SQL 异常。原始队列/dead 详情仅管理员可查且仍须脱敏。指标 label 只用受上限控制的目标/类别，避免键、ticket、事务号形成无界 label。最大 seq 可用于诊断，禁止命名为“已同步水位”。
 
@@ -482,16 +488,17 @@ SELECT redis_async.wait_synced(
 
 ### 10.3 终态清理与保留窗口
 
-`applied` 与 `retired` 仅以窄行形式保存在 `receipt_terminal`（不含 `logical_key` 与 payload），分别自 `terminal_at` 起至少保留支持窗口（建议 24 h）与审计窗口（建议 7 d）。清理只处理 `receipt_terminal` 中到期终态，按有界 batch 删除（或按时间范围分区整区淘汰）并更新该目标的 `oldest_retained_terminal_at` 等时间型观测元数据。`outbox_active` 中的 `dead`/`pending`/`retry` 绝不因旧或 paused 被清理。`retired` 仍不等于成功；清理后不会生成可用于单票判定的序号水位。
+`applied` 与 `retired` 仅以窄行形式保存在 `receipt_terminal`（不含 `logical_key` 与 payload），分别自 `terminal_at` 起保留支持窗口（默认 24 h）与审计窗口（默认 7 d）。0.0.2 管理接口 `set_retention(applied interval,retired interval)` 按数据库配置两种窗口，仅管理员可调用；要求正且有限、不含日历年/月，天规范为固定 24 h。配置以单独的可 dump 表保存，默认无行时取默认值；逻辑恢复带回显式保留策略，但不恢复 sender 运行意图/旧安装身份。清理只处理 `receipt_terminal` 中到期终态，按有界 batch 删除（或按时间范围分区整区淘汰）并更新该目标的 `oldest_retained_terminal_at` 等时间型观测元数据。`outbox_active` 中的 `dead`/`pending`/`retry` 绝不因旧或 paused 被清理。`retired` 仍不等于成功；清理后不会生成可用于单票判定的序号水位。
 
-保留窗口内终态配额不足时背压新入队，而不是提前删除已承诺可等待的票；由于取消了逐行 `receipt_expiry` 墓碑表，清理终态本身直接释放空间，不会出现“清理需要写墓碑却因墓碑满而卡死”的死锁。管理员降低保留期不得追溯破坏已有承诺，需先排空旧窗口或显式公告管理性失效。autovacuum/索引维护及清理成本计入预算。
+保留窗口内终态配额不足时背压新入队，而不是提前删除已承诺可等待的票；由于取消了逐行 `receipt_expiry` 墓碑表，清理终态本身直接释放空间，不会出现“清理需要写墓碑却因墓碑满而卡死”的死锁。缩短窗口明确作用于已存在的 terminal_at，使其可在下一轮清理过期；调用者须据此调整等待方的预期。延长窗口不能找回已删除证明。配置提交前的已启动清理可按其旧快照完成；暂停/停止 sender 可使清理滞后，保留期不是精确删除时刻。autovacuum/索引维护及清理成本计入预算。
 
-## 11. 0.0.1 默认值与可调整预算
+## 11. 0.0.2 默认值与可调整预算
 
 | 参数/预算 | 初始建议 | 说明 |
 | --- | --- | --- |
 | 数据库 sender 上限 | 4 | launcher 另占 1 slot，并与其他 PG 后台扩展预留容量 |
-| 每库目标上限 | 16 | 每目标一独立连接；提高需容量评估 |
+| 每库目标上限 | 16 | 每目标独立池；提高需容量评估 |
+| 每目标池 min/max | 1/1，可配 min≥0、1≤max≤32、min≤max | min 为最小空闲目标；每目标仍最多一个 in-flight batch；不承诺池饱满或吞吐提升 |
 | 每目标 batch | 128 行、512 操作、1 MiB 编码请求，先到者为准 | 单回执不能超计划上限；不能拆坏原子组 |
 | 热键批内吸收上限 | 128 行/批 | 仅合并同 `(target, projector_version, logical_key)` 到期行并逐票精确确认 |
 | 无通知 sweep | launcher 500 ms，空闲 sender 250 ms | 包括启动恢复；不是延迟 SLO |
@@ -500,7 +507,7 @@ SELECT redis_async.wait_synced(
 | backoff | 100 ms–30 s，带 jitter | 目标连接失败与事件错误分开计数 |
 | 确定事件错误预算 | 10 次 | 非网络失败次数；需验证 poison 不饿死其他身份 |
 | wait 默认/上限 | 200 ms / 30 s | 每调用最多 1024 个不同 ticket；不承诺 200 ms 必定完成 |
-| applied/retired 最小保留 | 24 h / 7 d | 仅存窄行 `receipt_terminal`，从 `terminal_at` 起算；清理后只更新时间型观测元数据，不用于单票判定 |
+| applied/retired 保留默认 | 24 h / 7 d，管理员可配置 | 仅存窄行 `receipt_terminal`，从 `terminal_at` 起算；清理后只更新时间型观测元数据，不用于单票判定 |
 | 清理/重放 batch | 每种终态每轮 100 行 / 重放默认 100、最多 1000 行 | 管理操作也须有总行数/时间上限 |
 | logical key / 单票投影输出 | 1 KiB / 256 KiB | 具体字节编码与协议上限要固定 |
 | 每目标/每库 outstanding 软、硬配额 | active 65,536 / 262,144 行；terminal 各为对应 active 的 4 倍；字节预算见 README | 分别约束 `outbox_active` 与 `receipt_terminal` 的行数/估算字节 |
@@ -509,14 +516,14 @@ SELECT redis_async.wait_synced(
 
 ## 12. 实现决策与发布前验证
 
-| 编号 | 0.0.1 已选方案 | 尚待验证或决定 |
+| 编号 | 当前已选方案 | 尚待验证或决定 |
 | --- | --- | --- |
-| O1 工具链 | PG15–19、pgrx 0.20.1、Rust 1.99.1；每个 major / amd64、arm64 单独构建、打包并验收；Redis 客户端 1.8.0 + rustls | 具体提交的十组矩阵结果以 CI 为准；将来的 SQL 升级、其他 Redis 版本和生产性能须另行验证 |
+| O1 工具链 | PG15–19、pgrx 0.20.1、Rust 1.99.1；每个 major / amd64、arm64 单独构建、打包并验收；Redis 客户端 1.8.0 + rustls | 具体提交的十组矩阵结果以 CI 为准；0.0.1→0.0.2 离线升级、其他 Redis 版本和生产性能须逐提交验证 |
 | O2 生命周期 | 持久 SIGHUP allowlist、每库排他锁、超额时 5 秒轮换；持久停止意图 + 共享内存提示 | 部署预留 worker slots，实测大量库同时恢复时的延迟 |
 | O3 迟到写入 | 先提交递增 epoch，再在 Redis 安装，再按 generation 授予写权限；缺键拒写；不依赖 CLIENT KILL | 部署验证保留键 ACL、逐出策略和主机 fencing；断电回档需重建 |
 | O4 存储 | 活跃表、窄终态表、16 个配额桶；入队同时预留终态容量；锁竞争可能保守拒绝。清理后不推断历史 | 测 WAL、autovacuum、bloat 和长期离线后恢复吞吐，再决定是否时间分区 |
 | O5 身份与密钥 | 预建 NOLOGIN sender；session_user 归属，受限 invoker 投影；0600 文件和按目标轮换 | 部署演练 CA 替换、权限错误和提升节点材料配发 |
-| O6 ABI | 显式 composite 票/等待结果、generation 控制 token；受限脚本模板与版本化投影 | 未来不兼容接口须新版本及迁移；首发没有前一版本的升级包 |
+| O6 ABI | 显式 composite 票/等待结果、generation 控制 token；受限脚本模板与版本化投影 | 0.0.2 提供 0.0.1 离线升级 SQL，保留终态回执与配置并补充默认池；未来不兼容接口须新版本及迁移 |
 | O7 容量与延迟 | 有限行/估算字节、deadline 与 poison 预算；applied 到 Redis 回复 | 业务负载下的容量阈值和延迟 SLO；不保证 AOF/副本持久化 |
 | O8 队列依赖 | 不要求安装 pgmq 或其他扩展 | 只有满足 §2.1 全部条件才重做队列选型 |
 
@@ -564,6 +571,9 @@ SELECT redis_async.wait_synced(
 | A28 | 入队后尝试 PREPARE TRANSACTION；再回滚并恢复正常 DML | V1 明确拒绝，不出现未提交发送或无法回收控制状态；后续事务可正常工作 |
 | A29 | 卸载/升级前检查存量与投影版本；销毁测试库并重新启动 launcher | 未终结工作/活跃连接时禁止危险卸载；停、隔离、移除发现后可安全 drop，不自动重连旧测试目标 |
 | A30 | 高并发 ack 迁移 `outbox_active -> receipt_terminal` 时持续执行 `receipt_status`/`wait_synced`；另测 `pg_dump` 逻辑恢复到新库 | 单快照查票全程零假 `unknown`；逻辑恢复的新库默认 inert、不自动向旧目标发送，也不带入旧库有效回执 |
+| A31 | min/max 配置、相同值、NULL/负值/越界、savepoint rollback、仅 B 缩容、杀死连接；用 CLIENT LIST 观察实际连接 ID | min/max 生效且有界、健康连接复用、B 旧连接关闭而 A epoch 不变；min=0 可按需连接；修复不突破上限；多连接下丢回复/迟到写入仍 fencing |
+| A32 | 设置/回滚保留窗口，终态跨过独立窗口，缩短/延长、逻辑 dump/restore | applied/retired 独立过期，清理后 unknown，不删 pending/retry/dead；预算准确；配置恢复但 sender 惰性；无限/日历月及非正值拒绝 |
+| A33 | 私有安装先启动 0.0.1，明确退休积压并保留回执/配额，停止后换 0.0.2 库并执行 SQL 升级 | 版本匹配、目标/终态回执/授权/配额保留；旧目标默认池 1/1；新管理 API 非 PUBLIC；不自动恢复投递 |
 
 ### 13.3 性能、容量与交付证据
 
@@ -580,3 +590,5 @@ SQL 内可验证的注册、事务/savepoint、权限、配额、回执和控制
 - [PostgreSQL 18 Background Worker Processes](https://www.postgresql.org/docs/18/bgworker.html)：原生 launcher/dynamic worker 生命周期与 recovery start 条件；0.0.1 使用这些原生机制及其 pgrx 绑定。
 - [Redis pipelining](https://redis.io/docs/latest/develop/using-commands/pipelining/)：pipeline 是批量往返优化。
 - [Redis transactions](https://redis.io/docs/latest/manual/transactions/) 与 [Lua scripting](https://redis.io/docs/latest/develop/interact/programmability/eval-intro/)：隔离执行、回复及错误语义；不能据“原子”推导出运行错误回滚或跨 PG/Redis 原子提交。
+
+连接池依赖参考：[bb8 0.9.1](https://docs.rs/bb8/0.9.1/bb8/)、[redis-rs 1.8.0](https://docs.rs/redis/1.8.0/redis/)。

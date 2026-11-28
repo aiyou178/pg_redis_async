@@ -4,9 +4,9 @@
 
 # pg_redis_async
 
-[English](README.md) | [Logo 素材](assets/logo) | [设计规格](docs/design/pg_redis_async.md) | [验收记录](docs/verification.md)
+[English](README.md) | [设计规格](docs/design/pg_redis_async.md) | [验收记录](docs/verification.md)
 
-> **早期 Beta 阶段，不适合生产环境使用。** **0.0.1** 仅用于开发、测试和评估，接口与行为可能变更。
+> **早期 Beta 阶段，不适合生产环境使用。** 源码版本 **0.0.2 尚未发布**，仅用于开发、测试和评估，接口与行为可能变更。已发布的 **0.0.1** 包不含下文新增的连接池/保留期配置接口。
 
 由 PostgreSQL 原生后台进程投递的事务性 Redis outbox。
 
@@ -14,7 +14,7 @@
 
 - logged 队列与业务 DML 同提交，支持回滚和 savepoint。
 - `(target, seq)` 精确回执，提交后可以换连接等待。
-- 每个目标独立连接、TLS 校验、超时与退避。
+- 每个目标独立连接池，可配置 min/max、TLS 校验、超时与退避。
 - 至少一次投递，Redis 会话屏障阻止旧请求迟到覆盖。
 - 有限配额、逐目标死信、原票重放、暂停和持久停机。
 
@@ -26,14 +26,14 @@
 | --- | --- |
 | PostgreSQL | **15.10+、16.6+、17.2+、18.7+ 或 19.x**；构建和运行的 major 必须匹配 |
 | Rust / pgrx | 源码构建使用 **1.99.1 / 0.20.1** |
-| Redis | 独立可写 endpoint；验收使用 **8.12.0** |
+| Redis | 版本范围随 redis-rs 客户端；配置独立可写 endpoint |
 | 其他 PG 扩展 | 无 |
 
-使用 `JSON.SET` 的计划要求目标提供该命令。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
+扩展不硬编码 Redis 最低版本，版本兼容范围随 [redis-rs](https://docs.rs/redis/1.8.0/redis/)。使用者须自行核对实际目标支持所需命令、模块和 ACL；`JSON.SET` 仅在使用它的计划中必需。**8.12.0** 是验收版本，不是版本下限；当前不做 Cluster/Sentinel 拓扑发现。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
 
 ### 服务端软件包
 
-[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。`v0.0.1` 发布后，可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。下面以 PG18 为例。
+[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。已发布的 `v0.0.1` 可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。新增配置接口需构建尚未发布的源码。下面以 PG18 为例。
 
 ```sh
 sha256sum -c pg_redis_async-0.0.1-pg18-linux-amd64.SHA256SUMS
@@ -44,16 +44,17 @@ sudo apt install ./postgresql-18-pg-redis-async_0.0.1_amd64.deb
 
 ### 在 PostgreSQL 中启用
 
-保留现有配置，把 `pg_redis_async` 加入 `shared_preload_libraries` 并重启。每集群先创建一次受限 sender 角色，再在需要管理的数据库创建扩展：
+保留现有配置，把 `pg_redis_async` 加入 `shared_preload_libraries` 并重启。每集群先创建一次受限 sender 角色，然后连接**现有业务数据库**直接创建扩展。无需单独建投递库；outbox 与业务表必须同库，才能随业务 DML 原子提交：
 
 ```sql
 CREATE ROLE redis_async_sender NOLOGIN;
+SELECT current_database(); -- 当前业务数据库
 CREATE EXTENSION pg_redis_async;
 SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
--- 0.0.1
+-- 0.0.2（源码构建）
 ```
 
-launcher 连接维护库 `postgres`，只派生 allowlist 中的非模板数据库。新库默认 paused，新目标默认 disabled。
+launcher 仅使用现有维护库 `postgres` 发现目标库，不在那里存储投递工作；只向 allowlist 中的非模板业务库派生 sender。新库默认 paused，新目标默认 disabled。
 
 | 设置 | 默认值与含义 |
 | --- | --- |
@@ -76,6 +77,7 @@ SELECT redis_async.configure_target(
   name => 'cache', redis_host => 'redis.example.invalid',
   tls_mode => 'verify_full', ca_ref => 'internal_ca',
   credentials_ref => 'cache_writer');
+SELECT redis_async.set_target_pool('cache', min_pool_size => 1, max_pool_size => 4);
 SELECT fence_key FROM redis_async.stats('cache');
 ```
 
@@ -91,6 +93,10 @@ SELECT fence_key FROM redis_async.stats('cache');
 省略 `ca_ref` 时使用公共根证书。`credentials_ref => NULL` 明确表示无 AUTH；明文 TCP 必须显式设为 `tls_mode => 'disabled'`。连接失败不会回退到匿名认证、关闭 TLS 校验或其他目标。
 
 **仅在全新、已隔离的键空间初始化返回的 fence key。** 在指定 Redis DB 用 `SET <key> 00000000000000000000 NX` 写入 20 个零，不设 TTL。使用 `noeviction` 或 `volatile-*`，保护 `__pg_redis_async:*` 不被其他写入者修改，sender ACL 只覆盖自己的保留键和业务前缀。键丢失或 Redis 回档时，先隔离旧会话，再用新目标身份重建，不直接将旧 fence 重置为零。完整命令/ACL 要求见[操作说明](docs/operations.zh-CN.md)。
+
+`set_target_pool(target, min_pool_size, max_pool_size)` 为每库 sender 的每个目标配置真实连接池，默认 **1/1**，范围 `0 <= min <= max <= 32` 且 `max >= 1`。min 是尽力维持的空闲连接数，max 包含借出连接。即使 min=0，活跃目标仍先做一次 fenced 握手。超出 min 的空闲连接 60 秒后可回收，每 5 秒检查；借用、校验及执行共用 2 秒截止时间。目标不可达时无法保证 min。池大小不改变每目标最多一个在途 batch，增大 max 不承诺吞吐提升。
+
+不同配置提交后关闭旧池并建立新 epoch；未确认工作重新投影重试，相同配置不轮换。凭据/安全轮换或响应不确定会丢弃受影响的整池。补建连接共用当前 epoch，只校验已有 fence，不能重新安装旧屏障。`stats(target).limits->'pool'` 可查配置。不跨目标或 Redis DB 共享连接。Redis 也可直接使用 DB 0，无需单独建逻辑 DB，但仍须隔离业务前缀和 fence。
 
 ### 注册读取当前状态的投影
 
@@ -131,7 +137,8 @@ fence 初始化后，启用目标、启动库投递，并更新 allowlist：
 ```sql
 SELECT redis_async.set_enabled('cache', true);
 SELECT redis_async.request_worker_start();
--- 改为实际数据库名。ALTER SYSTEM 要在事务外执行。
+-- 改为当前业务库名，并保留 allowlist 的其他库名。
+-- appdb 只是示例，ALTER SYSTEM 要在事务外执行。
 ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
 SELECT pg_reload_conf();
 ```
@@ -169,12 +176,20 @@ SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
 - 卸载/离线升级：先停止新入队，处理或明确退休积压；提交 stop 并等 stopped，再移出 allowlist、reload 后操作。
 - **提升新主前先隔离旧主的 Redis 写路径。** 逻辑恢复生成新安装身份，保持 paused，不带旧回执。
 
-队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。applied 至少保留 24 小时，retired 至少 7 天，清理后查询为 unknown。
+队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。管理员可在当前数据库配置终态保留期：
+
+```sql
+SELECT redis_async.set_retention(applied => interval '48 hours', retired => interval '14 days');
+SELECT redis_async.database_stats()->'retention';
+```
+
+默认 applied **24 小时**、retired **7 天**，从 `terminal_at` 起算。要求正且有限的时长，不接受日历月/年；天换算为固定 24 小时。配置同事务提交，并随逻辑配置备份恢复。缩短窗口会在下一次有界清理时作用于已有终态时间，因此可能使原本保留中的证明过期；延长不能找回已删除证明。每轮每种终态最多删 100 行，暂停/停止 sender 可能延后清理，因此保留期不是精确删除期限。清理后为 unknown；pending、retry、dead 不按该配置过期。
+
+### 从 0.0.1 离线升级
+
+停止新入队，处理或明确退休积压；提交 stop 并等 stopped，移出 allowlist 并 reload。停止 PostgreSQL，安装匹配 major/CPU 的 0.0.2 库及 SQL 后重启，在每个使用此扩展的库执行 `ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2';`。核对配置后重新加入 allowlist 并显式启动投递。共享该库的所有数据库均升级后才恢复 sender。SQL 升级保留目标身份、回执、策略和配额，旧目标补充 1/1 默认连接池。不要在线覆盖已加载的动态库；该流程不改变 PostgreSQL major。
 
 ## 开发与发布
-
-图片通过 Git LFS 保存。克隆后安装 Git LFS，运行 `git lfs install` 和
-`git lfs pull`，下载 Logo 原图与各尺寸导出。
 
 源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和所选 PostgreSQL major 的服务端头文件。Cargo feature 从 `pg15`、`pg16`、`pg17`、`pg18`、`pg19` 中选择一个，默认 `pg18`。下面以 `PATH` 中的 PG18 为例：
 
@@ -188,16 +203,14 @@ uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 ```
 
-夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
+夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--upgrade-from /path/to/0.0.1-payload` 可同时验证私有集群离线换库及 SQL 升级。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
 
 需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收记录](docs/verification.md)区分实测结果与未测分支。
 
-[CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，`v0.0.1` 标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
+[CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，版本标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
 
 Homebrew LLVM 构建可能需要 `CLANG_NO_DEFAULT_CONFIG=1`、`SDKROOT="$(xcrun --show-sdk-path)"` 和指向 LLVM `lib` 的 `LIBCLANG_PATH`。不同 PostgreSQL major/CPU 架构的动态库不可混用。
 
-## 致谢与许可证
+## 许可证
 
-基于 [PostgreSQL](https://www.postgresql.org/)、[pgrx](https://github.com/pgcentralfoundation/pgrx)、[redis-rs](https://github.com/redis-rs/redis-rs) 和 [rustls](https://rustls.dev/)。README、Logo 素材组织及原生双架构发布流程参考 [pg_eviltransform](https://github.com/aiyou178/pg_eviltransform)。
-
-源码与原创 Logo 使用 [MIT 许可证](LICENSE)，依赖保留各自许可证。
+[MIT](LICENSE)。

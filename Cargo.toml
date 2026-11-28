@@ -1,6 +1,6 @@
 [package]
 name = "pg_redis_async"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 authors = ["PGRedisAsync maintainers"]
 license = "MIT"
@@ -22,6 +22,7 @@ pg18 = ["pgrx/pg18"]
 pg19 = ["pgrx/pg19"]
 
 [dependencies]
+bb8 = "=0.9.1"
 pgrx = "=0.20.1"
 redis = { version = "=1.8.0", default-features = false, features = ["tokio-comp"] }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "sync"] }

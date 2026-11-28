@@ -48,7 +48,7 @@ def rejected(match=None):
         raise AssertionError("expected PostgreSQL rejection")
 
 
-def run(package, image, pgtap_sql=None, sql_only=False):
+def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
     root = Path(tempfile.mkdtemp(prefix="pgra-"))
     sock = root / "s"
     sock.mkdir()
@@ -89,7 +89,7 @@ def run(package, image, pgtap_sql=None, sql_only=False):
         )
 
     try:
-        pg = installation(root, package)
+        pg = installation(root, package, upgrade_from)
         os.environ["PATH"] = str(pg) + os.pathsep + original_path
         cmd(
             pg / "initdb",
@@ -126,6 +126,22 @@ def run(package, image, pgtap_sql=None, sql_only=False):
             c.execute(
                 "CREATE ROLE redis_async_sender NOLOGIN; CREATE ROLE app LOGIN; CREATE ROLE stranger LOGIN; CREATE ROLE redis_async_reader NOLOGIN; CREATE ROLE fixture_monitor LOGIN IN ROLE pg_monitor"
             )
+        if upgrade_from:
+            from upgrade import prepare, verify
+
+            prepare(connect)
+            pgctl("stop")
+            library = next(
+                path
+                for path in package.rglob("pg_redis_async.*")
+                if path.suffix in (".so", ".dylib")
+            )
+            # Replace only inside the private installation, while PG is stopped.
+            private_library = next((root / "installation").rglob(library.name))
+            shutil.copy2(library, private_library)
+            pgctl("start")
+            verify(pg, sock, connect, pgtap_sql)
+        with connect("postgres") as c:
             c.execute("CREATE DATABASE contracts")
             contracts(pg, sock, pgtap_sql)
             c.execute("DROP DATABASE contracts")
@@ -349,6 +365,9 @@ def run(package, image, pgtap_sql=None, sql_only=False):
             "PASS inert installation, explicit targets, verified TLS/auth/select and exact wait",
             flush=True,
         )
+        from pooling import pooling
+
+        pooling(c, q, enqueue, wait, redis)
         with connect(auto=False) as early:
             small = enqueue(early, "a", "one")
             big = enqueue(c, "a", "one")
@@ -573,5 +592,16 @@ if __name__ == "__main__":
         type=Path,
         help="Built pgTAP SQL file when pgTAP is not installed in this PostgreSQL",
     )
+    ap.add_argument(
+        "--upgrade-from",
+        type=Path,
+        help="Previous 0.0.1 package for a private offline binary/SQL upgrade test",
+    )
     args = ap.parse_args()
-    run(args.package.resolve(), args.redis_image, args.pgtap_sql, args.sql_only)
+    run(
+        args.package.resolve(),
+        args.redis_image,
+        args.pgtap_sql,
+        args.sql_only,
+        args.upgrade_from.resolve() if args.upgrade_from else None,
+    )

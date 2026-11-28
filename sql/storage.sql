@@ -60,7 +60,18 @@ INSERT INTO redis_async.database_control DEFAULT VALUES; CREATE TABLE redis_asyn
   ca text CHECK (ca ~ '^[A-Za-z0-9_.-]{1,64}$'),
   retired boolean NOT NULL DEFAULT FALSE,
   retirement_reason text,
+  min_pool_size integer NOT NULL DEFAULT 1,
+  max_pool_size integer NOT NULL DEFAULT 1,
+  CHECK (min_pool_size >= 0 AND max_pool_size BETWEEN 1 AND 32 AND min_pool_size <= max_pool_size),
   CHECK (tls != 'disabled' OR ca IS NULL)
+);
+
+-- Empty means defaults; only explicit policy rows are dumped, avoiding a
+-- default singleton collision during logical restore.
+CREATE TABLE redis_async.retention_policy (
+  singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+  applied interval NOT NULL CHECK (isfinite(applied) AND applied > interval '0' AND extract(year FROM applied)=0 AND extract(month FROM applied)=0 AND extract(day FROM applied)=0),
+  retired interval NOT NULL CHECK (isfinite(retired) AND retired > interval '0' AND extract(year FROM retired)=0 AND extract(month FROM retired)=0 AND extract(day FROM retired)=0)
 );
 
 CREATE UNIQUE INDEX active_endpoint ON redis_async.target (host, port, db)
@@ -281,6 +292,9 @@ CREATE TRIGGER new_target
 -- A logical restore never restores an active sender, fence identity, queue, receipts or ownership slots.
 SELECT
   pg_catalog.pg_extension_config_dump('redis_async.target', '');
+
+SELECT
+  pg_catalog.pg_extension_config_dump('redis_async.retention_policy', '');
 
 SELECT
   pg_catalog.pg_extension_config_dump('redis_async.script', '');

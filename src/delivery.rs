@@ -3,12 +3,15 @@ use redis::{RedisConnectionInfo, aio::MultiplexedConnection as Conn, cmd};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::OpenOptions,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -43,6 +46,8 @@ pub struct Target {
     pub active: bool,
     pub ready: bool,
     pub fence: String,
+    pub min_pool_size: u32,
+    pub max_pool_size: u32,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,7 +122,9 @@ pub enum Failure {
     Event(&'static str),
 }
 pub struct Session {
-    pub epoch: i64,
+    live: Arc<PoolLive>,
+    id: u64,
+    broken: bool,
     token: String,
     conn: Conn,
     driver: tokio::task::JoinHandle<()>,
@@ -126,7 +133,132 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.driver.abort();
+        self.live.drivers.lock().unwrap().remove(&self.id);
     }
+}
+// Pool maintenance may outlive bb8's public handle. Closing the owner must also
+// close its sockets, including a socket registered concurrently with shutdown.
+#[derive(Default)]
+struct PoolLive {
+    closed: AtomicBool,
+    next: AtomicU64,
+    drivers: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+}
+impl PoolLive {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        for driver in self.drivers.lock().unwrap().values() {
+            driver.abort();
+        }
+    }
+}
+pub struct Pool {
+    pub epoch: i64,
+    inner: Option<bb8::Pool<Manager>>,
+    live: Arc<PoolLive>,
+}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.live.close();
+    }
+}
+struct Manager {
+    target: Target,
+    material: Material,
+    epoch: i64,
+    resolver: Arc<tokio::sync::Semaphore>,
+    live: Arc<PoolLive>,
+    initial: Mutex<Option<Session>>,
+}
+impl bb8::ManageConnection for Manager {
+    type Connection = Session;
+    type Error = Failure;
+    async fn connect(&self) -> Result<Session, Failure> {
+        if self.live.closed.load(Ordering::Acquire) {
+            return Err(Failure::Target("pool_closed"));
+        }
+        let initial = self.initial.lock().unwrap().take();
+        let result = match initial {
+            Some(s) => Ok(s),
+            None => open(self, false).await,
+        };
+        if self.live.closed.load(Ordering::Acquire) {
+            return Err(Failure::Target("pool_closed"));
+        }
+        result
+    }
+    async fn is_valid(&self, s: &mut Session) -> Result<(), Failure> {
+        s.broken = true;
+        timeout(
+            DEADLINE,
+            check_fence(&mut s.conn, &self.target.fence, &s.token),
+        )
+        .await
+        .map_err(|_| Failure::Target("pool_checkout_timeout"))??;
+        s.broken = false;
+        Ok(())
+    }
+    fn has_broken(&self, s: &mut Session) -> bool {
+        s.broken || s.driver.is_finished() || self.live.closed.load(Ordering::Acquire)
+    }
+}
+async fn check_fence(c: &mut Conn, key: &str, token: &str) -> Result<(), Failure> {
+    let ok: i64 = cmd("EVAL")
+        .arg("if redis.call('GET',KEYS[1]) == ARGV[1] and redis.call('PTTL',KEYS[1]) == -1 then return 1 else return 0 end")
+        .arg(1).arg(key).arg(token).query_async(c).await
+        .map_err(|_| Failure::Target("fence_check"))?;
+    if ok == 1 {
+        Ok(())
+    } else {
+        Err(Failure::Target("fenced"))
+    }
+}
+pub async fn connect(
+    t: &Target,
+    material: Material,
+    epoch: i64,
+    resolver: Arc<tokio::sync::Semaphore>,
+) -> Result<Pool, Failure> {
+    // Own the lifetime before the first await: cancellation closes every driver.
+    let mut pool = Pool {
+        epoch,
+        inner: None,
+        live: Arc::default(),
+    };
+    let manager = Manager {
+        target: t.clone(),
+        material,
+        epoch,
+        resolver,
+        live: pool.live.clone(),
+        initial: Mutex::new(None),
+    };
+    let initial = open(&manager, true).await?;
+    let minimum = if t.active { t.min_pool_size } else { 0 };
+    let initial = if minimum > 0 {
+        *manager.initial.lock().unwrap() = Some(initial);
+        None
+    } else {
+        Some(initial)
+    };
+    let inner = bb8::Pool::builder()
+        .min_idle(Some(minimum))
+        .max_size(if t.active { t.max_pool_size } else { 1 })
+        .connection_timeout(DEADLINE)
+        .retry_connection(false)
+        .max_lifetime(None)
+        .idle_timeout(Some(Duration::from_secs(60)))
+        .reaper_rate(Duration::from_secs(5))
+        .build_unchecked(manager);
+    if let Some(initial) = initial {
+        // With min zero no refill is scheduled, so add cannot race a checkout
+        // or another connection. Track the bootstrap socket for idle expiry too.
+        inner
+            .add(initial)
+            .map_err(|_| Failure::Target("pool_init"))?;
+    }
+    pool.inner = Some(inner);
+    Ok(pool)
 }
 async fn load(c: &mut Conn) -> Result<String, Failure> {
     cmd("SCRIPT")
@@ -161,14 +293,12 @@ async fn socket(t: &Target, resolver: Arc<tokio::sync::Semaphore>) -> Result<Tcp
         .await
         .map_err(|_| Failure::Target("connect"))
 }
-pub async fn connect(
-    t: &Target,
-    m: Material,
-    epoch: i64,
-    resolver: Arc<tokio::sync::Semaphore>,
-) -> Result<Session, Failure> {
+async fn open(manager: &Manager, install: bool) -> Result<Session, Failure> {
+    let t = &manager.target;
+    let m = manager.material.clone();
+    let epoch = manager.epoch;
     timeout(DEADLINE, async {
-        let tcp = socket(t, resolver).await?;
+        let tcp = socket(t, manager.resolver.clone()).await?;
         let _ = tcp.set_nodelay(true);
         let stream: Box<dyn Stream> = if t.tls == "verify_full" {
             let mut roots = RootCertStore::empty();
@@ -213,10 +343,21 @@ pub async fn connect(
         .map_err(|_| Failure::Target("handshake"))?;
         let driver = tokio::spawn(driver);
         let token = format!("{epoch:020}");
+        let id = manager.live.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut drivers = manager.live.drivers.lock().unwrap();
+            if manager.live.closed.load(Ordering::Acquire) {
+                driver.abort();
+                return Err(Failure::Target("pool_closed"));
+            }
+            drivers.insert(id, driver.abort_handle());
+        }
         let mut session = Session {
+            live: manager.live.clone(),
+            id,
+            broken: false,
             conn: c.clone(),
             driver,
-            epoch,
             token: token.clone(),
             sha: String::new(),
         };
@@ -245,16 +386,21 @@ pub async fn connect(
         {
             return Err(Failure::Target("eviction_policy"));
         }
-        let ok = cmd("EVAL")
-            .arg(include_str!("install.lua"))
-            .arg(1)
-            .arg(&t.fence)
-            .arg(token)
-            .query_async::<i64>(&mut c)
-            .await
-            .map_err(|_| Failure::Target("fence_install"))?;
-        if ok != 1 {
-            return Err(Failure::Target("fenced"));
+        if install {
+            let ok = cmd("EVAL")
+                .arg(include_str!("install.lua"))
+                .arg(1)
+                .arg(&t.fence)
+                .arg(&token)
+                .query_async::<i64>(&mut c)
+                .await
+                .map_err(|_| Failure::Target("fence_install"))?;
+            if ok != 1 {
+                return Err(Failure::Target("fenced"));
+            }
+        } else {
+            // Additional sockets share the installed epoch; never reinstall it.
+            check_fence(&mut c, &t.fence, &token).await?;
         }
         session.sha = load(&mut c).await?;
         Ok(session)
@@ -273,7 +419,12 @@ fn classify(e: redis::RedisError) -> Failure {
         None => Failure::Target("execution_uncertain"),
     }
 }
-pub async fn apply(s: &mut Session, t: &Target, w: &Wire, caps: &[String]) -> Result<(), Failure> {
+async fn apply_session(
+    s: &mut Session,
+    t: &Target,
+    w: &Wire,
+    caps: &[String],
+) -> Result<(), Failure> {
     timeout(DEADLINE, async {
         if !caps.is_empty() {
             let v: Vec<redis::Value> = cmd("COMMAND")
@@ -312,4 +463,29 @@ pub async fn apply(s: &mut Session, t: &Target, w: &Wire, caps: &[String]) -> Re
     })
     .await
     .map_err(|_| Failure::Target("execution_uncertain"))?
+}
+
+pub async fn apply(pool: &mut Pool, t: &Target, w: &Wire, caps: &[String]) -> Result<(), Failure> {
+    let inner = pool.inner.as_ref().ok_or(Failure::Target("pool_closed"))?;
+    // Checkout, validation and command execution share the command deadline.
+    let result = timeout(DEADLINE, async {
+        let mut session = inner.get().await.map_err(|e| match e {
+            bb8::RunError::User(e) => e,
+            bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
+        })?;
+        // Start broken: cancellation/timeout must not return an uncertain socket
+        // to the pool. Only a complete success or definite event error clears it.
+        session.broken = true;
+        let result = apply_session(&mut session, t, w, caps).await;
+        if matches!(result, Ok(()) | Err(Failure::Event(_))) {
+            session.broken = false;
+        }
+        result
+    })
+    .await
+    .unwrap_or(Err(Failure::Target("execution_uncertain")));
+    if matches!(result, Err(Failure::Target(_))) {
+        pool.live.close();
+    }
+    result
 }

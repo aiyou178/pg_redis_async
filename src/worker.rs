@@ -1,6 +1,6 @@
 use super::{DATABASES, REG, SECRETS, Slot, WORKERS, db_oid, proc_slot};
 use crate::{
-    delivery::{self, Failure, Material, Session, Target},
+    delivery::{self, Failure, Material, Pool, Target},
     plan::{self, Work},
 };
 use pgrx::{
@@ -257,7 +257,7 @@ struct Settings {
     targets: Vec<Target>,
 }
 struct Done {
-    session: Option<Session>,
+    session: Option<Pool>,
     failure: Option<Failure>,
     ids: Vec<i64>,
     noop: bool,
@@ -268,7 +268,7 @@ struct Peer {
     material: Result<Material, ()>,
     digest: String,
     checked: i64,
-    session: Option<Session>,
+    session: Option<Pool>,
     task: Option<(i64, JoinHandle<Done>)>,
 }
 impl Default for Peer {

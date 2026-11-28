@@ -1,0 +1,49 @@
+"""Physical Redis socket reuse, bounds, repair and independent pool rotation."""
+
+from boundaries import eventually
+
+
+def pooling(c, q, enqueue, wait, redis):
+    def clients(index):
+        # redis-cli's own CLIENT LIST connection is excluded. Each fixture Redis
+        # is exclusive, so the remaining DB-selected clients belong to sender.
+        rows = [
+            dict(part.split("=", 1) for part in line.split())
+            for line in redis(index, "CLIENT", "LIST").splitlines()
+        ]
+        return {
+            row["id"]
+            for row in rows
+            if row.get("db") == str(2 + index) and row.get("cmd") != "client|list"
+        }
+
+    c.execute("SELECT redis_async.set_target_pool('a',2,3)")
+    c.execute("SELECT redis_async.set_target_pool('b',2,2)")
+    eventually(lambda: 2 <= len(clients(0)) <= 3 and len(clients(1)) == 2)
+    for _ in range(3):
+        assert wait("a", enqueue(c, "a", "one")) == "applied"
+        assert wait("b", enqueue(c, "b", "one")) == "applied"
+    a = clients(0)
+    b = clients(1)
+    epoch = q("SELECT epoch FROM redis_async.stats('a')")
+    for _ in range(8):
+        assert wait("a", enqueue(c, "a", "one")) == "applied"
+        assert wait("b", enqueue(c, "b", "one")) == "applied"
+        assert clients(0) == a and clients(1) == b
+    # A B-only resize must retire all old B sockets without changing A's epoch.
+    c.execute("SELECT redis_async.set_target_pool('b',0,1)")
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
+    eventually(lambda: len(clients(1)) == 1 and not (clients(1) & b))
+    assert q("SELECT epoch FROM redis_async.stats('a')") == epoch
+    assert clients(0) == a
+    # Kill a real socket. Checkout/maintenance must replace it within the cap.
+    victim = next(iter(a))
+    assert redis(0, "CLIENT", "KILL", "ID", victim) == "1"
+    assert wait("a", enqueue(c, "a", "one")) == "applied"
+    eventually(lambda: victim not in clients(0) and 2 <= len(clients(0)) <= 3)
+    c.execute("SELECT redis_async.set_target_pool('b',2,2)")
+    eventually(lambda: len(clients(1)) == 2)
+    print(
+        "PASS per-target physical pools, socket reuse, min/max bounds, zero minimum, resize and repair",
+        flush=True,
+    )
