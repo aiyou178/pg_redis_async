@@ -6,7 +6,9 @@
 
 [English](README.md) | [Logo 素材](assets/logo) | [设计规格](docs/design/pg_redis_async.md) | [验收记录](docs/verification.md)
 
-由 PostgreSQL 原生后台进程投递的事务性 Redis outbox。**0.0.1** 是首个候选版本。
+> **早期 Beta 阶段，不适合生产环境使用。** **0.0.1** 仅用于开发、测试和评估，接口与行为可能变更。
+
+由 PostgreSQL 原生后台进程投递的事务性 Redis outbox。
 
 业务事务只记录“哪个对象需要刷新”。提交后，sender 用已注册的 SQL 投影读取最新已提交状态，向各个显式指定的 Redis 目标投递。业务提交不等待 Redis 网络响应。
 

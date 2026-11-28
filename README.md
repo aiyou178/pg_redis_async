@@ -6,8 +6,11 @@
 
 [中文](README.zh-CN.md) | [Logo assets](assets/logo) | [Design](docs/design/pg_redis_async.md) | [Verification](docs/verification.md)
 
+> **Early beta — not suitable for production use.** Version **0.0.1** is intended
+> only for development, testing and evaluation. APIs and behavior may change.
+
 Transactional PostgreSQL outbox for independent Redis targets, delivered by native
-PostgreSQL background workers. **Version 0.0.1** is the first release candidate.
+PostgreSQL background workers.
 
 A business transaction records *what needs refreshing*. After commit, a sender
 reads the current committed state through a registered SQL projection and updates
