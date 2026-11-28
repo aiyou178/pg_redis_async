@@ -54,6 +54,18 @@ SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
 -- 0.0.2（源码构建）
 ```
 
+扩展名是 `pg_redis_async`，它在**当前业务数据库内**使用的专用 schema 名是 `redis_async`。以已有业务库 `appdb` 为例：
+
+| 层级 / 对象 | 示例 | 用途 |
+| --- | --- | --- |
+| 当前业务数据库 | `appdb` | 同时保存消费者源表与本库的扩展状态 |
+| 消费者业务表 | `demo.product` | 保留在消费者自己的 schema 中 |
+| 扩展 schema | `redis_async` | `appdb` 内用于扩展管理表和 SQL 函数的命名空间 |
+| logged outbox 表 | `redis_async.outbox_active` | 保存 pending、retry、dead 投递工作 |
+| 终态回执表 | `redis_async.receipt_terminal` | 保存 applied、retired 回执，按 retention 清理 |
+
+业务 DML 与 `redis_async.enqueue()` 在同一事务中执行，业务变更和 outbox 插入一起提交或回滚；表位于不同 schema 不影响事务原子性。提交后，sender 连接这个业务库读取 outbox，成功投递的确认在后续 worker 事务中提交。应用通过扩展函数操作，不直接读写内部表。每个安装扩展的数据库各自拥有 `redis_async` schema 和 outbox；即使换池连接等待回执，也必须连接原业务库。
+
 launcher 仅使用现有维护库 `postgres` 发现目标库，不在那里存储投递工作；只向 allowlist 中的非模板业务库派生 sender。新库默认 paused，新目标默认 disabled。
 
 | 设置 | 默认值与含义 |

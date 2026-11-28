@@ -77,6 +77,27 @@ SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
 -- 0.0.2 (source build)
 ```
 
+The extension is named `pg_redis_async`; its dedicated schema in the current
+business database is named `redis_async`. For an existing database `appdb`, the
+objects relate as follows:
+
+| Layer / object | Example | Purpose |
+| --- | --- | --- |
+| Current business database | `appdb` | Holds both the consumer's source tables and this database's extension state |
+| Consumer table | `demo.product` | Remains in the consumer's own schema |
+| Extension schema | `redis_async` | Namespace for extension-managed tables and SQL functions inside `appdb` |
+| Logged outbox table | `redis_async.outbox_active` | Stores pending, retry and dead delivery work |
+| Terminal receipt table | `redis_async.receipt_terminal` | Stores applied/retired receipts until retention cleanup |
+
+Business DML and `redis_async.enqueue()` run in the same transaction: the source
+change and outbox insertion commit or roll back together, even though their
+tables are in different schemas. After commit, the sender connects to this same
+database to read the outbox; successful delivery acknowledgements are committed
+in later worker transactions. Applications use the extension functions rather
+than directly reading or modifying its internal tables. Each database where the
+extension is installed has its own `redis_async` schema and outbox; a wait on
+another pooled connection must still use the original database.
+
 The launcher uses the existing maintenance database `postgres` only for discovery;
 it does not store delivery work there. Only non-template
 databases explicitly listed in `pg_redis_async.databases` are eligible. A new
