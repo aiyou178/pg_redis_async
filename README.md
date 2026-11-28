@@ -4,7 +4,7 @@
 
 # pg_redis_async
 
-[中文](README.zh-CN.md) | [Design](docs/design/pg_redis_async.md) | [Verification](docs/verification.md)
+[中文](README.zh-CN.md) | [Design](docs/design/pg_redis_async.md) | [Acceptance requirements](docs/acceptance.md)
 
 > **Early beta — not suitable for production use.** The **0.0.2** source version is unreleased
 > and intended only for development, testing and evaluation. APIs and behavior may change.
@@ -104,7 +104,8 @@ privilege escalation on every supported major.
 
 ### Configure an explicit target
 
-As the extension administrator, create a target with a stable name and endpoint:
+As the extension administrator, create a target with a stable name and endpoint.
+Each database supports up to 16 non-retired targets:
 
 ```sql
 SELECT redis_async.configure_target(
@@ -116,7 +117,8 @@ SELECT fence_key FROM redis_async.stats('cache');
 ```
 
 The credential file is owned by the PostgreSQL OS user, a regular file with mode
-`0600`. References resolve only here, never inside queued payloads:
+`0600`; the sender does not follow a final-component symlink. References resolve
+only here, never inside queued payloads:
 
 ```json
 {
@@ -135,7 +137,13 @@ TTL. Use `noeviction` or `volatile-*`. Protect `__pg_redis_async:*` from other
 writers and limit the sender's Redis ACL to its fence and consumer key prefixes.
 After key loss or restoring an older Redis snapshot, isolate old sessions and
 rebuild using a new target identity; never blindly reset an old fence to zero.
-See the [operations guide](docs/operations.zh-CN.md) for the Redis command/ACL requirements.
+Grant only the commands needed by the connection, fence and registered plans:
+`AUTH` when configured, `SELECT`, `CONFIG GET` to inspect the eviction policy,
+`COMMAND INFO` for declared capabilities, `SCRIPT LOAD`, `EVAL` / `EVALSHA`, and
+commands invoked inside the scripts, including fence `GET` / `PTTL`. Limit key
+access to the returned fence and the declared consumer prefixes. Do not grant
+application writers access to the fence. Plans using modules need the module's
+commands and permissions on that actual server.
 
 `set_target_pool(target, min_pool_size, max_pool_size)` configures a real pool
 per target and per database sender. Defaults are **1/1**; valid bounds are
@@ -191,8 +199,13 @@ SELECT redis_async.activate_projector('product', 'v1');
 The sender invokes projections with its own restricted privileges and a fresh
 committed snapshot on each attempt. Registered definitions and versions are
 immutable. Plans support bounded `set`, `json_set`, `delete` and registered
-retry-safe script templates. The [plan and resource reference](docs/operations.zh-CN.md#操作格式与资源上限)
-describes the exact JSON and TTL forms.
+retry-safe script templates; see [plan format](#plan-format-and-limits) below.
+Application logins need `USAGE ON SCHEMA redis_async` and only the `EXECUTE`
+grants they use: `enqueue`, `enqueue_batch`, `transaction_receipts`,
+`receipt_status` and `wait_synced`. Policies must explicitly allow their roles,
+targets and prefixes. Configuration and administration remain restricted to the
+extension owner. An operator may provision the `redis_async_reader` role for
+cross-login receipt reads; ordinary applications read only their own receipts.
 
 After provisioning the fence, enable delivery and register the database:
 
@@ -236,14 +249,75 @@ or has persisted it to AOF/replicas. Repeated attempts must be idempotent. A Lua
 operation group prevents interleaving, but runtime errors can leave partial
 writes. Reply loss causes re-projection and retry, not an assumed success.
 
+### Plan format and limits
+
+A projection returns an `operations` array. Keys must match the captured policy
+prefixes, and the registered projector version must declare any required commands
+or script versions. The only empty plan is `{"operations":[],"noop":true}`.
+
+| Operation | Required fields |
+| --- | --- |
+| `set` | `key`, string `value`, `expiry` |
+| `json_set` | `key`, JSON `value`, `expiry`; replaces the JSON root and requires `JSON.SET` |
+| `delete` | Nonempty `keys` array |
+| `script` | Registered `name`, `version`, `keys`, `args`; projector permits `name@version` |
+
+`expiry` is exactly one of `{"kind":"none"}`,
+`{"kind":"absolute","unix_ms":...}` or `{"kind":"relative","ms":...}`.
+An absolute expiry in the past deletes the key. Relative expiry is recomputed on
+retry and can extend lifetime; use it only when that behavior is intended.
+
+```json
+{"operations":[{"kind":"set","key":"demo:42","value":"tea","expiry":{"kind":"none"}},{"kind":"delete","keys":["demo:obsolete"]}]}
+```
+
+`register_script` accepts bounded templates, not arbitrary Lua: up to 64 lines of
+`redis.call('SET', KEYS[n], ARGV[n])`, `DEL` / `PERSIST` with one `KEYS` argument,
+or `PEXPIREAT` with one `KEYS` and one `ARGV` argument; indices are 1–99.
+For example:
+
+```sql
+SELECT redis_async.register_script('replace', 'v1',
+  $script$redis.call('SET', KEYS[1], ARGV[1])$script$, ARRAY['demo:']);
+```
+
+Declare `allowed_scripts => ARRAY['replace@v1']` when registering the projector
+version, then return a `script` operation referencing `replace` / `v1`.
+`required_capabilities` lists commands checked with `COMMAND INFO` before apply.
+Each ticket's complete plan executes in one fenced Lua call. A runtime error can
+leave earlier writes in place; retries must repair partial execution. SQL
+projection, network delivery and PostgreSQL acknowledgement are separate phases.
+
+| Resource | Limit / default |
+| --- | --- |
+| Due tickets absorbed for one matching identity | 128 per batch; target/projector version/revision/policy/key must match |
+| Work per target | One in-flight batch; other identities and targets rotate |
+| Per-ticket plan | 128 operations, 512 expanded commands, 256 KiB projection, 1 MiB encoded request |
+| Logical key | 1,024 bytes |
+| `enqueue_batch` / one receipt wait | Up to 1,024 tickets |
+| Projection / connection / checkout-through-apply deadline | 100 ms / 2 s / 2 s |
+| Wait timeout | 200 ms default, 30 s maximum; monotonic clock |
+| Definite event failures | Dead after 10; network/uncertain execution instead triggers target backoff |
+
+Different versions of one key are not merged. A dead older version blocks its
+newer version until replayed or explicitly retired. These limits bound work;
+they are not throughput or latency guarantees.
+
 ## Operations
 
 - Pause a target with `set_enabled(name, false)`; commit, then call
   `wait_quiescent(token)`. A previous writer must be fenced before success;
   an unreachable target may time out.
 - Inspect sanitized `stats()` / `database_stats()`. `pg_monitor` can read these
-  aggregates, not logical keys or raw outbox data. Replay dead tickets with
-  `replay_dead_letter`; explicit retirement requires a completed pause barrier.
+  aggregates, not logical keys or raw outbox data. `stats()` lists up to 16 active
+  targets; passing a name also includes a retired target. `database_stats()`
+  exposes database budgets, worker startup/sweep timing and discovery delay.
+  Monitor oldest pending work, retry time, failures, dead tickets and capacity.
+- After fixing an event error, `replay_dead_letter(target, max_rows)` replays the
+  original tickets only for that target (default 100, maximum 1,000). Explicit
+  abandonment uses `retire_receipts(receipts, reason)` after a completed pause
+  barrier. Reasons match `^[a-z][a-z0-9_]{0,63}$`. Retire an empty paused target
+  with `retire_target(target, reason)`; its name cannot be reused.
 - Rotate protected files atomically and call `reload_credentials()`. Only
   targets whose referenced materials changed reconnect. Endpoint identity
   changes require a new target name.
@@ -256,6 +330,15 @@ writes. Reply loss causes re-projection and retry, not an assumed success.
 Storage is finite. Per-target and database quotas reserve future receipt space
 at enqueue. Exhaustion or concurrent reservation pressure raises `53000` and
 fails the business transaction; pending/dead work is never silently discarded.
+Configure capacity with
+`configure_limits('{"active_rows":...,"active_bytes":...,"terminal_rows":...,"terminal_bytes":...}', target)`;
+omit `target` for the database-wide budget. Admission uses 16 escrow buckets,
+so contention or fragmentation can conservatively raise `53000`; retry the
+whole business transaction. Default active capacity is 65,536 rows per target and
+262,144 per database, with an estimated byte budget of 1,536 per active row.
+Terminal row capacity is four times active capacity and reserves 256 bytes per
+ticket at enqueue. Allow additional disk space for WAL, indexes, vacuum and bloat.
+
 Configure database-wide terminal retention as the extension administrator:
 
 ```sql
@@ -315,8 +398,8 @@ standby promotion use two Redis containers and a controllable network proxy.
 The harness copies PostgreSQL into a private installation and creates disposable
 clusters; it accepts no existing database connection string and does not install
 files into the host PostgreSQL. Docker, OpenSSL, Perl, pgTAP and `uv` are required.
-The [verification report](docs/verification.md)
-distinguishes measured results from untested branches.
+The [acceptance requirements](docs/acceptance.md) define the prerequisites,
+steps and expected outcomes for each case; they do not report execution results.
 
 [CI](.github/workflows/ci.yml) builds and tests all ten PostgreSQL/architecture
 combinations, including the extracted DEB payload. `scripts/package.sh` collects

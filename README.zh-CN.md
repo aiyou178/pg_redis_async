@@ -4,7 +4,7 @@
 
 # pg_redis_async
 
-[English](README.md) | [设计规格](docs/design/pg_redis_async.md) | [验收记录](docs/verification.md)
+[English](README.md) | [设计规格](docs/design/pg_redis_async.md) | [验收要求](docs/acceptance.md)
 
 > **早期 Beta 阶段，不适合生产环境使用。** 源码版本 **0.0.2 尚未发布**，仅用于开发、测试和评估，接口与行为可能变更。已发布的 **0.0.1** 包不含下文新增的连接池/保留期配置接口。
 
@@ -70,7 +70,7 @@ PG15/16 在完成原生 worker 连接初始化后，立即把会话和有效身�
 
 ### 配置明确的 Redis 目标
 
-由扩展管理员创建绑定固定 endpoint 的目标：
+由扩展管理员创建绑定固定 endpoint 的目标，每库最多 16 个未退休目标：
 
 ```sql
 SELECT redis_async.configure_target(
@@ -81,7 +81,7 @@ SELECT redis_async.set_target_pool('cache', min_pool_size => 1, max_pool_size =>
 SELECT fence_key FROM redis_async.stats('cache');
 ```
 
-凭据文件必须由 PostgreSQL OS 用户拥有，为权限 `0600` 的普通文件。事件里只有引用名：
+凭据文件必须由 PostgreSQL OS 用户拥有，为权限 `0600` 的普通文件，不跟随末级符号链接。事件里只有引用名：
 
 ```json
 {
@@ -92,7 +92,7 @@ SELECT fence_key FROM redis_async.stats('cache');
 
 省略 `ca_ref` 时使用公共根证书。`credentials_ref => NULL` 明确表示无 AUTH；明文 TCP 必须显式设为 `tls_mode => 'disabled'`。连接失败不会回退到匿名认证、关闭 TLS 校验或其他目标。
 
-**仅在全新、已隔离的键空间初始化返回的 fence key。** 在指定 Redis DB 用 `SET <key> 00000000000000000000 NX` 写入 20 个零，不设 TTL。使用 `noeviction` 或 `volatile-*`，保护 `__pg_redis_async:*` 不被其他写入者修改，sender ACL 只覆盖自己的保留键和业务前缀。键丢失或 Redis 回档时，先隔离旧会话，再用新目标身份重建，不直接将旧 fence 重置为零。完整命令/ACL 要求见[操作说明](docs/operations.zh-CN.md)。
+**仅在全新、已隔离的键空间初始化返回的 fence key。** 在指定 Redis DB 用 `SET <key> 00000000000000000000 NX` 写入 20 个零，不设 TTL。使用 `noeviction` 或 `volatile-*`，保护 `__pg_redis_async:*` 不被其他写入者修改，sender ACL 只覆盖自己的保留键和业务前缀。键丢失或 Redis 回档时，先隔离旧会话，再用新目标身份重建，不直接将旧 fence 重置为零。按连接、fence 和计划的实际需要授予命令：配置认证时的 `AUTH`、`SELECT`、读取逐出策略的 `CONFIG GET`、检查能力的 `COMMAND INFO`、`SCRIPT LOAD`、`EVAL` / `EVALSHA`，以及脚本内部调用的命令（fence 包含 `GET` / `PTTL`）。键权限只覆盖返回的 fence 和业务前缀，应用写入者不能修改 fence；使用模块时还需核对该服务器上的模块命令及其 ACL。
 
 `set_target_pool(target, min_pool_size, max_pool_size)` 为每库 sender 的每个目标配置真实连接池，默认 **1/1**，范围 `0 <= min <= max <= 32` 且 `max >= 1`。min 是尽力维持的空闲连接数，max 包含借出连接。即使 min=0，活跃目标仍先做一次 fenced 握手。超出 min 的空闲连接 60 秒后可回收，每 5 秒检查；借用、校验及执行共用 2 秒截止时间。目标不可达时无法保证 min。池大小不改变每目标最多一个在途 batch，增大 max 不承诺吞吐提升。
 
@@ -130,7 +130,7 @@ SELECT redis_async.configure_projector_policy('product',
 SELECT redis_async.activate_projector('product', 'v1');
 ```
 
-sender 以受限身份执行投影，每次尝试读取新的已提交快照。注册的函数定义与版本固定；计划支持有界的 `set`、`json_set`、`delete` 和可重试脚本模板。JSON 形态、TTL 和限制见[操作说明](docs/operations.zh-CN.md)。
+sender 以受限身份执行投影，每次尝试读取新的已提交快照。注册的函数定义与版本固定；计划支持有界的 `set`、`json_set`、`delete` 和可重试脚本模板。具体 JSON、TTL 和限制见下方[计划格式与资源限制](#计划格式与资源限制)。应用登录只授予 `USAGE ON SCHEMA redis_async` 和所需 `enqueue`、`enqueue_batch`、`transaction_receipts`、`receipt_status`、`wait_synced` 的 EXECUTE，策略显式放行角色、目标和前缀；配置与管理仍限扩展所有者。跨登录读票可由管理员另建并授予 `redis_async_reader` 角色，普通应用只能查自己的票。
 
 fence 初始化后，启用目标、启动库投递，并更新 allowlist：
 
@@ -168,15 +168,57 @@ SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
 
 `applied` 是历史证据，不证明 Redis 当前还持有值或 AOF/副本已经持久化。投影必须可幂等重试。Lua 执行可防穿插，但运行错误仍可能留下部分写入；丢回复时重新投影重试。
 
+### 计划格式与资源限制
+
+投影返回 `operations` 数组，键必须匹配入队时捕获的策略前缀；所需命令和脚本版本须在注册投影时声明。唯一合法空计划是 `{"operations":[],"noop":true}`。
+
+| 操作 | 必填字段 |
+| --- | --- |
+| `set` | `key`、字符串 `value`、`expiry` |
+| `json_set` | `key`、JSON `value`、`expiry`；替换 JSON 根，需要目标提供 `JSON.SET` |
+| `delete` | 非空 `keys` 数组 |
+| `script` | 已注册的 `name`、`version`、`keys`、`args`；投影放行 `name@version` |
+
+`expiry` 必须明确为 `{"kind":"none"}`、`{"kind":"absolute","unix_ms":...}` 或 `{"kind":"relative","ms":...}`。绝对期限已过时删除键；相对 TTL 会在重试时重新计算、可能延长有效期，仅在业务允许时使用。
+
+```json
+{"operations":[{"kind":"set","key":"demo:42","value":"tea","expiry":{"kind":"none"}},{"kind":"delete","keys":["demo:obsolete"]}]}
+```
+
+`register_script` 仅接受受限模板，不执行任意上传的 Lua：最多 64 行 `redis.call('SET', KEYS[n], ARGV[n])`，或一个 `KEYS` 参数的 `DEL` / `PERSIST`，或一个 `KEYS`、一个 `ARGV` 参数的 `PEXPIREAT`；下标 1–99。例如：
+
+```sql
+SELECT redis_async.register_script('replace', 'v1',
+  $script$redis.call('SET', KEYS[1], ARGV[1])$script$, ARRAY['demo:']);
+```
+
+注册投影版本时声明 `allowed_scripts => ARRAY['replace@v1']`，计划再返回引用 `replace` / `v1` 的 `script` 操作。`required_capabilities` 是执行前用 `COMMAND INFO` 检查的命令名。每张票的完整计划在一次检查 fence 的 Lua 调用内执行；运行错误可能留下前面的写入，重试必须可修复。SQL 投影、网络发送、PG 确认分阶段进行，网络 I/O 不占用 PG 事务。
+
+| 资源 | 限制 / 默认值 |
+| --- | --- |
+| 同一身份每批吸收到期票 | 最多 128 张；目标、投影版本、激活代、策略和逻辑键须匹配 |
+| 每目标调度 | 最多一个在途 batch，其他身份和目标轮转 |
+| 每票计划 | 128 项、512 条展开命令、256 KiB 投影、1 MiB 编码请求 |
+| logical key | 1,024 字节 |
+| `enqueue_batch` / 单次等待 | 最多 1,024 张票 |
+| 投影 / 连接 / 借用至执行总截止 | 100 ms / 2 s / 2 s |
+| 等待时限 | 默认 200 ms，最大 30 s，使用单调时钟 |
+| 确定事件错误 | 10 次进入 dead；网络和响应不确定改为目标退避 |
+
+同键不同版本不合并；旧版存在死信时，新版等待原票重放或明确退休。这些是工作量上限，不是吞吐或延迟承诺。
+
 ## 运维
 
 - 暂停：`set_enabled(name,false)`，提交后等待 `wait_quiescent(token)`。旧会话需已被有效屏障隔离；无法联系目标时可能超时。
-- 观测：`stats()`、`database_stats()` 提供脱敏聚合，`pg_monitor` 不可读原表或 logical key。修复后用 `replay_dead_letter` 重放原票；退休票需要暂停屏障已完成。
+- 观测：`stats()` 默认最多返回 16 个在用目标，传名称也可查退休目标；`database_stats()` 提供全库配额、worker 启动/最近 sweep 和发现延迟。监控最老 pending、下次重试、失败、dead 和容量。`pg_monitor` 只能查脱敏聚合，不能读原表或 logical key。
+- 重放与退休：修复事件错误后用 `replay_dead_letter(target,max_rows)` 重放该目标原票，默认 100、最多 1,000。明确放弃用 `retire_receipts(receipts,reason)`，须先完成暂停屏障；原因满足 `^[a-z][a-z0-9_]{0,63}$`。空的已暂停目标可用 `retire_target(target,reason)` 退休，名称不可复用。
 - 轮换：原子替换凭据文件并 `reload_credentials()`，只使材料变化的目标重连。更换服务身份必须创建新目标名。
 - 卸载/离线升级：先停止新入队，处理或明确退休积压；提交 stop 并等 stopped，再移出 allowlist、reload 后操作。
 - **提升新主前先隔离旧主的 Redis 写路径。** 逻辑恢复生成新安装身份，保持 paused，不带旧回执。
 
-队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。管理员可在当前数据库配置终态保留期：
+队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。容量使用 `configure_limits('{"active_rows":...,"active_bytes":...,"terminal_rows":...,"terminal_bytes":...}',target)` 配置，省略 target 为全库。容量分 16 个预留桶，竞争或碎片可能保守报 `53000`，需重试整个业务事务。默认 active 每目标 65,536 行、每库 262,144 行，估算字节预算为行预算 ×1,536；terminal 行预算为 active 的四倍，每票在入队时预留 256 字节。WAL、索引、autovacuum 和膨胀需另留磁盘空间。
+
+管理员可在当前数据库配置终态保留期：
 
 ```sql
 SELECT redis_async.set_retention(applied => interval '48 hours', retired => interval '14 days');
@@ -205,7 +247,7 @@ uv run --script tests/integration.py --package target/package --redis-image redi
 
 夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--upgrade-from /path/to/0.0.1-payload` 可同时验证私有集群离线换库及 SQL 升级。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
 
-需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收记录](docs/verification.md)区分实测结果与未测分支。
+需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收要求](docs/acceptance.md)按用例列出前置条件、步骤和预期结果，不记录执行结果。
 
 [CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，版本标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
 
