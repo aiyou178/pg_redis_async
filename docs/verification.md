@@ -1,6 +1,24 @@
 # 验收记录
 
-当前入口先运行 [pgTAP SQL 契约](../tests/tap)，再运行真实 Redis、多连接与进程故障用例。测试使用私有 PostgreSQL 安装，兼容 PG15–19。五种 major × amd64/arm64 的结果按具体提交查看 [CI](../.github/workflows/ci.yml)，不能把下方 PG18 历史记录外推到其他版本。
+当前入口先运行 [pgTAP SQL 契约](../tests/tap)，再运行真实 Redis、多连接与进程故障用例。测试使用私有 PostgreSQL 安装，兼容 PG15–19。下方分别记录本地 Linux 发布包验收、macOS 兼容验收及 PG18 历史场景覆盖；远端执行结果另见对应提交的 [CI](../.github/workflows/ci.yml)。
+
+## Linux 0.0.1 发布包验收 · 2026-11-28
+
+在本机 Docker 中使用 Ubuntu 24.04、LLVM/Clang 18、Rust 1.99.1 和 pgrx/cargo-pgrx 0.20.1，分别构建 PG15–19 的 Linux arm64 与 amd64 产物。arm64 原生运行，amd64 通过本地 Rosetta 模拟运行。编译源码固定在 `1e587b33f4a1457274360aee5995543cbcc5750f`；之后的发布提交仅修正 Actions 附件下载目录及更新验收记录，扩展源码、SQL、依赖和打包脚本保持一致。
+
+| PostgreSQL | arm64 原生 | amd64 模拟 |
+| --- | --- | --- |
+| 15.20 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
+| 16.16 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
+| 17.12 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
+| 18.7 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
+| 19.0 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 | release / Clippy / 83 条 pgTAP / 12 组服务验收通过 |
+
+每组均先生成完整 target bundle，再从 bundle 构建扩展，用仓库的 `scripts/package.sh` 生成 DEB、二进制 tar.gz、BUILD.json 和 SHA256SUMS。测试直接加载 DEB 解包内容，使用一次性 PostgreSQL、两个独立 Redis 8.12.0 主机和故障代理。另通过 Rust/Python 格式检查、安装器五组兼容性测试及包内无图片检查。
+
+十组均已执行回滚与 savepoint、乱序提交、单目标故障及空闲恢复、丢回复与迟到请求、TLS/身份校验、RLS 与 sender 权限、配额、SIGKILL/重启、逻辑恢复、多数据库调度、隔离旧主后的物理提升和卸载验收。每组的 83 条 SQL 断言及 12 组服务用例是重复的平台验证，不扩充下方 A01–A30 的场景分支；原有“部分”缺口仍保留。
+
+本轮对应的远端 Actions 矩阵因账户计费限制未启动；这里记录的是本地 Linux 容器中的已执行结果，不表示远端 CI 成功。发布附件格式与 Actions 一致，Logo 及其他图片不进入二进制发布包。
 
 ## PG15–19 本机兼容验收 · 2026-11-27
 
@@ -18,7 +36,7 @@
 
 另已单独验证 PG18 的 `--sql-only` 入口，不启动 Docker/Redis；安装器的五组版本/major/架构兼容性检查，以及 Rust/Python 格式、actionlint、shellcheck 和文档链接检查通过。
 
-这些是本机 macOS arm64 的已执行结果。当前 Linux DEB/压缩包的十组合验收仍以对应提交的 GitHub Checks 为准；本机结果不代替 Linux 包或生产性能验收。
+这些是本机 macOS arm64 的已执行结果，不能外推到 Linux 包；Linux DEB/压缩包的十组合本地验收另见上方记录。
 
 ## PG18 历史本地验收 · 2026-11-27
 
@@ -65,4 +83,4 @@
 | A29 | 部分 | 活动期 DROP EXTENSION 被拒；停机、移出 allowlist、确认后可正常卸载；首版没有真实的升级来源版本。 |
 | A30 | 通过 | 并发观察 97 张票从 active 移入 terminal，不出现假 unknown；pg_dump/pg_restore 后没有旧票，新库为 paused，目标未启用。 |
 
-Linux amd64/arm64 构建及服务测试已写入 [CI](../.github/workflows/ci.yml)，对应提交的远端执行结果以 PR 的 GitHub Checks 为准。生产 ACL、CA 轮换、真实业务负载下的 p95/p99、WAL/bloat 和大规模恢复吞吐仍需单独验收。
+Linux amd64/arm64 构建及服务测试已写入 [CI](../.github/workflows/ci.yml)，上方记录了十组合本地执行结果；远端执行状态仍以对应提交的 GitHub Checks 为准。生产 ACL、CA 轮换、真实业务负载下的 p95/p99、WAL/bloat 和大规模恢复吞吐仍需单独验收。
