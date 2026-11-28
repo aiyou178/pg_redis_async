@@ -25,7 +25,8 @@ jobs:
         with:
           pattern: packages-pg*-*
           merge-multiple: true
-          path: dist
+          # Multi-path uploads already preserve dist/ and target/bundles/.
+          path: .
       - name: Verify checksums
         working-directory: dist
         run: |
