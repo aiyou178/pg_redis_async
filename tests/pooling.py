@@ -36,6 +36,16 @@ def pooling(c, q, enqueue, wait, redis):
     eventually(lambda: len(clients(1)) == 1 and not (clients(1) & b))
     assert q("SELECT epoch FROM redis_async.stats('a')") == epoch
     assert clients(0) == a
+    # No enqueue/network job drives the runtime here. The sender must still
+    # tick bb8's 60-second idle expiry and let a zero-minimum pool become empty.
+    b_epoch = q("SELECT epoch FROM redis_async.stats('b')")
+    eventually(lambda: len(clients(1)) == 0, seconds=75)
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
+    assert q("SELECT epoch FROM redis_async.stats('b')") == b_epoch
+    assert len(clients(1)) == 1
+    assert q("SELECT epoch FROM redis_async.stats('a')") == epoch
+    a = clients(0)
+    assert 2 <= len(a) <= 3
     # Kill a real socket. Checkout/maintenance must replace it within the cap.
     victim = next(iter(a))
     assert redis(0, "CLIENT", "KILL", "ID", victim) == "1"
@@ -44,6 +54,6 @@ def pooling(c, q, enqueue, wait, redis):
     c.execute("SELECT redis_async.set_target_pool('b',2,2)")
     eventually(lambda: len(clients(1)) == 2)
     print(
-        "PASS per-target physical pools, socket reuse, min/max bounds, zero minimum, resize and repair",
+        "PASS per-target physical pools, socket reuse, min/max bounds, zero minimum, idle expiry without enqueue, resize and repair",
         flush=True,
     )

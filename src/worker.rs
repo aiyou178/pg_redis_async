@@ -608,9 +608,11 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 break;
             }
         }
-        if busy {
-            rt.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
-        }
+        // A current-thread runtime must also be driven without outbox work:
+        // idle expiry, minimum-idle refill and socket teardown live in Tokio.
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(if busy { 2 } else { 1 })).await
+        });
         if !BW::wait_latch(Some(Duration::from_millis(if busy { 4 } else { 250 }))) {
             break;
         }
