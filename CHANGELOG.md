@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.1 — Unreleased
+## 0.0.1 — 2026-11-28
 
 - Initial PostgreSQL 15–19 extension: transactional logged outbox, exact per-target receipts,
   independent Redis delivery and fresh SQL projections.
