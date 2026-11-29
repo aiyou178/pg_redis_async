@@ -6,17 +6,25 @@ use pgrx::{PgAtomic, PgLwLock};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicI64, Ordering::*},
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::*},
 };
 const SCOPES: usize = 4096;
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    key: [u8; 32],
+    db: u32,
+    extension: u32,
+}
 #[derive(Clone, Copy)]
 struct Index {
-    keys: [[u8; 32]; SCOPES],
+    keys: [Entry; SCOPES],
+    generation: u64,
 }
 unsafe impl pgrx::PGRXSharedMemory for Index {}
 static INDEX: PgLwLock<Index> = unsafe { PgLwLock::new(c"pg_redis_async.quota_index") };
 pub struct Counter {
+    generation: AtomicU64,
     ready: AtomicBool,
     used: [AtomicI64; 3],
     limits: [AtomicI64; 3],
@@ -25,6 +33,7 @@ pub struct Counter {
 impl Default for Counter {
     fn default() -> Self {
         Self {
+            generation: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             used: std::array::from_fn(|_| AtomicI64::new(0)),
             limits: std::array::from_fn(|_| AtomicI64::new(i64::MAX)),
@@ -43,15 +52,16 @@ struct Delta {
 #[derive(Default)]
 struct Local {
     deltas: Vec<Delta>,
-    seeds: Vec<(u32, usize)>,
-    limits: Vec<(u32, usize, [i64; 3])>,
+    limits: Vec<(u32, usize, [i64; 3], [i64; 3])>,
     states: Vec<(u32, usize, [i64; 6])>,
+    retired: Vec<(u32, u32)>,
 }
-thread_local! { static CACHE:RefCell<HashMap<(u32,u32),HashMap<String,usize>>>=RefCell::default(); static LOCAL:RefCell<Local>=RefCell::default(); }
+thread_local! { static CACHE:RefCell<HashMap<(u32,u32),HashMap<String,(usize,u64)>>>=RefCell::default(); static LOCAL:RefCell<Local>=RefCell::default(); }
 pub fn init() {
     pgrx::pg_shmem_init!(
         INDEX = Index {
-            keys: [[0; 32]; SCOPES]
+            keys: [Entry::default(); SCOPES],
+            generation: 0,
         }
     );
     pgrx::pg_shmem_init!(COUNTERS = std::array::from_fn(|_| Counter::default()));
@@ -59,32 +69,49 @@ pub fn init() {
 fn index(scope: &str) -> usize {
     let extension = unsafe { pg_sys::get_extension_oid(c"pg_redis_async".as_ptr(), true) }.to_u32();
     let id = (crate::db_oid(), extension);
-    if let Some(i) = CACHE.with_borrow(|c| c.get(&id).and_then(|m| m.get(scope)).copied()) {
-        return i;
+    CACHE.with_borrow_mut(|c| c.retain(|(db, ext), _| *db != id.0 || *ext == extension));
+    if let Some((i, generation)) =
+        CACHE.with_borrow(|c| c.get(&id).and_then(|m| m.get(scope)).copied())
+    {
+        if COUNTERS.get()[i].generation.load(Acquire) == generation {
+            return i;
+        }
     }
     let hash = Sha256::digest(format!("{}:{extension}:{scope}", crate::db_oid()).as_bytes());
     let key: [u8; 32] = hash.into();
     {
         let g = INDEX.share();
-        if let Some(i) = g.keys.iter().position(|k| *k == key) {
+        if let Some(i) = g.keys.iter().position(|k| k.key == key) {
+            let generation = COUNTERS.get()[i].generation.load(Acquire);
             CACHE.with_borrow_mut(|c| {
-                c.entry(id).or_default().insert(scope.into(), i);
+                c.entry(id)
+                    .or_default()
+                    .insert(scope.into(), (i, generation));
             });
             return i;
         }
     }
     let mut g = INDEX.exclusive();
-    if let Some(i) = g.keys.iter().position(|k| *k == key) {
+    if let Some(i) = g.keys.iter().position(|k| k.key == key) {
         return i;
     }
     let i = g
         .keys
         .iter()
-        .position(|k| *k == [0; 32])
+        .position(|k| k.db == 0)
         .unwrap_or_else(|| error!("shared quota scope limit exceeded"));
-    g.keys[i] = key;
+    g.generation += 1;
+    let generation = g.generation;
+    g.keys[i] = Entry {
+        key,
+        db: id.0,
+        extension,
+    };
+    COUNTERS.get()[i].generation.store(generation, Release);
     CACHE.with_borrow_mut(|c| {
-        c.entry(id).or_default().insert(scope.into(), i);
+        c.entry(id)
+            .or_default()
+            .insert(scope.into(), (i, generation));
     });
     i
 }
@@ -95,7 +122,6 @@ fn sub() -> u32 {
 pub fn quota_ready(scope: &str) -> bool {
     let i = index(scope);
     COUNTERS.get()[i].ready.load(Acquire)
-        || LOCAL.with_borrow(|l| l.seeds.iter().any(|(_, n)| *n == i))
 }
 #[pg_extern(sql = false)]
 pub fn quota_seed(
@@ -107,7 +133,6 @@ pub fn quota_seed(
     bytes_limit: i64,
     terminal_limit: i64,
 ) {
-    crate::track("@quota", 0);
     let i = index(scope);
     let c = &COUNTERS.get()[i];
     if c.ready.load(Acquire) {
@@ -123,7 +148,11 @@ pub fn quota_seed(
     {
         a.store(b, Release);
     }
-    LOCAL.with_borrow_mut(|l| l.seeds.push((sub(), i)));
+    // Compatibility seed is completed by quota_publish after state seeding.
+}
+#[pg_extern(sql = false)]
+pub fn quota_publish(scope: &str) {
+    COUNTERS.get()[index(scope)].ready.store(true, Release);
 }
 #[pg_extern(sql = false)]
 pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool {
@@ -155,13 +184,13 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
             l.limits
                 .iter()
                 .rev()
-                .find(|(_, s, _)| *s == i)
-                .map(|(_, _, v)| *v)
+                .find(|(_, s, _, _)| *s == i)
+                .map(|(_, _, _, v)| *v)
         })
-        .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(Acquire)));
+        .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)));
     for n in 0..3 {
         let ok = c.used[n]
-            .fetch_update(AcqRel, Acquire, |v| {
+            .fetch_update(SeqCst, SeqCst, |v| {
                 v.checked_add(values[n])
                     .filter(|x| *x <= limits[n].saturating_add(credits[n]))
             })
@@ -173,6 +202,25 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
             return false;
         }
     }
+    // A concurrent administrator may have lowered a limit after the CAS read.
+    // Revalidate before exposing admission. The setter publishes decreases
+    // before its own usage check, so either this reservation rolls back or the
+    // decrease rejects an already admitted reservation. No writer takes a lock.
+    let current_limits = LOCAL
+        .with_borrow(|l| {
+            l.limits
+                .iter()
+                .rev()
+                .find(|(_, s, _, _)| *s == i)
+                .map(|(_, _, _, v)| *v)
+        })
+        .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)));
+    if (0..3).any(|n| c.used[n].load(SeqCst) > current_limits[n].saturating_add(credits[n])) {
+        for (a, v) in c.used.iter().zip(values) {
+            a.fetch_sub(v, AcqRel);
+        }
+        return false;
+    }
     LOCAL.with_borrow_mut(|l| {
         l.deltas.push(Delta {
             sub: sub(),
@@ -181,6 +229,21 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
         })
     });
     true
+}
+/// Undo only this statement's positive reservation; unlike release, this is
+/// immediately reusable by other targets and disappears from the abort journal.
+#[pg_extern(sql = false)]
+pub fn quota_unreserve(scope: &str, rows: i64, bytes: i64, terminal: i64) {
+    let i = index(scope);
+    let values = [rows, bytes, terminal];
+    LOCAL.with_borrow_mut(|l| {
+        let at = l
+            .deltas
+            .iter()
+            .rposition(|d| d.sub == sub() && d.slot == i && d.values == values)
+            .unwrap_or_else(|| error!("reservation undo does not match this subtransaction"));
+        undo(&l.deltas.remove(at));
+    });
 }
 #[pg_extern(sql = false)]
 pub fn quota_release(scope: &str, rows: i64, bytes: i64, terminal: i64) {
@@ -203,10 +266,20 @@ pub fn quota_limits(scope: &str, rows: i64, bytes: i64, terminal: i64) {
     let i = index(scope);
     let c = &COUNTERS.get()[i];
     let v = [rows, bytes, terminal];
-    if c.used.iter().zip(v).any(|(a, b)| a.load(Acquire) > b) {
+    let old = std::array::from_fn(|n| c.limits[n].load(SeqCst));
+    // The SQL policy row serializes administrators. Publish decreases before
+    // checking usage; reservations recheck these values after their CAS.
+    // Increases are private until commit and abort restores the old bounds.
+    for n in 0..3 {
+        c.limits[n].store(old[n].min(v[n]), SeqCst);
+    }
+    if c.used.iter().zip(v).any(|(a, b)| a.load(SeqCst) > b) {
+        for (a, v) in c.limits.iter().zip(old) {
+            a.store(v, SeqCst);
+        }
         error!("limit below committed or reserved usage");
     }
-    LOCAL.with_borrow_mut(|l| l.limits.push((sub(), i, v)));
+    LOCAL.with_borrow_mut(|l| l.limits.push((sub(), i, old, v)));
 }
 #[pg_extern(sql = false)]
 pub fn quota_usage(scope: &str) -> JsonB {
@@ -250,26 +323,32 @@ pub fn subevent(abort: bool, child: u32, parent: u32) {
                 undo(d);
             }
             l.deltas.retain(|d| d.sub != child);
-            l.seeds.retain(|(s, _)| *s != child);
-            l.limits.retain(|(s, _, _)| *s != child);
+            for (_, i, old, _) in l.limits.iter().rev().filter(|(s, _, _, _)| *s == child) {
+                let c = &COUNTERS.get()[*i];
+                for (a, v) in c.limits.iter().zip(old) {
+                    a.store(*v, SeqCst);
+                }
+            }
+            l.limits.retain(|(s, _, _, _)| *s != child);
             l.states.retain(|(s, _, _)| *s != child);
+            l.retired.retain(|(s, _)| *s != child);
         } else {
             for d in &mut l.deltas {
                 if d.sub == child {
                     d.sub = parent;
                 }
             }
-            for (s, _) in &mut l.seeds {
-                if *s == child {
-                    *s = parent;
-                }
-            }
-            for (s, _, _) in &mut l.limits {
+            for (s, _, _, _) in &mut l.limits {
                 if *s == child {
                     *s = parent;
                 }
             }
             for (s, _, _) in &mut l.states {
+                if *s == child {
+                    *s = parent;
+                }
+            }
+            for (s, _) in &mut l.retired {
                 if *s == child {
                     *s = parent;
                 }
@@ -296,27 +375,65 @@ pub fn end(commit: bool) {
                     a.fetch_add(*b, AcqRel);
                 }
             }
-            for (_, i, v) in &l.limits {
-                for (a, b) in COUNTERS.get()[*i].limits.iter().zip(v) {
-                    a.store(*b, Release);
+            for (_, i, _, v) in &l.limits {
+                let c = &COUNTERS.get()[*i];
+                for (a, b) in c.limits.iter().zip(v) {
+                    a.store(*b, SeqCst);
                 }
             }
-            for (_, i) in &l.seeds {
-                COUNTERS.get()[*i].ready.store(true, Release);
+            for (_, extension) in &l.retired {
+                reclaim(|e| e.db == crate::db_oid() && e.extension == *extension);
+            }
+        } else {
+            for (_, i, old, _) in l.limits.iter().rev() {
+                let c = &COUNTERS.get()[*i];
+                for (a, v) in c.limits.iter().zip(old) {
+                    a.store(*v, SeqCst);
+                }
             }
         }
         *l = Local::default();
     });
+}
+fn reclaim(obsolete: impl Fn(&Entry) -> bool) {
+    let mut g = INDEX.exclusive();
+    for (i, entry) in g.keys.iter_mut().enumerate() {
+        if entry.db != 0 && obsolete(entry) {
+            let c = &COUNTERS.get()[i];
+            c.generation.store(0, Release);
+            c.ready.store(false, Release);
+            for a in c.used.iter().chain(c.states.iter()) {
+                a.store(0, Release);
+            }
+            for a in &c.limits {
+                a.store(i64::MAX, Release);
+            }
+            *entry = Entry::default();
+        }
+    }
+}
+pub fn reclaim_databases(alive: &HashSet<u32>) {
+    // A committed DROP DATABASE cannot leave any connected backend in that DB.
+    reclaim(|e| !alive.contains(&e.db));
+}
+pub fn retire_extension(extension: u32) {
+    crate::track("@quota", 0);
+    LOCAL.with_borrow_mut(|l| l.retired.push((sub(), extension)));
+}
+pub fn capacity() -> serde_json::Value {
+    let g = INDEX.share();
+    serde_json::json!({
+        "quota_scopes_used":g.keys.iter().filter(|e|e.db!=0).count(),
+        "quota_scopes_capacity":SCOPES,
+        "database_quota_scopes_used":g.keys.iter().filter(|e|e.db==crate::db_oid()).count()
+    })
 }
 
 #[pg_extern(sql = false)]
 pub fn quota_state(scope: &str, retry: i64, dead: i64, applied: i64, retired: i64, dirty: i64) {
     crate::track("@quota", 0);
     let i = index(scope);
-    LOCAL.with_borrow_mut(|l| {
-        l.states
-            .push((sub(), i, [retry, dead, applied, retired, dirty, 0]))
-    });
+    record_state(i, [retry, dead, applied, retired, dirty, 0]);
 }
 #[pg_extern(sql = false)]
 pub fn quota_seed_states(
@@ -344,5 +461,25 @@ pub fn quota_seed_states(
 pub fn quota_clean(scope: &str, n: i64) {
     crate::track("@quota", 0);
     let i = index(scope);
-    LOCAL.with_borrow_mut(|l| l.states.push((sub(), i, [0, 0, 0, 0, 0, n])));
+    record_state(i, [0, 0, 0, 0, 0, n]);
+}
+
+fn record_state(slot: usize, values: [i64; 6]) {
+    if values.iter().all(|v| *v == 0) {
+        return;
+    }
+    let sub = sub();
+    LOCAL.with_borrow_mut(|l| {
+        if let Some((_, _, v)) = l
+            .states
+            .iter_mut()
+            .find(|(s, i, _)| *s == sub && *i == slot)
+        {
+            for (a, b) in v.iter_mut().zip(values) {
+                *a += b;
+            }
+        } else {
+            l.states.push((sub, slot, values));
+        }
+    });
 }

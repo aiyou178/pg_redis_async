@@ -58,16 +58,25 @@ def review(c, connect, q, enqueue, wait, redis, relay, configure_allow):
         b"ERR max number of clients reached",
         b"CROSSSLOT Keys in request don't hash to the same slot",
     ):
-        relay.inject(message)
+        relay.inject(message, repeat=True)
         ticket = enqueue(c, "b", "one")
         assert relay.hit.wait(10)
-        assert (
-            q(
-                "SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s",
+        eventually(
+            lambda: q(
+                "SELECT state='retry' AND total_attempts>0 FROM redis_async.outbox_active WHERE seq=%s",
                 ticket,
             )
-            == 0
         )
+        try:
+            assert (
+                q(
+                    "SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s",
+                    ticket,
+                )
+                == 0
+            )
+        finally:
+            relay.error = None
         assert wait("b", ticket) == "applied"
 
     # R07: use hostname resolution + delayed replies. The independent I/O runtime
@@ -255,7 +264,15 @@ def managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds):
         lambda: q(
             "SELECT (limits#>>'{metrics,cache_cold_events}')::int FROM redis_async.stats('b')"
         )
-        is not None
+        >= 1
+    )
+    assert q("SELECT (limits->>'resync_required')::bool FROM redis_async.stats('b')")
+    assert quiescent(control("b", False)) == "quiescent"
+    c.execute("SELECT redis_async.acknowledge_resync('b')")
+    control("b", True)
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
+    assert not q(
+        "SELECT (limits->>'resync_required')::bool FROM redis_async.stats('b')"
     )
     assert quiescent(control("b", False)) == "quiescent"
     redis(1, "CONFIG", "SET", "maxmemory-policy", "noeviction")
@@ -493,13 +510,46 @@ def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls):
         document["credentials"]["a"]["client_certificate"] = (
             tls / "server.crt"
         ).read_text()
-        document["credentials"]["a"]["client_key"] = (tls / "server.key").read_text()
+        document["credentials"]["a"]["client_key"] = (tls / "client.key").read_text()
         creds.write_text(json.dumps(document))
         creds.chmod(0o600)
         c.execute("SELECT redis_async.reload_credentials()")
         control("a", True)
         assert wait("a", enqueue(c, "a", "one")) == "applied"
         assert quiescent(control("a", False)) == "quiescent"
+        for cert, key in (
+            (None, None),
+            ("expired-client.crt", "client.key"),
+            ("wrong-client.crt", "wrong-client.key"),
+        ):
+            bad = json.loads(json.dumps(document))
+            if cert:
+                bad["credentials"]["a"]["client_certificate"] = (tls / cert).read_text()
+                bad["credentials"]["a"]["client_key"] = (tls / key).read_text()
+            else:
+                bad["credentials"]["a"].pop("client_certificate", None)
+                bad["credentials"]["a"].pop("client_key", None)
+            creds.write_text(json.dumps(bad))
+            creds.chmod(0o600)
+            c.execute("SELECT redis_async.reload_credentials()")
+            control("a", True)
+            ticket = enqueue(c, "a", "one")
+            eventually(lambda: q("SELECT failures FROM redis_async.stats('a')") > 0)
+            assert (
+                q(
+                    "SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s",
+                    ticket,
+                )
+                == 0
+            )
+            assert wait("b", enqueue(c, "b", "one")) == "applied"
+            assert quiescent(control("a", False)) == "quiescent"
+            creds.write_text(json.dumps(document))
+            creds.chmod(0o600)
+            c.execute("SELECT redis_async.reload_credentials()")
+            control("a", True)
+            assert wait("a", ticket) == "applied"
+            assert quiescent(control("a", False)) == "quiescent"
     finally:
         redis(0, "CONFIG", "SET", "tls-auth-clients", "no")
         creds.write_bytes(original)

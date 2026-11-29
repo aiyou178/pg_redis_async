@@ -18,7 +18,7 @@ from pathlib import Path
 
 import psycopg
 from database import contracts, installation
-from proxy import Relay
+from proxy import DelayLink, Relay
 
 
 def cmd(*args, **kw):
@@ -51,6 +51,7 @@ def rejected(match=None):
 def run(
     package,
     image,
+    image_b=None,
     pgtap_sql=None,
     sql_only=False,
     upgrade_from=None,
@@ -71,10 +72,21 @@ def run(
     tag = "pgra-" + secrets.token_hex(5)
     hosts = []
     relay = None
+    healthy_link = None
     started = False
     net = False
     passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
     creds = root / "credentials.json"
+
+    server_environment = os.environ.copy()
+    dns_hosts = root / "dns-hosts"
+    dns_hosts.write_text(
+        "127.0.0.1 localhost\n::1 localhost\n127.0.0.2 pgra-cache.invalid\n"
+    )
+    nss = next(iter(Path("/usr/lib").glob("*/libnss_wrapper.so")), None)
+    if nss:
+        server_environment["LD_PRELOAD"] = str(nss)
+        server_environment["NSS_WRAPPER_HOSTS"] = str(dns_hosts)
 
     def pgctl(action):
         cmd(
@@ -86,6 +98,7 @@ def run(
             "-w",
             action,
             *(["-m", "fast"] if action in ("stop", "restart") else []),
+            env=server_environment,
         )
 
     def connect(db="queue", user="postgres", auto=True):
@@ -137,6 +150,9 @@ def run(
             c.execute(
                 "CREATE ROLE redis_async_sender NOLOGIN; CREATE ROLE app LOGIN; CREATE ROLE stranger LOGIN; CREATE ROLE redis_async_reader NOLOGIN; CREATE ROLE fixture_monitor LOGIN IN ROLE pg_monitor"
             )
+        from review_followup import launcher_startup
+
+        launcher_startup(connect)
         if upgrade_from:
             from upgrade import prepare, verify
 
@@ -216,6 +232,84 @@ def run(
             stderr=subprocess.DEVNULL,
         )
         (tls / "server.key").chmod(0o644)
+        (tls / "client-san").write_text(
+            "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n"
+        )
+        cmd(
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=pgra-client",
+            "-keyout",
+            tls / "client.key",
+            "-out",
+            tls / "client.csr",
+            stderr=subprocess.DEVNULL,
+        )
+        cmd(
+            "openssl",
+            "x509",
+            "-req",
+            "-days",
+            "2",
+            "-in",
+            tls / "client.csr",
+            "-CA",
+            tls / "ca.crt",
+            "-CAkey",
+            tls / "ca.key",
+            "-CAcreateserial",
+            "-extfile",
+            tls / "client-san",
+            "-out",
+            tls / "client.crt",
+            stderr=subprocess.DEVNULL,
+        )
+        (tls / "issued").mkdir()
+        (tls / "index").touch()
+        (tls / "serial").write_text("1000\n")
+        (tls / "ca.conf").write_text(
+            f"[ca]\ndefault_ca=sign\n[sign]\ndatabase={tls}/index\nnew_certs_dir={tls}/issued\nserial={tls}/serial\ncertificate={tls}/ca.crt\nprivate_key={tls}/ca.key\ndefault_md=sha256\ndefault_days=2\npolicy=policy\n[policy]\ncommonName=supplied\n[client_ext]\nbasicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n"
+        )
+        cmd(
+            "openssl",
+            "ca",
+            "-batch",
+            "-config",
+            tls / "ca.conf",
+            "-extensions",
+            "client_ext",
+            "-startdate",
+            "20200101000000Z",
+            "-enddate",
+            "20200102000000Z",
+            "-in",
+            tls / "client.csr",
+            "-out",
+            tls / "expired-client.crt",
+            stderr=subprocess.DEVNULL,
+        )
+        cmd(
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=wrong-client",
+            "-keyout",
+            tls / "wrong-client.key",
+            "-out",
+            tls / "wrong-client.crt",
+            stderr=subprocess.DEVNULL,
+        )
         (tls / "ca.key").unlink()
 
         def credentials(a, b):
@@ -264,7 +358,7 @@ def run(
                 f"cache-{i}",
                 "-p",
                 f"127.0.0.1::{inner}",
-                image,
+                image if i == 0 else (image_b or image),
                 "redis-server",
                 "--requirepass",
                 passwords[i],
@@ -303,6 +397,7 @@ def run(
             != redis(1, "INFO", "server").split("run_id:")[1][:40]
         )
         relay = Relay(ports[1])
+        healthy_link = DelayLink(ports[0])
         c = connect()
 
         def q(sql, *p):
@@ -311,7 +406,7 @@ def run(
         c.execute("CREATE EXTENSION pg_redis_async")
         c.execute(
             "SELECT redis_async.configure_target('a','localhost',%s,2,'verify_full','cache-a.test','ca','a')",
-            [ports[0]],
+            [healthy_link.port],
         )
         c.execute(
             "SELECT redis_async.configure_target('b','localhost',%s,3,'disabled',NULL,NULL,'b')",
@@ -389,6 +484,7 @@ def run(
                 relay,
                 enqueue,
                 wait,
+                healthy_link=healthy_link,
                 **(benchmark_options or {}),
             )
             c.close()
@@ -420,6 +516,22 @@ def run(
         projection_diagnostics(c, q, enqueue, wait, control, quiescent)
         mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls)
         many_databases(c, connect, redis, relay)
+        from review_followup import run as review_followup
+
+        review_followup(
+            c,
+            connect,
+            q,
+            enqueue,
+            wait,
+            redis,
+            relay,
+            control,
+            quiescent,
+            creds,
+            dns_hosts,
+            nss,
+        )
         with connect(auto=False) as early:
             small = enqueue(early, "a", "one")
             big = enqueue(c, "a", "one")
@@ -618,6 +730,8 @@ def run(
             )
         if relay:
             relay.close()
+        if healthy_link:
+            healthy_link.close()
         if hosts:
             subprocess.run(
                 ["docker", "rm", "-f", "-v", *hosts],
@@ -636,6 +750,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--package", required=True, type=Path)
     ap.add_argument("--redis-image", default="redis:8-alpine")
+    ap.add_argument(
+        "--redis-image-b",
+        help="Independent B fixture version, e.g. redis:6.0.20-alpine",
+    )
     ap.add_argument(
         "--sql-only", action="store_true", help="Run pgTAP without Docker or Redis"
     )
@@ -664,22 +782,35 @@ if __name__ == "__main__":
     )
     ap.add_argument("--benchmark-no-baseline", action="store_true")
     ap.add_argument("--benchmark-hold-ms", type=int, default=500)
+    ap.add_argument("--benchmark-healthy-rtt-ms", type=float, default=1.0)
+    ap.add_argument(
+        "--benchmark-execution-mode",
+        choices=["native", "emulated", "unspecified"],
+        default="unspecified",
+    )
+    ap.add_argument(
+        "--benchmark-wait-mode", choices=["latch", "poll", "compare"], default="compare"
+    )
     args = ap.parse_args()
     run(
-        args.package.resolve(),
-        args.redis_image,
-        args.pgtap_sql,
-        args.sql_only,
-        args.upgrade_from.resolve() if args.upgrade_from else None,
-        args.benchmark_case,
-        args.benchmark_seconds,
-        args.benchmark_output,
-        {
+        package=args.package.resolve(),
+        image=args.redis_image,
+        image_b=args.redis_image_b,
+        pgtap_sql=args.pgtap_sql,
+        sql_only=args.sql_only,
+        upgrade_from=args.upgrade_from.resolve() if args.upgrade_from else None,
+        benchmark_case=args.benchmark_case,
+        benchmark_seconds=args.benchmark_seconds,
+        benchmark_output=args.benchmark_output,
+        benchmark_options={
             "rtt_ms": args.benchmark_rtt_ms,
             "writers": args.benchmark_writers,
             "retention_hours": args.benchmark_retention_hours,
             "isolation": args.benchmark_isolation,
             "baseline": not args.benchmark_no_baseline,
             "hold_ms": args.benchmark_hold_ms,
+            "healthy_rtt_ms": args.benchmark_healthy_rtt_ms,
+            "execution_mode": args.benchmark_execution_mode,
+            "wait_mode": args.benchmark_wait_mode,
         },
     )

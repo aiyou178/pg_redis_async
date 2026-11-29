@@ -108,12 +108,12 @@ CREATE TABLE redis_async.runtime (
   event_errors bigint NOT NULL DEFAULT 0,
   secret_digest text,
   resync_required boolean NOT NULL DEFAULT false,
+  cache_bootstrap text,
   config_errors bigint NOT NULL DEFAULT 0,
   total_applied bigint NOT NULL DEFAULT 0,
   total_coalesced bigint NOT NULL DEFAULT 0,
   total_batches bigint NOT NULL DEFAULT 0,
   total_reconnects bigint NOT NULL DEFAULT 0,
-  total_clean_deleted bigint NOT NULL DEFAULT 0,
   metrics jsonb NOT NULL DEFAULT '{}',
   UNIQUE (slot),
   CHECK (slot BETWEEN 0 AND 15)
@@ -176,7 +176,7 @@ CREATE TABLE redis_async.outbox_active (
   target_bucket integer NOT NULL DEFAULT 0,
   PRIMARY KEY (target, seq),
   FOREIGN KEY (projector, version) REFERENCES redis_async.projector_version (name, version)
-);
+) WITH(fillfactor=70,autovacuum_vacuum_scale_factor=0.02,autovacuum_vacuum_threshold=1000);
 
 CREATE INDEX ready ON redis_async.outbox_active (target, next_attempt_at, seq)
 WHERE
@@ -367,3 +367,7 @@ CREATE FUNCTION redis_async._caller_role() RETURNS oid LANGUAGE C STRICT VOLATIL
 CREATE FUNCTION redis_async._quota_state(text,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_state_wrapper';
 CREATE FUNCTION redis_async._quota_seed_states(text,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_seed_states_wrapper';
 CREATE FUNCTION redis_async._quota_clean(text,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_clean_wrapper';
+
+CREATE FUNCTION redis_async._quota_publish(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_publish_wrapper';
+CREATE FUNCTION redis_async._quota_unreserve(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_unreserve_wrapper';
+CREATE FUNCTION redis_async._shared_capacity() RETURNS jsonb LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','shared_capacity_wrapper';

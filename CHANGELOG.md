@@ -2,6 +2,17 @@
 
 ## 0.2.0 — Unreleased
 
+- Database-free launcher, configuration-only upgrade dumps, single-timestamp
+  terminal routing and independent nonblocking partition maintenance.
+- Transaction-short quota reconstruction, immediate failed-reservation undo,
+  statement accounting and shared-slot reclamation for dropped DBs/extensions.
+- Bootstrap witnesses surviving reply loss, control/exit wakeups, cancel-on-drop
+  tasks, transient outer-SPI retry and precise pool/DNS/credential errors.
+- Decimal version normalization, matching argument limits, JSON sub-path TTL
+  preservation and absolute expiry without requiring PXAT.
+- Redis 6.0, mTLS-negative, upgrade/restore and lifecycle regressions; full-duplex
+  benchmarks with an independent unextended postmaster and latch/poll comparison.
+
 - Dedicated continuously driven Redis I/O thread, bounded channels, self-pipe wakeups,
   multi-identity pipelines and disjoint-key target concurrency.
 - Coalesced transactional dirty keys alongside exact receipted enqueue.

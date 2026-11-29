@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     os::unix::net::UnixStream,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -16,6 +19,8 @@ use tokio::{sync::mpsc as channel, task::AbortHandle};
 pub enum Job {
     #[cfg(test)]
     Panic,
+    #[cfg(test)]
+    Ready,
     Connect(Target, Material, i64, Arc<Resolver>),
     Apply(Pool, Target, Vec<(Wire, Vec<String>)>),
 }
@@ -25,15 +30,31 @@ pub enum Reply {
     Panic,
 }
 enum Command {
-    Run(u64, Job),
-    Cancel(u64),
+    Run(u64, Job, Arc<Task>),
     Stop,
+}
+#[derive(Default)]
+struct Task {
+    cancelled: AtomicBool,
+    abort: Mutex<Option<AbortHandle>>,
+}
+/// Cancels before dispatch as well as after JoinSet has created the task.
+/// Peer owns this handle, so dropping a removed/reconfigured peer aborts its jobs.
+pub struct TaskHandle(Arc<Task>);
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
+        if let Some(h) = self.0.abort.lock().unwrap().as_ref() {
+            h.abort();
+        }
+    }
 }
 pub struct Io {
     tx: channel::Sender<Command>,
-    pub rx: mpsc::Receiver<(u64, Reply)>,
+    pub rx: channel::Receiver<(u64, Reply)>,
     pub wake: UnixStream,
     thread: Option<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
 }
 impl Io {
     pub fn new() -> std::io::Result<Self> {
@@ -41,7 +62,9 @@ impl Io {
         wake.set_nonblocking(true)?;
         signal.set_nonblocking(true)?;
         let (tx, mut commands) = channel::channel(1024);
-        let (results, rx) = mpsc::sync_channel(1024);
+        let (results, rx) = channel::channel(1024);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = stopping.clone();
         let mask = SignalMask::block()?;
         let thread = std::thread::Builder::new()
             .name("pgra-redis-io".into())
@@ -61,8 +84,10 @@ impl Io {
                     }
                     let mut jobs = tokio::task::JoinSet::new();
                     let mut ids = HashMap::new();
-                    let mut handles = HashMap::<u64, AbortHandle>::new();
                     loop {
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
                         let event = std::future::poll_fn(|cx| {
                             if !jobs.is_empty() {
                                 if let Poll::Ready(Some(result)) = jobs.poll_join_next_with_id(cx) {
@@ -73,11 +98,16 @@ impl Io {
                         })
                         .await;
                         match event {
-                            Event::Command(Some(Command::Run(id, job))) => {
+                            Event::Command(Some(Command::Run(id, job, control))) => {
+                                if control.cancelled.load(Ordering::Acquire) {
+                                    continue;
+                                }
                                 let handle = jobs.spawn(async move {
                                     let result = match job {
                                         #[cfg(test)]
                                         Job::Panic => panic!("injected network task panic"),
+                                        #[cfg(test)]
+                                        Job::Ready => Reply::Applied(vec![], 0.),
                                         Job::Connect(target, material, epoch, resolver) => {
                                             Reply::Connected(
                                                 delivery::connect(
@@ -99,12 +129,11 @@ impl Io {
                                     (id, result)
                                 });
                                 ids.insert(handle.id(), id);
-                                handles.insert(id, handle);
-                            }
-                            Event::Command(Some(Command::Cancel(id))) => {
-                                if let Some(handle) = handles.remove(&id) {
+                                let mut registered = control.abort.lock().unwrap();
+                                if control.cancelled.load(Ordering::Acquire) {
                                     handle.abort();
                                 }
+                                *registered = Some(handle);
                             }
                             Event::Command(Some(Command::Stop) | None) => break,
                             Event::Done(result) => {
@@ -120,8 +149,9 @@ impl Io {
                                         (id, Reply::Panic)
                                     }
                                 };
-                                handles.remove(&id);
-                                if results.send((id, reply)).is_err() {
+                                // Bounded async backpressure keeps Tokio sockets/timers
+                                // running; receiver.close() unblocks shutdown immediately.
+                                if results.send((id, reply)).await.is_err() {
                                     break;
                                 }
                                 let _ = signal.write(&[1]);
@@ -139,16 +169,16 @@ impl Io {
             rx,
             wake,
             thread: Some(thread),
+            stopping,
         })
     }
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
-    pub fn submit(&self, id: u64, job: Job) -> bool {
-        self.tx.try_send(Command::Run(id, job)).is_ok()
-    }
-    pub fn cancel(&self, id: u64) {
-        let _ = self.tx.try_send(Command::Cancel(id));
+    pub fn submit(&self, id: u64, job: Job) -> Option<TaskHandle> {
+        let task = Arc::new(Task::default());
+        self.tx.try_send(Command::Run(id, job, task.clone())).ok()?;
+        Some(TaskHandle(task))
     }
     pub fn drain_signal(&mut self) {
         let mut b = [0u8; 256];
@@ -157,7 +187,9 @@ impl Io {
 }
 impl Drop for Io {
     fn drop(&mut self) {
-        let _ = self.tx.blocking_send(Command::Stop);
+        self.stopping.store(true, Ordering::Release);
+        self.rx.close();
+        let _ = self.tx.try_send(Command::Stop);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -208,17 +240,40 @@ mod tests {
     #[test]
     fn network_panic_becomes_a_reply_and_wakes_the_pipe() {
         let mut io = Io::new().unwrap();
-        assert!(io.submit(42, Job::Panic));
-        let (id, reply) = io.rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(id, 42);
-        assert!(matches!(reply, Reply::Panic));
+        let _task = io.submit(42, Job::Panic).unwrap();
         let mut fd = libc::pollfd {
             fd: std::os::fd::AsRawFd::as_raw_fd(&io.wake),
             events: libc::POLLIN,
             revents: 0,
         };
         assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+        let (id, reply) = io.rx.try_recv().unwrap();
+        assert_eq!(id, 42);
+        assert!(matches!(reply, Reply::Panic));
         let mut b = [0u8; 1];
         assert_eq!(io.wake.read(&mut b).unwrap(), 1);
+    }
+    #[test]
+    fn a_full_result_channel_cannot_deadlock_shutdown() {
+        let mut io = Io::new().unwrap();
+        let mut tasks = Vec::new();
+        // Fill the result queue, then leave more completions waiting on it.
+        for id in 0..2048 {
+            loop {
+                if let Some(task) = io.submit(id, Job::Ready) {
+                    tasks.push(task);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        io.rx.close();
+        drop(tasks);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(io);
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

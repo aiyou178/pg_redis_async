@@ -42,8 +42,10 @@ BEGIN
     END IF;
     RETURN;
   END IF;
+  PERFORM _quota_init();
   INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
     VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
+  PERFORM _quota_init($1);
 END
 $$;
 
@@ -377,11 +379,12 @@ CREATE FUNCTION redis_async.configure_limits(limits jsonb,target text DEFAULT NU
 #variable_conflict use_column
 DECLARE q quota_policy;
 BEGIN
- IF jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
+ IF $1 IS NULL OR jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
  IF $2 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target t WHERE t.name=$2 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
- -- Rare configuration changes serialize with admission, never normal writers.
+ -- The quota-policy row serializes administrators. CAS admission rechecks
+ -- decreases without upgrading any queue table lock.
  PERFORM _quota_init(coalesce($2,''));
- LOCK TABLE outbox_active,dirty_set IN SHARE ROW EXCLUSIVE MODE;SELECT * INTO q FROM _limits(coalesce($2,''));
+ SELECT * INTO q FROM _limits(coalesce($2,''));
  INSERT INTO quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes,overflow,minimum_retention)
  VALUES(q.scope,coalesce(($1->>'active_rows')::bigint,q.active_rows),coalesce(($1->>'active_bytes')::bigint,q.active_bytes),coalesce(($1->>'terminal_rows')::bigint,q.terminal_rows),coalesce(($1->>'terminal_bytes')::bigint,q.terminal_bytes),q.overflow,q.minimum_retention)
  ON CONFLICT(scope) DO UPDATE SET active_rows=excluded.active_rows,active_bytes=excluded.active_bytes,terminal_rows=excluded.terminal_rows,terminal_bytes=excluded.terminal_bytes RETURNING * INTO q;

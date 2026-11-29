@@ -18,8 +18,12 @@ CREATE FUNCTION redis_async._quota_init(scp text DEFAULT NULL) RETURNS void LANG
 DECLARE s text; q quota_policy; n bigint; b bigint; t bigint; states record;totals jsonb;unready text[];all_scopes boolean;
 BEGIN
  IF _quota_ready('') AND (scp IS NULL OR _quota_ready(scp)) THEN RETURN;END IF;
- PERFORM pg_advisory_xact_lock(1970651253,0);
- LOCK TABLE outbox_active,dirty_set,receipt_terminal IN SHARE ROW EXCLUSIVE MODE;
+ IF current_setting('transaction_isolation')<>'read committed' THEN RAISE EXCEPTION 'initialize shared quota in READ COMMITTED before using a fixed-snapshot transaction' USING ERRCODE='55000';END IF;
+ -- Every mutating entry point passes this gate before changing a queue row.
+ -- Publish committed reconstruction immediately, independently of the caller's
+ -- transaction; the session lock is released here, never held until COMMIT.
+ PERFORM pg_advisory_lock(1970651253,0);
+ BEGIN
  SELECT array_agg(name) INTO unready FROM target WHERE NOT _quota_ready(name);
  all_scopes:=NOT _quota_ready('');
  WITH rows AS(
@@ -29,14 +33,19 @@ BEGIN
   UNION ALL SELECT target,0,'retired',0,retired,0,retired FROM terminal_partition_counts WHERE all_scopes OR target=ANY(unready)),
  grouped AS(SELECT coalesce(target,'') scope,sum(active) n,sum(cost) b,sum(receipt) t,coalesce(sum(weight) FILTER(WHERE state='retry'),0) retry,coalesce(sum(weight) FILTER(WHERE state='dead'),0) dead,coalesce(sum(weight) FILTER(WHERE state='applied'),0) applied,coalesce(sum(weight) FILTER(WHERE state='retired'),0) retired,sum(dirty) dirty FROM rows GROUP BY GROUPING SETS((target),()))
  SELECT jsonb_object_agg(scope,to_jsonb(g)) INTO totals FROM grouped g;
- FOR s IN SELECT '' UNION ALL SELECT name FROM target ORDER BY 1 LOOP
+ FOR s IN SELECT scope FROM(SELECT name scope,0 priority FROM target UNION ALL SELECT '',1) x ORDER BY priority,scope LOOP
   IF _quota_ready(s) THEN CONTINUE;END IF;
   SELECT coalesce((totals->s->>'n')::bigint,0),coalesce((totals->s->>'b')::bigint,0),coalesce((totals->s->>'t')::bigint,0) INTO n,b,t;
   SELECT coalesce((totals->s->>'retry')::bigint,0) retry,coalesce((totals->s->>'dead')::bigint,0) dead,coalesce((totals->s->>'applied')::bigint,0) applied,coalesce((totals->s->>'retired')::bigint,0) retired,coalesce((totals->s->>'dirty')::bigint,0) dirty INTO states;
   SELECT * INTO q FROM _limits(s);
   PERFORM _quota_seed(s,n,b,t,q.active_rows,q.active_bytes,least(q.terminal_rows,q.terminal_bytes/256));
   PERFORM _quota_seed_states(s,states.retry,states.dead,states.applied,states.retired,states.dirty);
+  PERFORM _quota_publish(s);
  END LOOP;
+ EXCEPTION WHEN query_canceled OR assert_failure OR OTHERS THEN
+  PERFORM pg_advisory_unlock(1970651253,0);RAISE;
+ END;
+ PERFORM pg_advisory_unlock(1970651253,0);
 END
 $$;
 CREATE FUNCTION redis_async._admission(t text,p text,who oid) RETURNS redis_async.projector LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
@@ -57,13 +66,13 @@ BEGIN
  db_ok:=_quota_reserve('',n,b,r);
  IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
  IF db_ok AND target_ok THEN RETURN true;END IF;
- IF db_ok THEN PERFORM _quota_release('',n,b,r);END IF;
+ IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
  IF r>0 AND (q.overflow='evict_oldest_applied' OR EXISTS(SELECT FROM _limits('') WHERE overflow='evict_oldest_applied')) THEN
-  PERFORM _trim_applied(t,10000);
+  PERFORM _trim_applied(t,least(greatest(r,64),1000)::integer);
   db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
   IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
   IF db_ok AND target_ok THEN RETURN true;END IF;
-  IF db_ok THEN PERFORM _quota_release('',n,b,r);END IF;
+  IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
  END IF;
  IF q.overflow='fail_open_resync' OR EXISTS(SELECT FROM _limits('') WHERE overflow='fail_open_resync') THEN
   INSERT INTO resync_state(target) SELECT t WHERE NOT EXISTS(SELECT FROM runtime WHERE target=t AND resync_required) AND NOT EXISTS(SELECT FROM resync_state WHERE target=t) ON CONFLICT DO NOTHING;
@@ -94,8 +103,9 @@ CREATE FUNCTION redis_async.set_target_options(target text,options jsonb) RETURN
 #variable_conflict use_column
 DECLARE k text;v jsonb;
 BEGIN
- IF jsonb_typeof($2)<>'object' OR $2='{}'::jsonb THEN RAISE EXCEPTION 'options must be a nonempty object';END IF;
+ IF $1 IS NULL OR $2 IS NULL OR jsonb_typeof($2)<>'object' OR $2='{}'::jsonb THEN RAISE EXCEPTION 'options must be a nonempty object';END IF;
  PERFORM FROM database_control FOR UPDATE;
+ IF $2 ? 'fence_mode' AND EXISTS(SELECT FROM redis_async.target WHERE name=$1 AND fence_mode<>$2->>'fence_mode') THEN PERFORM _paused($1);END IF;
  FOR k,v IN SELECT * FROM jsonb_each($2) ORDER BY key LOOP
   IF k NOT IN ('max_inflight_batches','eviction_check','fence_mode','connect_timeout_ms','command_timeout_ms','projection_timeout_ms','max_event_attempts','batch_rows','batch_keys','noop_verify_fence') OR v='null'::jsonb THEN RAISE EXCEPTION 'unknown or null target option';END IF;
   EXECUTE format('UPDATE redis_async.target SET %I=($1->>%L)::%s WHERE name=$2 AND NOT retired',k,k,CASE WHEN k IN ('eviction_check','fence_mode') THEN 'text' WHEN k='noop_verify_fence' THEN 'boolean' ELSE 'integer' END) USING $2,$1;
@@ -111,7 +121,7 @@ BEGIN
  IF $2 IS NULL OR $2 NOT IN ('backpressure','evict_oldest_applied','fail_open_resync') OR $3 IS NULL OR NOT isfinite($3) OR $3<interval '0' OR extract(year FROM $3)<>0 OR extract(month FROM $3)<>0 THEN RAISE EXCEPTION 'invalid overflow policy';END IF;
  IF $1 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target WHERE name=$1 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
  PERFORM FROM database_control FOR UPDATE;SELECT * INTO q FROM _limits(coalesce($1,''));
- INSERT INTO quota_policy VALUES(q.scope,q.active_rows,q.active_bytes,q.terminal_rows,q.terminal_bytes,$2,$3) ON CONFLICT(scope) DO UPDATE SET overflow=excluded.overflow,minimum_retention=excluded.minimum_retention;
+ INSERT INTO quota_policy VALUES(q.scope,q.active_rows,q.active_bytes,q.terminal_rows,q.terminal_bytes,$2,make_interval(secs=>extract(epoch FROM $3)::double precision)) ON CONFLICT(scope) DO UPDATE SET overflow=excluded.overflow,minimum_retention=excluded.minimum_retention;
  PERFORM _track('@control',0);
 END
 $$;
@@ -141,38 +151,67 @@ BEGIN
 END
 $$;
 
--- AFTER triggers observe only actual row changes, avoiding duplicated accounting
--- when PostgreSQL re-evaluates an UPDATE target list under EvalPlanQual.
-CREATE FUNCTION redis_async._count_terminal(d date,t text,a bigint,r bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+-- Statement transition tables aggregate actual changes, including partitioned
+-- parent writes. One ledger update and two atomic state deltas per target/day,
+-- never one ledger UPDATE for every receipt in a 10,000-row cleanup statement.
+CREATE FUNCTION redis_async._account_insert() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
+DECLARE a record;
 BEGIN
- IF a<0 OR r<0 THEN
-  UPDATE terminal_partition_counts SET applied=applied+a,retired=retired+r WHERE day=d AND target=t;
-  IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
- ELSE
-  INSERT INTO terminal_partition_counts(day,target,applied,retired) VALUES(d,t,a,r) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
- END IF;
+ FOR a IN SELECT target,count(*) FILTER(WHERE state='retry')::bigint r,count(*) FILTER(WHERE state='dead')::bigint d,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint x,count(*)::bigint n FROM new_rows GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
+  PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  INSERT INTO terminal_partition_counts(day,target,applied,retired)
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM new_rows GROUP BY 1,2 ORDER BY 1,2
+  ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+ END IF;RETURN NULL;
 END
 $$;
-CREATE FUNCTION redis_async._account_state() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+CREATE FUNCTION redis_async._account_delete() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE old_s text;new_s text;t text;r bigint;d bigint;a bigint;x bigint;k bigint:=0;
+DECLARE a record;
 BEGIN
- IF TG_OP<>'INSERT' THEN old_s:=OLD.state;t:=OLD.target;END IF;
- IF TG_OP<>'DELETE' THEN new_s:=NEW.state;t:=NEW.target;END IF;
- r:=coalesce((new_s='retry')::int,0)-coalesce((old_s='retry')::int,0);
- d:=coalesce((new_s='dead')::int,0)-coalesce((old_s='dead')::int,0);
- a:=coalesce((new_s='applied')::int,0)-coalesce((old_s='applied')::int,0);
- x:=coalesce((new_s='retired')::int,0)-coalesce((old_s='retired')::int,0);
- IF TG_TABLE_NAME='dirty_set' THEN k:=CASE TG_OP WHEN 'INSERT' THEN 1 WHEN 'DELETE' THEN -1 ELSE 0 END;END IF;
- IF r<>0 OR d<>0 OR a<>0 OR x<>0 OR k<>0 THEN PERFORM _quota_state('',r,d,a,x,k);PERFORM _quota_state(t,r,d,a,x,k);END IF;
- IF TG_TABLE_NAME NOT IN ('outbox_active','dirty_set') THEN
-  IF TG_OP<>'INSERT' THEN PERFORM _count_terminal((OLD.terminal_at AT TIME ZONE 'UTC')::date,OLD.target,-(OLD.state='applied')::int,-(OLD.state='retired')::int);END IF;
-  IF TG_OP<>'DELETE' THEN PERFORM _count_terminal((NEW.terminal_at AT TIME ZONE 'UTC')::date,NEW.target,(NEW.state='applied')::int,(NEW.state='retired')::int);END IF;
- END IF;
- RETURN NULL;
+ FOR a IN SELECT target,count(*) FILTER(WHERE state='retry')::bigint r,count(*) FILTER(WHERE state='dead')::bigint d,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint x,count(*)::bigint n FROM old_rows GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
+  PERFORM _quota_state(a.target,-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  FOR a IN SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint r FROM old_rows GROUP BY 1,2 ORDER BY 1,2 LOOP
+   UPDATE terminal_partition_counts SET applied=applied-a.a,retired=retired-a.r WHERE day=a.day AND target=a.target;
+   IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
+  END LOOP;
+ END IF;RETURN NULL;
 END
 $$;
-CREATE TRIGGER account_outbox_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.outbox_active FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
-CREATE TRIGGER account_dirty_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.dirty_set FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
-CREATE TRIGGER account_terminal_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.receipt_terminal FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
+CREATE FUNCTION redis_async._account_update() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE a record;
+BEGIN
+ FOR a IN WITH changes AS(SELECT target,state,1::bigint n FROM new_rows UNION ALL SELECT target,state,-1::bigint n FROM old_rows)
+ SELECT target,coalesce(sum(n) FILTER(WHERE state='retry'),0)::bigint r,coalesce(sum(n) FILTER(WHERE state='dead'),0)::bigint d,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint x FROM changes GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',a.r,a.d,a.a,a.x,0);PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,0);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  FOR a IN WITH changes AS(SELECT terminal_at,target,state,1::bigint n FROM new_rows UNION ALL SELECT terminal_at,target,state,-1::bigint n FROM old_rows)
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint r FROM changes GROUP BY 1,2 ORDER BY 1,2 LOOP
+   IF a.a<0 OR a.r<0 THEN
+    UPDATE terminal_partition_counts SET applied=applied+a.a,retired=retired+a.r WHERE day=a.day AND target=a.target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
+   ELSE
+    INSERT INTO terminal_partition_counts(day,target,applied,retired) VALUES(a.day,a.target,a.a,a.r) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+   END IF;
+  END LOOP;
+ END IF;RETURN NULL;
+END
+$$;
+CREATE TRIGGER account_outbox_active_insert AFTER INSERT ON redis_async.outbox_active REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_outbox_active_delete AFTER DELETE ON redis_async.outbox_active REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_outbox_active_update AFTER UPDATE ON redis_async.outbox_active REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();
+CREATE TRIGGER account_dirty_set_insert AFTER INSERT ON redis_async.dirty_set REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_dirty_set_delete AFTER DELETE ON redis_async.dirty_set REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_dirty_set_update AFTER UPDATE ON redis_async.dirty_set REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();
+CREATE TRIGGER account_receipt_terminal_insert AFTER INSERT ON redis_async.receipt_terminal REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_receipt_terminal_delete AFTER DELETE ON redis_async.receipt_terminal REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_receipt_terminal_update AFTER UPDATE ON redis_async.receipt_terminal REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();

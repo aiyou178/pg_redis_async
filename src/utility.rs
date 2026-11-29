@@ -102,6 +102,11 @@ unsafe extern "C-unwind" fn utility(
                         "cannot change extension with outstanding receipts, a sender, or an unsealed session"
                     );
                 }
+                if !upgrading {
+                    super::quota::retire_extension(
+                        pg_sys::get_extension_oid(c"pg_redis_async".as_ptr(), false).to_u32(),
+                    );
+                }
             }
         }
         if let Some(previous) = PREVIOUS {

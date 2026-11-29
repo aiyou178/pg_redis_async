@@ -105,7 +105,7 @@ cluster, then install **in the current business database**:
 
 ```sql
 -- Cluster administrator; do not grant this role elevated memberships.
-CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
+CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 -- Already connected to the database containing your application tables:
 SELECT current_database();
 CREATE EXTENSION pg_redis_async;
@@ -137,11 +137,12 @@ Consumers use the SQL API; direct outbox writes bypass authorization/accounting.
 Different PostgreSQL databases have independent queues, receipts and workers.
 
 `pg_redis_async.databases` explicitly lists the business databases eligible for
-delivery. `pg_redis_async.maintenance_database` is only a discovery connection:
-when unset, the launcher uses the first valid allowlisted name, or `template1`
-when the list is empty. Set it before startup to an existing connectable database
-if needed; no work is moved there. Malformed/excess entries are warned and skipped
-individually. Recovery runs no senders; qualification retries back off 1–60 seconds.
+delivery. The launcher scans the shared `pg_database` catalog **without connecting
+to any database**; it holds no session on a template or maintenance database.
+Missing, template, disconnected, malformed or excess entries are skipped
+individually. Standby recovery starts no senders. Qualification failures back off
+1–60 seconds; only configuration reload or explicit worker start resets that
+backoff, not ordinary business commits or ACKs.
 
 ## Configure a target
 
@@ -169,14 +170,16 @@ inode. Only referenced secrets enter a target's material:
 
 Omit `username` for password-only AUTH. A credentials entry may include PEM
 `client_certificate` and `client_key` for mTLS; password may be omitted for a
-certificate-only endpoint. TLS checks the configured server name and CA
+certificate-only TLS endpoint. Client certificates/keys are rejected with plain TCP. TLS checks the configured server name and CA
 (`ca_ref`, or system WebPKI roots). Plain TCP requires explicit `tls_mode =>
 'disabled'`; there is no verification downgrade or target fallback.
 
 `min_pool_size` is minimum idle, best effort; `max_pool_size` includes borrowed
 connections. Defaults 1/1, bounds `0 <= min <= max <= 32`, max at least 1. Idle
 surplus expires after 60 seconds, checked every 5 seconds. Pools are independent
-per database/target. Spare connections validate the existing session fence and
+per database/target. DNS is single-flight per slot across target replacement,
+invalidates on connection failure, and never reuses another endpoint's addresses.
+Spare connections validate the existing session fence and
 never install an older epoch. Checkout does not add a fence RTT; every actual
 write checks the fence atomically. Capabilities are cached per connection.
 
@@ -213,15 +216,20 @@ before promotion. Neither closing TCP nor an applied receipt fences an old host.
 | `fence_mode: "auto_bootstrap_cache"` | Opt in to initializing a missing key with a persistent timestamp/UUID/epoch token, including on ephemeral/allkeys caches |
 
 Cache mode has **weaker stale-write guarantees across complete keyspace loss**.
-It cannot prove all old cache contents are reconstructed. Every reconnect in this
-mode conservatively sets durable `resync_required`; observed bootstraps also
-increment a cold-cache metric. Rebuild/check the target's complete projection
+It cannot prove all old cache contents are reconstructed. A new missing-fence
+bootstrap on a previously used target sets durable `resync_required`; ordinary
+reconnects do not. A `<fence>:cold` witness lets a retry recover this fact after a
+lost bootstrap reply. Acknowledgement remembers the witness, so re-enabling does
+not reopen the same alert. Pool cold counts and the durable cold-event total are
+separate metrics. Rebuild/check the target's complete projection
 space, pause and confirm quiescence, then call `acknowledge_resync(target)`.
 Never treat that acknowledgment as performing the rebuild itself. Pause and
 isolate writers before changing fence modes or reseeding an incompatible token.
+A confirmed paused strict-to-cache transition accepts the legacy decimal token;
+returning to strict requires an explicitly reseeded persistent token.
 
 Required Redis ACLs depend on selected options/plans: AUTH/SELECT as applicable,
-EVAL/EVALSHA/SCRIPT LOAD, fence GET/SET/PTTL, configured capability checks and all
+EVAL/EVALSHA/SCRIPT LOAD, fence GET/SET/PTTL (including the cold witness in cache mode), configured capability checks and all
 expanded plan commands. Validate them against the server. The extension never
 silently redirects or changes Redis DB.
 
@@ -340,13 +348,16 @@ complete locally; `noop_verify_fence: true` requires a Redis check instead.
 | `zadd` | `key`, `members` object mapping member to finite score |
 | `script` | Registered `name`, `version`, `keys`, `args` |
 
-Expiry is `{"kind":"none"}`, `{"kind":"relative","ms":...}` or
-`{"kind":"absolute","unix_ms":...}`. SET uses a compact PX/PXAT command;
-JSON writes apply expiry separately. Relative TTL restarts on retry. Optional
-plan-level `min_version: {"key":"demo:version:42","value":"123"}` compares a
-nonnegative decimal version string and skips an older plan atomically; the
-version key is also prefix-checked and included in overlap checks. Consumers
-must exclusively manage that key and choose versions matching source freshness.
+Expiry is `{"kind":"none"}`, `{"kind":"relative","ms":...}`,
+`{"kind":"absolute","unix_ms":...}`, `{"kind":"keep"}` or
+`{"kind":"persist"}`. Relative SET uses `PX`; absolute SET uses `SET` +
+`PEXPIREAT` inside the same Lua group, avoiding an implicit Redis 6.2 `PXAT`
+requirement. `keep` preserves TTL (`SET KEEPTTL` requires server support).
+A JSON sub-path update with `none` preserves the enclosing key TTL; use `persist`
+to remove it explicitly. Root JSON `none` removes TTL. Relative TTL starts again
+on retry. Optional `min_version: {"key":"demo:version:42","value":"123"}`
+compares normalized decimal strings on both sides, including existing leading
+zeros; consumers own version keys and their source-version meaning.
 
 Registered scripts are restricted data templates, not arbitrary Lua. They allow
 SET, DEL, UNLINK, PERSIST, PEXPIREAT, PEXPIRE, HSET and HDEL with KEYS/ARGV indices
@@ -358,7 +369,8 @@ partial writes must be repairable by idempotent retry. No arbitrary command name
 or consumer-supplied Lua run on Redis.
 
 Defaults: 32 identities/128 rows from a 512-row scan per target batch; 1 MiB total
-wire budget; 128 plan operations/512 expanded commands; 256 KiB projection;
+wire budget; 128 plan operations/512 expanded commands/512 arguments per command;
+256 KiB projection;
 1,024-byte logical key; up to 1,024 input keys/wait receipts. Target options expose
 `batch_rows`, `batch_keys`, `connect_timeout_ms` (2,000), `command_timeout_ms`
 (2,000), `projection_timeout_ms` (100), `max_event_attempts` (10). A projection
@@ -368,14 +380,17 @@ back off the target without poisoning healthy work.
 
 ## Capacity, retention and operations
 
-Admission uses shared atomic reservations, reconstructed from logged state under
-an initialization barrier before first use of a scope or after restart. Concurrent writers do not hold
-budget rows until commit. Rollback/savepoint abort releases reservations; capacity
-freed by deletion/ACK becomes reusable by other transactions only after commit.
-Rare limit changes serialize with admission. Defaults remain 65,536 active rows
-per target/262,144 per database, estimated active bytes 1,536 per row, and four
-terminal reservations per active-row limit. Reserve enough terminal capacity for
-rate × retention; dirty mode avoids per-update terminal growth.
+Admission uses shared atomic reservations. New scopes initialize during target
+configuration. Restart reconstruction uses a short barrier released before
+business DML continues, holding no queue write lock to commit. Initialize in
+READ COMMITTED before a fixed-snapshot transaction's first use. Rollback/savepoint
+abort undoes reservations; a failed target reservation immediately undoes its DB
+reservation. Deletion/ACK credits become reusable by other transactions only on
+commit. CAS admission and limit decreases recheck one another; the policy row
+serializes administrators. Defaults are 65,536 active rows/target, 262,144/DB,
+1,536 estimated bytes/row and four times the active-row cap for terminal capacity.
+Receipted capacity must cover rate × retention; dirty mode has no per-write
+terminal growth. Dropped databases/extensions release obsolete shared scopes.
 
 ```sql
 SELECT redis_async.configure_limits(
@@ -397,7 +412,11 @@ Applied and retired retention default to 24 hours / 7 days; durations must be
 positive, finite and contain no calendar years/months. Shortening affects existing
 terminal rows; increasing cannot restore deleted proofs. Terminal receipts use
 UTC-day partitions. Cleanup grows from 1,000 to 10,000 rows/sweep within a soft
-50 ms budget and can drop fully expired partitions using transactional per-day counts.
+50 ms budget. Today/tomorrow partitions are prepared with standalone creation
+and ATTACH. Whole expired partitions use per-day counts and a separate NOWAIT
+maintenance transaction; active receipt readers/writers defer that DDL while
+bounded row cleanup continues. ACK captures one timestamp for partition routing
+and insertion. Terminal ledgers aggregate statement transition tables.
 Pending/retry/dead work never ages out. `pg_redis_async.clean_batch_size` and
 `clean_budget_ms` are reloadable. Logical budgets do not bound WAL, indexes,
 bloat, temporary files or filesystem use.
@@ -423,11 +442,17 @@ bloat, temporary files or filesystem use.
   `quota.ready` distinguishes reconstructed counters; usage includes reservations
   held by open transactions. Pool metrics are sampled about once per second.
   `pg_monitor` sees aggregates, without the cluster allowlist, credentials or raw
-  logical keys. Cold-cache/eviction metrics are scoped to the current pool.
+  logical keys. Pool cold/eviction metrics are scoped to the current pool; observed bootstrap
+  witnesses also maintain a durable cold-event total. Ordinary reconnects do not
+  set `resync_required`; a new missing-fence bootstrap on a previously used target
+  or fail-open overflow does. Acknowledgement retains the last witness, including
+  evidence recovered after a lost bootstrap reply.
 - Restore/upgrade: logical dumps carry configuration only, not active queues,
   dirty keys, receipts, runtime, identity or delivery intent. Restore is inert;
   backfill and enable explicitly. Install the matching binary for each PG major.
-  SQL compatibility uses an explicit ABI. Additive UPDATE accepts queued/dead
+  SQL compatibility uses an explicit ABI. Registered projectors must have a
+  pinned `search_path`; the upgrade preflight rejects unpinned definitions with
+  an `ALTER FUNCTION ... SET search_path` hint. Additive UPDATE accepts queued/dead
   work after pause, sealing, sender stop/removal and exclusive ownership; replace
   a loaded library with PostgreSQL stopped. DROP still requires empty work and a
   sealed/stopped sender. Never promote a standby before isolating the old primary.
@@ -438,6 +463,7 @@ bloat, temporary files or filesystem use.
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
 cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+cargo test --no-default-features --features pg18 --test native
 uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 # Optional workload measurement, on the same disposable topology:
@@ -448,7 +474,9 @@ Select exactly one feature pg15–pg19. The harness copies PostgreSQL into a pri
 installation, runs pgTAP with `prove`/`psql`, then uses two independent disposable
 Redis containers and fault proxies. It accepts no external connection string.
 Docker, OpenSSL, Perl, pgTAP and uv are test dependencies; pgTAP is not a runtime
-dependency. `--upgrade-from` adds an offline prior-payload upgrade scenario.
+dependency. Linux DNS-failover cases use `libnss-wrapper` only inside the private
+server environment. `--redis-image-b` selects a different B server version;
+`--upgrade-from` adds an offline prior-payload upgrade scenario.
 [Acceptance requirements](docs/acceptance.md) and the
 [review specification](docs/design-review-spec.md) contain cases and measurement
 goals, not passed-result records. The review implementation is awaiting execution

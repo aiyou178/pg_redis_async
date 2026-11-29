@@ -24,7 +24,6 @@ pgrx::extension_sql_file!("../sql/grants.sql", name = "grants", finalize);
 
 static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SECRETS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
-static MAINTENANCE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SENDER_ROLE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static CLEAN_BATCH: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static CLEAN_BUDGET: GucSetting<i32> = GucSetting::<i32>::new(50);
@@ -80,14 +79,6 @@ pub extern "C-unwind" fn _PG_init() {
         1,
         32,
         GucContext::Sighup,
-        GucFlags::default(),
-    );
-    GucRegistry::define_string_guc(
-        c"pg_redis_async.maintenance_database",
-        c"Discovery database; empty uses the first allowlisted database, then template1.",
-        c"Never a separate delivery database.",
-        &MAINTENANCE,
-        GucContext::Postmaster,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
@@ -201,6 +192,9 @@ unsafe extern "C-unwind" fn at_xact(event: pg_sys::XactEvent::Type, _arg: *mut l
                 }
                 let restart = s.rows.iter().any(|r| r.1 == "@start");
                 if restart {
+                    if let Some(h) = shared::current() {
+                        h.start.fetch_add(1, Ordering::Release);
+                    }
                     let mut g = REG.exclusive();
                     if let Some(x) = g.slots.iter_mut().find(|x| x.db == db_oid()) {
                         x.stopped = false;
@@ -269,11 +263,7 @@ fn compile_script(source: &str) -> pgrx::JsonB {
 fn in_flight(slot: i32) -> bool {
     PRELOADED.load(Ordering::Relaxed)
         && (0..16).contains(&slot)
-        && REG.share().slots.iter().any(|s| {
-            s.db == db_oid()
-                && shared::for_db(s.db)
-                    .is_some_and(|h| h.flying.load(Ordering::Acquire) & (1 << slot) != 0)
-        })
+        && shared::current().is_some_and(|h| h.flying.load(Ordering::Acquire) & (1 << slot) != 0)
 }
 
 #[pg_extern(sql = false)]
@@ -299,4 +289,19 @@ fn worker_clock() -> pgrx::JsonB {
 #[pg_extern(sql = false)]
 fn caller_role() -> pg_sys::Oid {
     unsafe { pg_sys::GetOuterUserId() }
+}
+
+// Owner-only diagnostics for resource-lifetime regression tests and capacity.
+#[pg_extern(sql = false)]
+fn shared_capacity() -> pgrx::JsonB {
+    let mut value = quota::capacity();
+    value["database_slots_used"] = serde_json::json!(
+        shared::HOT
+            .get()
+            .iter()
+            .filter(|h| h.db.load(Ordering::Acquire) != 0)
+            .count()
+    );
+    value["database_slots_capacity"] = serde_json::json!(shared::DBS);
+    pgrx::JsonB(value)
 }

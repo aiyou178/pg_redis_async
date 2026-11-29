@@ -16,14 +16,23 @@ ALTER TABLE redis_async.target ADD COLUMN batch_rows integer NOT NULL DEFAULT 12
 ALTER TABLE redis_async.target ADD COLUMN batch_keys integer NOT NULL DEFAULT 32 CHECK(batch_keys BETWEEN 1 AND 128 AND batch_keys<=batch_rows);
 ALTER TABLE redis_async.target ADD COLUMN noop_verify_fence boolean NOT NULL DEFAULT false;
 ALTER TABLE redis_async.runtime ADD COLUMN resync_required boolean NOT NULL DEFAULT false;
+ALTER TABLE redis_async.runtime ADD COLUMN cache_bootstrap text;
 ALTER TABLE redis_async.runtime ADD COLUMN config_errors bigint NOT NULL DEFAULT 0;
 ALTER TABLE redis_async.runtime ADD COLUMN total_applied bigint NOT NULL DEFAULT 0;
 ALTER TABLE redis_async.runtime ADD COLUMN total_coalesced bigint NOT NULL DEFAULT 0;
 ALTER TABLE redis_async.runtime ADD COLUMN total_batches bigint NOT NULL DEFAULT 0;
 ALTER TABLE redis_async.runtime ADD COLUMN total_reconnects bigint NOT NULL DEFAULT 0;
-ALTER TABLE redis_async.runtime ADD COLUMN total_clean_deleted bigint NOT NULL DEFAULT 0;
 ALTER TABLE redis_async.runtime ADD COLUMN metrics jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE redis_async.runtime SET(fillfactor=50,autovacuum_vacuum_scale_factor=0.02);
+ALTER TABLE redis_async.outbox_active SET(fillfactor=70,autovacuum_vacuum_scale_factor=0.02,autovacuum_vacuum_threshold=1000);
+DO $$
+BEGIN
+ IF EXISTS(SELECT FROM redis_async.projector_version v JOIN pg_proc p ON p.oid=to_regprocedure(v.signature) WHERE NOT EXISTS(SELECT FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%' AND c !~ '(\$user|pg_temp)')) THEN
+  RAISE EXCEPTION 'registered projectors require a pinned search_path before upgrade'
+   USING HINT='For every registered function, ALTER FUNCTION schema.function(text,jsonb) SET search_path = pg_catalog, trusted_schema. Exclude $user and pg_temp, then retry ALTER EXTENSION UPDATE.';
+ END IF;
+END
+$$;
 CREATE FUNCTION redis_async._upgrade_role_names(regrole[]) RETURNS text[] LANGUAGE sql SET search_path=pg_catalog AS $$ SELECT ARRAY(SELECT r.rolname::text FROM unnest($1) x JOIN pg_roles r ON r.oid=x::oid) $$;
 ALTER TABLE redis_async.policy ALTER COLUMN roles TYPE text[] USING redis_async._upgrade_role_names(roles);
 DROP FUNCTION redis_async._upgrade_role_names(regrole[]);
@@ -126,6 +135,9 @@ CREATE OR REPLACE FUNCTION redis_async._caller_role() RETURNS oid LANGUAGE C STR
 CREATE OR REPLACE FUNCTION redis_async._quota_state(text,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_state_wrapper';
 CREATE OR REPLACE FUNCTION redis_async._quota_seed_states(text,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_seed_states_wrapper';
 CREATE OR REPLACE FUNCTION redis_async._quota_clean(text,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_clean_wrapper';
+CREATE OR REPLACE FUNCTION redis_async._quota_publish(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_publish_wrapper';
+CREATE OR REPLACE FUNCTION redis_async._quota_unreserve(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_unreserve_wrapper';
+CREATE OR REPLACE FUNCTION redis_async._shared_capacity() RETURNS jsonb LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','shared_capacity_wrapper';
 CREATE INDEX dirty_ready ON redis_async.dirty_set(target,next_attempt_at) WHERE state IN ('pending','retry');
 CREATE VIEW redis_async.dead_letter_detail AS
  SELECT target,seq,projector,version,revision,logical_key,event_attempts,total_attempts,reason AS error_subcode,created_at FROM redis_async.outbox_active WHERE state='dead';
@@ -151,8 +163,12 @@ CREATE OR REPLACE FUNCTION redis_async._quota_init(scp text DEFAULT NULL) RETURN
 DECLARE s text; q quota_policy; n bigint; b bigint; t bigint; states record;totals jsonb;unready text[];all_scopes boolean;
 BEGIN
  IF _quota_ready('') AND (scp IS NULL OR _quota_ready(scp)) THEN RETURN;END IF;
- PERFORM pg_advisory_xact_lock(1970651253,0);
- LOCK TABLE outbox_active,dirty_set,receipt_terminal IN SHARE ROW EXCLUSIVE MODE;
+ IF current_setting('transaction_isolation')<>'read committed' THEN RAISE EXCEPTION 'initialize shared quota in READ COMMITTED before using a fixed-snapshot transaction' USING ERRCODE='55000';END IF;
+ -- Every mutating entry point passes this gate before changing a queue row.
+ -- Publish committed reconstruction immediately, independently of the caller's
+ -- transaction; the session lock is released here, never held until COMMIT.
+ PERFORM pg_advisory_lock(1970651253,0);
+ BEGIN
  SELECT array_agg(name) INTO unready FROM target WHERE NOT _quota_ready(name);
  all_scopes:=NOT _quota_ready('');
  WITH rows AS(
@@ -162,14 +178,19 @@ BEGIN
   UNION ALL SELECT target,0,'retired',0,retired,0,retired FROM terminal_partition_counts WHERE all_scopes OR target=ANY(unready)),
  grouped AS(SELECT coalesce(target,'') scope,sum(active) n,sum(cost) b,sum(receipt) t,coalesce(sum(weight) FILTER(WHERE state='retry'),0) retry,coalesce(sum(weight) FILTER(WHERE state='dead'),0) dead,coalesce(sum(weight) FILTER(WHERE state='applied'),0) applied,coalesce(sum(weight) FILTER(WHERE state='retired'),0) retired,sum(dirty) dirty FROM rows GROUP BY GROUPING SETS((target),()))
  SELECT jsonb_object_agg(scope,to_jsonb(g)) INTO totals FROM grouped g;
- FOR s IN SELECT '' UNION ALL SELECT name FROM target ORDER BY 1 LOOP
+ FOR s IN SELECT scope FROM(SELECT name scope,0 priority FROM target UNION ALL SELECT '',1) x ORDER BY priority,scope LOOP
   IF _quota_ready(s) THEN CONTINUE;END IF;
   SELECT coalesce((totals->s->>'n')::bigint,0),coalesce((totals->s->>'b')::bigint,0),coalesce((totals->s->>'t')::bigint,0) INTO n,b,t;
   SELECT coalesce((totals->s->>'retry')::bigint,0) retry,coalesce((totals->s->>'dead')::bigint,0) dead,coalesce((totals->s->>'applied')::bigint,0) applied,coalesce((totals->s->>'retired')::bigint,0) retired,coalesce((totals->s->>'dirty')::bigint,0) dirty INTO states;
   SELECT * INTO q FROM _limits(s);
   PERFORM _quota_seed(s,n,b,t,q.active_rows,q.active_bytes,least(q.terminal_rows,q.terminal_bytes/256));
   PERFORM _quota_seed_states(s,states.retry,states.dead,states.applied,states.retired,states.dirty);
+  PERFORM _quota_publish(s);
  END LOOP;
+ EXCEPTION WHEN query_canceled OR assert_failure OR OTHERS THEN
+  PERFORM pg_advisory_unlock(1970651253,0);RAISE;
+ END;
+ PERFORM pg_advisory_unlock(1970651253,0);
 END
 $$;
 CREATE OR REPLACE FUNCTION redis_async._admission(t text,p text,who oid) RETURNS redis_async.projector LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
@@ -190,13 +211,13 @@ BEGIN
  db_ok:=_quota_reserve('',n,b,r);
  IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
  IF db_ok AND target_ok THEN RETURN true;END IF;
- IF db_ok THEN PERFORM _quota_release('',n,b,r);END IF;
+ IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
  IF r>0 AND (q.overflow='evict_oldest_applied' OR EXISTS(SELECT FROM _limits('') WHERE overflow='evict_oldest_applied')) THEN
-  PERFORM _trim_applied(t,10000);
+  PERFORM _trim_applied(t,least(greatest(r,64),1000)::integer);
   db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
   IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
   IF db_ok AND target_ok THEN RETURN true;END IF;
-  IF db_ok THEN PERFORM _quota_release('',n,b,r);END IF;
+  IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
  END IF;
  IF q.overflow='fail_open_resync' OR EXISTS(SELECT FROM _limits('') WHERE overflow='fail_open_resync') THEN
   INSERT INTO resync_state(target) SELECT t WHERE NOT EXISTS(SELECT FROM runtime WHERE target=t AND resync_required) AND NOT EXISTS(SELECT FROM resync_state WHERE target=t) ON CONFLICT DO NOTHING;
@@ -227,8 +248,9 @@ CREATE OR REPLACE FUNCTION redis_async.set_target_options(target text,options js
 #variable_conflict use_column
 DECLARE k text;v jsonb;
 BEGIN
- IF jsonb_typeof($2)<>'object' OR $2='{}'::jsonb THEN RAISE EXCEPTION 'options must be a nonempty object';END IF;
+ IF $1 IS NULL OR $2 IS NULL OR jsonb_typeof($2)<>'object' OR $2='{}'::jsonb THEN RAISE EXCEPTION 'options must be a nonempty object';END IF;
  PERFORM FROM database_control FOR UPDATE;
+ IF $2 ? 'fence_mode' AND EXISTS(SELECT FROM redis_async.target WHERE name=$1 AND fence_mode<>$2->>'fence_mode') THEN PERFORM _paused($1);END IF;
  FOR k,v IN SELECT * FROM jsonb_each($2) ORDER BY key LOOP
   IF k NOT IN ('max_inflight_batches','eviction_check','fence_mode','connect_timeout_ms','command_timeout_ms','projection_timeout_ms','max_event_attempts','batch_rows','batch_keys','noop_verify_fence') OR v='null'::jsonb THEN RAISE EXCEPTION 'unknown or null target option';END IF;
   EXECUTE format('UPDATE redis_async.target SET %I=($1->>%L)::%s WHERE name=$2 AND NOT retired',k,k,CASE WHEN k IN ('eviction_check','fence_mode') THEN 'text' WHEN k='noop_verify_fence' THEN 'boolean' ELSE 'integer' END) USING $2,$1;
@@ -244,7 +266,7 @@ BEGIN
  IF $2 IS NULL OR $2 NOT IN ('backpressure','evict_oldest_applied','fail_open_resync') OR $3 IS NULL OR NOT isfinite($3) OR $3<interval '0' OR extract(year FROM $3)<>0 OR extract(month FROM $3)<>0 THEN RAISE EXCEPTION 'invalid overflow policy';END IF;
  IF $1 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target WHERE name=$1 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
  PERFORM FROM database_control FOR UPDATE;SELECT * INTO q FROM _limits(coalesce($1,''));
- INSERT INTO quota_policy VALUES(q.scope,q.active_rows,q.active_bytes,q.terminal_rows,q.terminal_bytes,$2,$3) ON CONFLICT(scope) DO UPDATE SET overflow=excluded.overflow,minimum_retention=excluded.minimum_retention;
+ INSERT INTO quota_policy VALUES(q.scope,q.active_rows,q.active_bytes,q.terminal_rows,q.terminal_bytes,$2,make_interval(secs=>extract(epoch FROM $3)::double precision)) ON CONFLICT(scope) DO UPDATE SET overflow=excluded.overflow,minimum_retention=excluded.minimum_retention;
  PERFORM _track('@control',0);
 END
 $$;
@@ -274,41 +296,70 @@ BEGIN
 END
 $$;
 
--- AFTER triggers observe only actual row changes, avoiding duplicated accounting
--- when PostgreSQL re-evaluates an UPDATE target list under EvalPlanQual.
-CREATE OR REPLACE FUNCTION redis_async._count_terminal(d date,t text,a bigint,r bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+-- Statement transition tables aggregate actual changes, including partitioned
+-- parent writes. One ledger update and two atomic state deltas per target/day,
+-- never one ledger UPDATE for every receipt in a 10,000-row cleanup statement.
+CREATE OR REPLACE FUNCTION redis_async._account_insert() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
+DECLARE a record;
 BEGIN
- IF a<0 OR r<0 THEN
-  UPDATE terminal_partition_counts SET applied=applied+a,retired=retired+r WHERE day=d AND target=t;
-  IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
- ELSE
-  INSERT INTO terminal_partition_counts(day,target,applied,retired) VALUES(d,t,a,r) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
- END IF;
+ FOR a IN SELECT target,count(*) FILTER(WHERE state='retry')::bigint r,count(*) FILTER(WHERE state='dead')::bigint d,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint x,count(*)::bigint n FROM new_rows GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
+  PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  INSERT INTO terminal_partition_counts(day,target,applied,retired)
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM new_rows GROUP BY 1,2 ORDER BY 1,2
+  ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+ END IF;RETURN NULL;
 END
 $$;
-CREATE OR REPLACE FUNCTION redis_async._account_state() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+CREATE OR REPLACE FUNCTION redis_async._account_delete() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE old_s text;new_s text;t text;r bigint;d bigint;a bigint;x bigint;k bigint:=0;
+DECLARE a record;
 BEGIN
- IF TG_OP<>'INSERT' THEN old_s:=OLD.state;t:=OLD.target;END IF;
- IF TG_OP<>'DELETE' THEN new_s:=NEW.state;t:=NEW.target;END IF;
- r:=coalesce((new_s='retry')::int,0)-coalesce((old_s='retry')::int,0);
- d:=coalesce((new_s='dead')::int,0)-coalesce((old_s='dead')::int,0);
- a:=coalesce((new_s='applied')::int,0)-coalesce((old_s='applied')::int,0);
- x:=coalesce((new_s='retired')::int,0)-coalesce((old_s='retired')::int,0);
- IF TG_TABLE_NAME='dirty_set' THEN k:=CASE TG_OP WHEN 'INSERT' THEN 1 WHEN 'DELETE' THEN -1 ELSE 0 END;END IF;
- IF r<>0 OR d<>0 OR a<>0 OR x<>0 OR k<>0 THEN PERFORM _quota_state('',r,d,a,x,k);PERFORM _quota_state(t,r,d,a,x,k);END IF;
- IF TG_TABLE_NAME NOT IN ('outbox_active','dirty_set') THEN
-  IF TG_OP<>'INSERT' THEN PERFORM _count_terminal((OLD.terminal_at AT TIME ZONE 'UTC')::date,OLD.target,-(OLD.state='applied')::int,-(OLD.state='retired')::int);END IF;
-  IF TG_OP<>'DELETE' THEN PERFORM _count_terminal((NEW.terminal_at AT TIME ZONE 'UTC')::date,NEW.target,(NEW.state='applied')::int,(NEW.state='retired')::int);END IF;
- END IF;
- RETURN NULL;
+ FOR a IN SELECT target,count(*) FILTER(WHERE state='retry')::bigint r,count(*) FILTER(WHERE state='dead')::bigint d,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint x,count(*)::bigint n FROM old_rows GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
+  PERFORM _quota_state(a.target,-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  FOR a IN SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint r FROM old_rows GROUP BY 1,2 ORDER BY 1,2 LOOP
+   UPDATE terminal_partition_counts SET applied=applied-a.a,retired=retired-a.r WHERE day=a.day AND target=a.target;
+   IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
+  END LOOP;
+ END IF;RETURN NULL;
 END
 $$;
-CREATE TRIGGER account_outbox_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.outbox_active FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
-CREATE TRIGGER account_dirty_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.dirty_set FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
-CREATE TRIGGER account_terminal_state AFTER INSERT OR UPDATE OR DELETE ON redis_async.receipt_terminal FOR EACH ROW EXECUTE FUNCTION redis_async._account_state();
+CREATE OR REPLACE FUNCTION redis_async._account_update() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE a record;
+BEGIN
+ FOR a IN WITH changes AS(SELECT target,state,1::bigint n FROM new_rows UNION ALL SELECT target,state,-1::bigint n FROM old_rows)
+ SELECT target,coalesce(sum(n) FILTER(WHERE state='retry'),0)::bigint r,coalesce(sum(n) FILTER(WHERE state='dead'),0)::bigint d,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint x FROM changes GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_state('',a.r,a.d,a.a,a.x,0);PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,0);
+ END LOOP;
+ IF TG_TABLE_NAME='receipt_terminal' THEN
+  FOR a IN WITH changes AS(SELECT terminal_at,target,state,1::bigint n FROM new_rows UNION ALL SELECT terminal_at,target,state,-1::bigint n FROM old_rows)
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint r FROM changes GROUP BY 1,2 ORDER BY 1,2 LOOP
+   IF a.a<0 OR a.r<0 THEN
+    UPDATE terminal_partition_counts SET applied=applied+a.a,retired=retired+a.r WHERE day=a.day AND target=a.target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
+   ELSE
+    INSERT INTO terminal_partition_counts(day,target,applied,retired) VALUES(a.day,a.target,a.a,a.r) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+   END IF;
+  END LOOP;
+ END IF;RETURN NULL;
+END
+$$;
+CREATE TRIGGER account_outbox_active_insert AFTER INSERT ON redis_async.outbox_active REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_outbox_active_delete AFTER DELETE ON redis_async.outbox_active REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_outbox_active_update AFTER UPDATE ON redis_async.outbox_active REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();
+CREATE TRIGGER account_dirty_set_insert AFTER INSERT ON redis_async.dirty_set REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_dirty_set_delete AFTER DELETE ON redis_async.dirty_set REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_dirty_set_update AFTER UPDATE ON redis_async.dirty_set REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();
+CREATE TRIGGER account_receipt_terminal_insert AFTER INSERT ON redis_async.receipt_terminal REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_insert();
+CREATE TRIGGER account_receipt_terminal_delete AFTER DELETE ON redis_async.receipt_terminal REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_delete();
+CREATE TRIGGER account_receipt_terminal_update AFTER UPDATE ON redis_async.receipt_terminal REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION redis_async._account_update();
 
 SET LOCAL search_path = pg_catalog, redis_async, pg_temp;
 
@@ -354,8 +405,10 @@ BEGIN
     END IF;
     RETURN;
   END IF;
+  PERFORM _quota_init();
   INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
     VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
+  PERFORM _quota_init($1);
 END
 $$;
 
@@ -689,11 +742,12 @@ CREATE OR REPLACE FUNCTION redis_async.configure_limits(limits jsonb,target text
 #variable_conflict use_column
 DECLARE q quota_policy;
 BEGIN
- IF jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
+ IF $1 IS NULL OR jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
  IF $2 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target t WHERE t.name=$2 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
- -- Rare configuration changes serialize with admission, never normal writers.
+ -- The quota-policy row serializes administrators. CAS admission rechecks
+ -- decreases without upgrading any queue table lock.
  PERFORM _quota_init(coalesce($2,''));
- LOCK TABLE outbox_active,dirty_set IN SHARE ROW EXCLUSIVE MODE;SELECT * INTO q FROM _limits(coalesce($2,''));
+ SELECT * INTO q FROM _limits(coalesce($2,''));
  INSERT INTO quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes,overflow,minimum_retention)
  VALUES(q.scope,coalesce(($1->>'active_rows')::bigint,q.active_rows),coalesce(($1->>'active_bytes')::bigint,q.active_bytes),coalesce(($1->>'terminal_rows')::bigint,q.terminal_rows),coalesce(($1->>'terminal_bytes')::bigint,q.terminal_bytes),q.overflow,q.minimum_retention)
  ON CONFLICT(scope) DO UPDATE SET active_rows=excluded.active_rows,active_bytes=excluded.active_bytes,terminal_rows=excluded.terminal_rows,terminal_bytes=excluded.terminal_bytes RETURNING * INTO q;
@@ -940,7 +994,7 @@ CREATE OR REPLACE FUNCTION redis_async._settings() RETURNS jsonb LANGUAGE sql ST
  FROM target t JOIN runtime r ON r.target=t.name WHERE NOT t.retired),'[]')) FROM database_control d
 $$;
 CREATE OR REPLACE FUNCTION redis_async._epoch(j jsonb) RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp SET synchronous_commit=on AS $$
- UPDATE runtime SET resync_required=resync_required OR EXISTS(SELECT FROM target t WHERE t.name=runtime.target AND t.fence_mode='auto_bootstrap_cache'),epoch=epoch+1,last_dispatch=clock_timestamp(),total_reconnects=total_reconnects+1 WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND slot IS NOT NULL RETURNING epoch
+ UPDATE runtime SET epoch=epoch+1,last_dispatch=clock_timestamp(),total_reconnects=total_reconnects+1 WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND slot IS NOT NULL RETURNING epoch
 $$;
 CREATE OR REPLACE FUNCTION redis_async._secret_update(j jsonb) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
@@ -958,11 +1012,27 @@ $$;
 CREATE OR REPLACE FUNCTION redis_async._grant_session(j jsonb) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
  UPDATE runtime SET writer_epoch=epoch WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND enabled AND EXISTS(SELECT FROM database_control WHERE desired='active') RETURNING true
 $$;
-CREATE OR REPLACE FUNCTION redis_async._seal(j jsonb) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
- UPDATE runtime SET sealed=generation,sealed_epoch=epoch,retry_at=NULL,error_code=NULL WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND (NOT enabled OR EXISTS(SELECT FROM database_control WHERE desired<>'active')) RETURNING true
+CREATE OR REPLACE FUNCTION redis_async._seal(j jsonb) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+BEGIN
+ UPDATE runtime SET sealed=generation,sealed_epoch=epoch,retry_at=NULL,error_code=NULL WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND (NOT enabled OR EXISTS(SELECT FROM database_control WHERE desired<>'active'));
+ IF NOT FOUND THEN RETURN false;END IF;PERFORM _track('@control',0);RETURN true;
+END
 $$;
-CREATE OR REPLACE FUNCTION redis_async._db_seal(g bigint) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
- UPDATE database_control SET sealed=g WHERE generation=g AND desired<>'active' AND NOT EXISTS(SELECT FROM runtime WHERE slot IS NOT NULL AND sealed<>generation) RETURNING true
+CREATE OR REPLACE FUNCTION redis_async._db_seal(g bigint) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+BEGIN
+ UPDATE database_control SET sealed=g WHERE generation=g AND desired<>'active' AND NOT EXISTS(SELECT FROM runtime WHERE slot IS NOT NULL AND sealed<>generation);
+ IF NOT FOUND THEN RETURN false;END IF;PERFORM _track('@control',0);RETURN true;
+END
+$$;
+CREATE OR REPLACE FUNCTION redis_async._connected(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+BEGIN
+ -- A cold witness is persisted in Redis alongside bootstrap, so losing its
+ -- reply cannot hide cache loss on the next connection. Reconnect and resync
+ -- acknowledgement retain cache_bootstrap and never create a new alert alone.
+ UPDATE runtime SET resync_required=resync_required OR writer_epoch>0 OR total_applied>0,cache_bootstrap=j->>'bootstrap_witness',metrics=jsonb_set(metrics,'{cache_cold_events_total}',to_jsonb(coalesce((metrics->>'cache_cold_events_total')::bigint,0)+1))
+ WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND j->>'bootstrap_witness' IS NOT NULL AND cache_bootstrap IS DISTINCT FROM j->>'bootstrap_witness';
+ PERFORM _net(j);
+END
 $$;
 CREATE OR REPLACE FUNCTION redis_async._net(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
@@ -986,11 +1056,7 @@ CREATE OR REPLACE FUNCTION redis_async._take_batch(j jsonb,max_rows integer DEFA
  AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
  AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY next_attempt_at LIMIT 256),
  candidates AS(SELECT * FROM receipt_head UNION ALL SELECT * FROM dirty_head),
- head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active'
- AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
- AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- ORDER BY next_attempt_at,created_at,seq NULLS LAST LIMIT 512),
+ head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active' ORDER BY next_attempt_at,created_at,seq NULLS LAST LIMIT 512),
  identities AS(SELECT projector,logical_key,min(next_attempt_at) due,min(created_at) age FROM head GROUP BY projector,logical_key ORDER BY due,age LIMIT least(greatest(max_keys,1),128)),
  selected AS(SELECT h.* FROM head h JOIN identities i USING(projector,logical_key) WHERE (h.revision,h.policy)=(SELECT z.revision,z.policy FROM head z WHERE (z.projector,z.logical_key)=(h.projector,h.logical_key) ORDER BY z.revision,z.created_at,z.seq NULLS LAST LIMIT 1) ORDER BY h.next_attempt_at,h.created_at,h.seq NULLS LAST LIMIT least(greatest(max_rows,1),1024)),
  grouped AS(SELECT target,projector,version,revision,policy,logical_key,coalesce(jsonb_agg(seq ORDER BY seq) FILTER(WHERE seq IS NOT NULL),'[]') ids,max(dirty_gen) dirty_gen,min(created_at) created_at FROM selected GROUP BY target,projector,version,revision,policy,logical_key)
@@ -1015,33 +1081,40 @@ BEGIN
 EXCEPTION WHEN query_canceled THEN RETURN jsonb_build_object('error','projector_timeout');WHEN insufficient_privilege THEN RETURN jsonb_build_object('error','projector_permission_denied');WHEN OTHERS THEN RETURN jsonb_build_object('error','projector_sql_error');
 END
 $$;
-CREATE OR REPLACE FUNCTION redis_async._ensure_terminal_partition() RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+CREATE OR REPLACE FUNCTION redis_async._ensure_terminal_partition(at timestamptz DEFAULT clock_timestamp()) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE d date:=(clock_timestamp() AT TIME ZONE 'UTC')::date; n text:='receipt_'||to_char(d,'YYYYMMDD');
+DECLARE d date:=(at AT TIME ZONE 'UTC')::date;n text:='receipt_'||to_char(d,'YYYYMMDD');
 BEGIN
  IF to_regclass('redis_async.'||n) IS NOT NULL THEN RETURN;END IF;
  PERFORM pg_advisory_xact_lock(1970651254,0);
- IF to_regclass('redis_async.'||n) IS NULL THEN EXECUTE format('CREATE TABLE redis_async.%I PARTITION OF redis_async.receipt_terminal FOR VALUES FROM (%L) TO (%L)',n,d::text||' 00:00:00+00',(d+1)::text||' 00:00:00+00');EXECUTE format('REVOKE ALL ON redis_async.%I FROM PUBLIC',n); EXECUTE format('ALTER EXTENSION pg_redis_async ADD TABLE redis_async.%I',n);END IF;
+ IF to_regclass('redis_async.'||n) IS NULL THEN
+  -- ATTACH takes SHARE UPDATE EXCLUSIVE on the parent, compatible with receipt
+  -- readers and normal ACK writes. The validated bound avoids a heap scan.
+  EXECUTE format('CREATE TABLE redis_async.%I (LIKE redis_async.receipt_terminal INCLUDING ALL, CHECK (terminal_at >= %L::timestamptz AND terminal_at < %L::timestamptz))',n,d::text||' 00:00:00+00',(d+1)::text||' 00:00:00+00');
+  EXECUTE format('REVOKE ALL ON redis_async.%I FROM PUBLIC',n);
+  EXECUTE format('ALTER TABLE redis_async.receipt_terminal ATTACH PARTITION redis_async.%I FOR VALUES FROM (%L) TO (%L)',n,d::text||' 00:00:00+00',(d+1)::text||' 00:00:00+00');
+  EXECUTE format('ALTER EXTENSION pg_redis_async ADD TABLE redis_async.%I',n);
+ END IF;
 END
 $$;
-CREATE OR REPLACE FUNCTION redis_async._finish(t text,ids bigint[],s text,why text) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+CREATE OR REPLACE FUNCTION redis_async._finish_at(t text,ids bigint[],s text,why text,at timestamptz) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
 DECLARE n bigint;b bigint;
 BEGIN
  IF coalesce(cardinality(ids),0)=0 THEN RETURN 0;END IF;
- PERFORM _quota_init(t);PERFORM pg_advisory_xact_lock(1970651255,0);PERFORM _ensure_terminal_partition();
- WITH locked AS MATERIALIZED(SELECT target,seq FROM outbox_active WHERE target=t AND seq=ANY(ids) ORDER BY seq FOR UPDATE), removed AS(DELETE FROM outbox_active a USING locked l WHERE (a.target,a.seq)=(l.target,l.seq) RETURNING a.*), inserted AS(INSERT INTO receipt_terminal(target,seq,owner_role,state,reason) SELECT target,seq,owner_role,s,why FROM removed RETURNING seq)
+ PERFORM _quota_init(t);PERFORM _ensure_terminal_partition(at);
+ WITH locked AS MATERIALIZED(SELECT target,seq FROM outbox_active WHERE target=t AND seq=ANY(ids) ORDER BY seq FOR UPDATE), removed AS(DELETE FROM outbox_active a USING locked l WHERE (a.target,a.seq)=(l.target,l.seq) RETURNING a.*), inserted AS(INSERT INTO receipt_terminal(target,seq,owner_role,state,reason,terminal_at) SELECT target,seq,owner_role,s,why,at FROM removed RETURNING seq)
  SELECT count(*),coalesce(sum(cost),0) INTO n,b FROM removed;
  IF n>0 THEN PERFORM _quota_release('',n,b,0);PERFORM _quota_release(t,n,b,0);END IF;
  PERFORM _track('@ack',0);RETURN n::integer;
 END
 $$;
+CREATE OR REPLACE FUNCTION redis_async._finish(t text,ids bigint[],s text,why text) RETURNS integer LANGUAGE sql SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _finish_at(t,ids,s,why,clock_timestamp()) $$;
 CREATE OR REPLACE FUNCTION redis_async._result_batch(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE u jsonb;w jsonb;e text;max_attempts int;n int;dt record;lat double precision; bucket text;
+DECLARE u jsonb;w jsonb;e text;max_attempts int;n int;dt record;lat double precision;bucket text;done bigint:=0;coalesced bigint:=0;events bigint:=0;configs bigint:=0;last_error text;hist jsonb:='{}';
 BEGIN
  PERFORM _quota_init(j->>'t');
- PERFORM pg_advisory_xact_lock(1970651255,0);
  PERFORM FROM runtime WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint FOR UPDATE;
  IF NOT FOUND THEN RETURN;END IF;
  SELECT t.max_event_attempts INTO max_attempts FROM target t WHERE name=j->>'t';
@@ -1052,44 +1125,41 @@ BEGIN
    n:=_finish(j->>'t',ARRAY(SELECT jsonb_array_elements_text(w->'ids')::bigint),'applied',CASE WHEN (u->>'noop')::boolean THEN 'noop' END);
    WITH removed AS(DELETE FROM dirty_set WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint RETURNING cost,dirty_gen) SELECT count(*) n,coalesce(sum(cost),0)::bigint bytes,coalesce(sum(greatest(dirty_gen-1,0)),0)::bigint coalesced INTO dt FROM removed;
    IF dt.n>0 THEN PERFORM _quota_release('',dt.n,dt.bytes,0);PERFORM _quota_release(j->>'t',dt.n,dt.bytes,0);END IF;
-   lat:=greatest(0,extract(epoch FROM (clock_timestamp()-(w->>'created_at')::timestamptz))*1000);
-   bucket:=CASE WHEN lat<=1 THEN 'le_1ms' WHEN lat<=5 THEN 'le_5ms' WHEN lat<=20 THEN 'le_20ms' WHEN lat<=100 THEN 'le_100ms' WHEN lat<=1000 THEN 'le_1s' ELSE 'gt_1s' END;
-   UPDATE runtime SET total_applied=total_applied+n+dt.n,total_coalesced=total_coalesced+greatest(n-1,0)+dt.coalesced,last_ack=clock_timestamp(),metrics=jsonb_set(metrics,ARRAY['ack_'||bucket],to_jsonb(coalesce((metrics->>('ack_'||bucket))::bigint,0)+1)) WHERE target=j->>'t';
+   done:=done+n+dt.n;coalesced:=coalesced+greatest(n-1,0)+dt.coalesced;
+   IF w->>'created_at' IS NOT NULL THEN
+    lat:=greatest(0,extract(epoch FROM (clock_timestamp()-(w->>'created_at')::timestamptz))*1000);
+    bucket:=CASE WHEN lat<=1 THEN 'le_1ms' WHEN lat<=5 THEN 'le_5ms' WHEN lat<=20 THEN 'le_20ms' WHEN lat<=100 THEN 'le_100ms' WHEN lat<=1000 THEN 'le_1s' ELSE 'gt_1s' END;
+    hist:=jsonb_set(hist,ARRAY['ack_'||bucket],to_jsonb(coalesce((hist->>('ack_'||bucket))::bigint,0)+1));
+   END IF;
   ELSE
    UPDATE outbox_active SET total_attempts=total_attempts+1,event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND seq IN(SELECT jsonb_array_elements_text(w->'ids')::bigint) AND state IN('pending','retry');
    UPDATE dirty_set SET event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint;
-   UPDATE runtime SET event_errors=event_errors+(NOT coalesce((u->>'target_failure')::boolean,false))::int,config_errors=config_errors+(e IN('projector_missing','projector_digest_mismatch','projector_permission_denied','script_not_allowed','missing_capability'))::int,error_code=e WHERE target=j->>'t';
+   events:=events+(NOT coalesce((u->>'target_failure')::boolean,false))::int;
+   configs:=configs+(e IN('projector_missing','projector_digest_mismatch','projector_permission_denied','script_not_allowed','missing_capability'))::int;last_error:=e;
   END IF;
  END LOOP;
- UPDATE runtime SET total_batches=total_batches+1,metrics=metrics||coalesce(j->'metrics','{}') WHERE target=j->>'t';PERFORM _track('@ack',0);
+ UPDATE runtime r SET total_applied=total_applied+done,total_coalesced=total_coalesced+coalesced,event_errors=event_errors+events,config_errors=config_errors+configs,error_code=coalesce(last_error,error_code),last_ack=CASE WHEN done>0 THEN clock_timestamp() ELSE last_ack END,total_batches=total_batches+1,
+ metrics=metrics||coalesce((SELECT jsonb_object_agg(key,to_jsonb(coalesce((r.metrics->>key)::bigint,0)+value::bigint)) FROM jsonb_each_text(hist)),'{}')||coalesce(j->'metrics','{}') WHERE target=j->>'t';PERFORM _track('@ack',0);
 END
 $$;
-CREATE OR REPLACE FUNCTION redis_async._result(j jsonb) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _result_batch(j||jsonb_build_object('units',jsonb_build_array(jsonb_build_object('work',jsonb_build_object('ids',coalesce(j->'ids','[]'),'dirty_gen',0),'error',j->>'err','noop',false)))) $$;
+CREATE OR REPLACE FUNCTION redis_async._result(j jsonb) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _result_batch(j||jsonb_build_object('units',jsonb_build_array(jsonb_build_object('work',jsonb_build_object('ids',coalesce(j->'ids','[]'),'dirty_gen',0,'created_at',(SELECT min(created_at) FROM outbox_active WHERE target=j->>'t' AND seq IN(SELECT jsonb_array_elements_text(coalesce(j->'ids','[]'))::bigint))),'error',j->>'err','noop',false)))) $$;
 CREATE OR REPLACE FUNCTION redis_async._trim_applied(t text,n integer) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE a record;total int:=0;retention_floor interval:=greatest((SELECT minimum_retention FROM _limits('')),(SELECT minimum_retention FROM _limits(t)));
+DECLARE a record;total int:=0;
 BEGIN
- PERFORM pg_advisory_xact_lock(1970651255,0);
- FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<clock_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND (target=t OR EXISTS(SELECT FROM _limits('') WHERE overflow='evict_oldest_applied')) ORDER BY terminal_at,target,seq LIMIT n FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+ FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<clock_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND target=t ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);total:=total+a.n;
  END LOOP;RETURN total;
 END
 $$;
 CREATE OR REPLACE FUNCTION redis_async._clean() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE a record;p record;d date;n int:=0;k int;batch int:=coalesce(nullif(current_setting('pg_redis_async.clean_batch_size',true),'')::int,1000);budget interval:=make_interval(secs=>coalesce(nullif(current_setting('pg_redis_async.clean_budget_ms',true),'')::int,50)/1000.0);started timestamptz:=clock_timestamp();aw interval:=coalesce((SELECT applied FROM retention_policy),interval '24 hours');rw interval:=coalesce((SELECT retired FROM retention_policy),interval '168 hours');
+DECLARE a record;n int:=0;k int;batch int:=coalesce(nullif(current_setting('pg_redis_async.clean_batch_size',true),'')::int,1000);budget interval:=make_interval(secs=>coalesce(nullif(current_setting('pg_redis_async.clean_budget_ms',true),'')::int,50)/1000.0);started timestamptz:=clock_timestamp();aw interval:=coalesce((SELECT applied FROM retention_policy),interval '24 hours');rw interval:=coalesce((SELECT retired FROM retention_policy),interval '168 hours');
 BEGIN
  PERFORM _quota_init();
- PERFORM pg_advisory_xact_lock(1970651255,0);
- -- Whole UTC-day partitions whose every possible state expired can be dropped.
- -- Transactional per-day counters make quota release O(targets); heap/index removal is DROP.
- FOR p IN SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='receipt_terminal'::regclass AND c.relname ~ '^receipt_[0-9]{8}$' ORDER BY c.relname LOOP
-  d:=to_date(substring(p.relname FROM 9),'YYYYMMDD');
-  IF ((d+1)::timestamp AT TIME ZONE 'UTC')>clock_timestamp()-greatest(aw,rw) THEN CONTINUE;END IF;
-  FOR a IN SELECT target,applied+retired n,applied,retired FROM terminal_partition_counts WHERE day=d ORDER BY target LOOP PERFORM _quota_state(a.target,0,0,-a.applied,-a.retired,0);PERFORM _quota_state('',0,0,-a.applied,-a.retired,0); PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);n:=n+a.n;PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);END LOOP;
-  EXECUTE format('ALTER EXTENSION pg_redis_async DROP TABLE redis_async.%I',p.relname);
-  EXECUTE format('DROP TABLE redis_async.%I',p.relname);
-  DELETE FROM terminal_partition_counts WHERE day=d;
+ -- Near-capacity trimming happens proactively as well as on bounded admission.
+ FOR a IN SELECT name FROM target WHERE NOT retired AND ((SELECT overflow FROM _limits(name))='evict_oldest_applied' OR (SELECT overflow FROM _limits(''))='evict_oldest_applied') ORDER BY name LOOP
+  IF (_quota_usage(a.name)->>'reserved_terminal_rows')::bigint*10 >= (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(a.name))*9 OR (_quota_usage('')->>'reserved_terminal_rows')::bigint*10 >= (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(''))*9 THEN n:=n+_trim_applied(a.name,1000);END IF;
   IF clock_timestamp()-started>budget THEN RETURN n;END IF;
  END LOOP;
  LOOP
@@ -1100,6 +1170,44 @@ BEGIN
   EXIT WHEN k<batch OR clock_timestamp()-started>budget;batch:=least(10000,batch*2);
  END LOOP;PERFORM _track('@ack',0);RETURN n;
 END
+$$;
+
+-- Invoked by the native sender in a separate transaction. All queue APIs are
+-- independent of this DDL lock; busy parents are skipped, not waited on. This
+-- keeps maintenance callable through SPI on PG15-19 without transaction control.
+CREATE OR REPLACE FUNCTION redis_async._maintain_partitions() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE p record;a record;d date;n bigint:=0;started timestamptz:=clock_timestamp();aw interval:=coalesce((SELECT applied FROM retention_policy),interval '24 hours');rw interval:=coalesce((SELECT retired FROM retention_policy),interval '168 hours');
+BEGIN
+ PERFORM _quota_init();
+ IF NOT pg_try_advisory_xact_lock(1970651254,0) THEN RETURN 0;END IF;
+ BEGIN
+  PERFORM _ensure_terminal_partition(started);
+  PERFORM _ensure_terminal_partition(started+interval '24 hours');
+ EXCEPTION WHEN lock_not_available THEN RETURN 0;
+ END;
+ FOR p IN SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='receipt_terminal'::regclass AND c.relname ~ '^receipt_[0-9]{8}$' ORDER BY c.relname LOOP
+  d:=to_date(substring(p.relname FROM 9),'YYYYMMDD');
+  IF ((d+1)::timestamp AT TIME ZONE 'UTC')>started-greatest(aw,rw) THEN CONTINUE;END IF;
+  BEGIN
+   LOCK TABLE ONLY receipt_terminal IN ACCESS EXCLUSIVE MODE NOWAIT;
+   EXECUTE format('LOCK TABLE redis_async.%I IN ACCESS EXCLUSIVE MODE NOWAIT',p.relname);
+  EXCEPTION WHEN lock_not_available THEN RETURN n;
+  END;
+  FOR a IN SELECT target,applied+retired n,applied,retired FROM terminal_partition_counts WHERE day=d ORDER BY target LOOP
+   PERFORM _quota_state(a.target,0,0,-a.applied,-a.retired,0);PERFORM _quota_state('',0,0,-a.applied,-a.retired,0);
+   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);n:=n+a.n;
+  END LOOP;
+  EXECUTE format('ALTER EXTENSION pg_redis_async DROP TABLE redis_async.%I',p.relname);
+  EXECUTE format('DROP TABLE redis_async.%I',p.relname);
+  DELETE FROM terminal_partition_counts WHERE day=d;
+  EXIT WHEN clock_timestamp()-started>interval '50 milliseconds';
+ END LOOP;
+ IF n>0 THEN PERFORM _track('@ack',0);END IF;RETURN n;
+END
+$$;
+CREATE OR REPLACE FUNCTION redis_async._has_work() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ SELECT d.desired<>'stopped' AND (EXISTS(SELECT FROM runtime WHERE sealed<>generation) OR (d.desired='active' AND (EXISTS(SELECT FROM outbox_active a JOIN runtime r ON r.target=a.target WHERE r.enabled AND a.state IN('pending','retry') AND a.next_attempt_at<=statement_timestamp() AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp())) OR EXISTS(SELECT FROM dirty_set a JOIN runtime r ON r.target=a.target WHERE r.enabled AND a.state IN('pending','retry') AND a.next_attempt_at<=statement_timestamp() AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))))) FROM database_control d
 $$;
 
 CREATE OR REPLACE FUNCTION redis_async.replay_dead_letter (target text, max_rows int DEFAULT 100)
@@ -1193,8 +1301,7 @@ BEGIN
     RAISE EXCEPTION 'use a short audit reason code';
   END IF;
   PERFORM _quota_init();
-  PERFORM pg_advisory_xact_lock(1970651255,0);
-  PERFORM
+   PERFORM
     _track ('@control', 0);
   FOR a IN
   SELECT
@@ -1434,8 +1541,6 @@ $$;
 DROP FUNCTION IF EXISTS redis_async._reserve(text,integer);
 CREATE OR REPLACE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;
 SELECT pg_catalog.pg_extension_config_dump('redis_async.quota_policy','');
-SELECT pg_catalog.pg_extension_config_dump('redis_async.terminal_partition_counts','');
-SELECT pg_catalog.pg_extension_config_dump('redis_async.resync_state','');
 SELECT pg_catalog.pg_extension_config_dump('redis_async.access_policy','');
 SELECT pg_catalog.pg_extension_config_dump('redis_async.security_policy','');
 
@@ -1447,9 +1552,9 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA redis_async FROM PUBLIC;
 DO $$
 DECLARE sender text:=coalesce(nullif(current_setting('pg_redis_async.sender_role',true),''),'redis_async_sender');f record;
 BEGIN
- IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname=sender AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole) THEN RAISE EXCEPTION 'provision a restricted NOLOGIN sender role first';END IF;
+ IF NOT EXISTS(SELECT FROM pg_roles WHERE rolname=sender AND NOT rolcanlogin AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication) THEN RAISE EXCEPTION 'provision a restricted NOLOGIN sender role first';END IF;
  EXECUTE format('GRANT USAGE ON SCHEMA redis_async TO %I,pg_monitor',sender);
- FOR f IN SELECT p.oid::regprocedure signature FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='redis_async' AND p.proname=ANY(ARRAY['_settings','_epoch','_net','_secret','_secret_update','_take','_take_batch','_evaluate','_grant_session','_seal','_db_seal','_result','_result_batch','_clean','_quota_init','_projector_digest','_metrics']) LOOP EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I',f.signature,sender);END LOOP;
+ FOR f IN SELECT p.oid::regprocedure signature FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='redis_async' AND p.proname=ANY(ARRAY['_settings','_epoch','_connected','_net','_secret','_secret_update','_take','_take_batch','_evaluate','_grant_session','_seal','_db_seal','_result','_result_batch','_clean','_maintain_partitions','_has_work','_quota_init','_projector_digest','_metrics']) LOOP EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I',f.signature,sender);END LOOP;
 END
 $$;
 GRANT EXECUTE ON FUNCTION redis_async.stats(text),redis_async.database_stats() TO pg_monitor;

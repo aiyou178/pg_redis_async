@@ -11,6 +11,7 @@ pub struct Hot {
     pub flying: AtomicU32,
     pub sweep: AtomicI64,
     pub change: AtomicU64,
+    pub start: AtomicU64,
     pub dirty: AtomicBool,
     pub drain: AtomicBool,
     pub qualified: AtomicBool,
@@ -25,6 +26,7 @@ impl Default for Hot {
             flying: AtomicU32::new(0),
             sweep: AtomicI64::new(0),
             change: AtomicU64::new(0),
+            start: AtomicU64::new(0),
             dirty: AtomicBool::new(true),
             drain: AtomicBool::new(false),
             qualified: AtomicBool::new(false),
@@ -39,9 +41,15 @@ pub fn current() -> Option<&'static Hot> {
     for_db(crate::db_oid())
 }
 pub fn for_db(db: u32) -> Option<&'static Hot> {
+    if db == 0 {
+        return None;
+    }
     HOT.get().iter().find(|h| h.db.load(Acquire) == db)
 }
 pub fn allocate(db: u32) -> Option<&'static Hot> {
+    if db == 0 {
+        return None;
+    }
     if let Some(h) = for_db(db) {
         return Some(h);
     }
@@ -57,9 +65,33 @@ pub fn allocate(db: u32) -> Option<&'static Hot> {
 }
 pub fn changed() {
     if let Some(h) = current() {
-        h.change.fetch_add(1, Release);
-        for w in &h.waiters {
-            crate::wake(w.load(Acquire));
+        signal(h);
+    }
+}
+pub fn signal(h: &Hot) {
+    h.change.fetch_add(1, Release);
+    for w in &h.waiters {
+        crate::wake(w.load(Acquire));
+    }
+}
+pub fn reclaim_databases(alive: &std::collections::HashSet<u32>) {
+    for h in HOT.get() {
+        let db = h.db.load(Acquire);
+        if db != 0 && !alive.contains(&db) {
+            // DROP DATABASE has already excluded every sender/backend/waiter.
+            h.sender.store(0, Release);
+            h.flying.store(0, Release);
+            h.sweep.store(0, Release);
+            h.change.store(0, Release);
+            h.start.store(0, Release);
+            h.dirty.store(true, Release);
+            h.drain.store(false, Release);
+            h.qualified.store(false, Release);
+            h.spi_aborts.store(0, Release);
+            for w in &h.waiters {
+                w.store(0, Release);
+            }
+            h.db.store(0, Release);
         }
     }
 }

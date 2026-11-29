@@ -176,7 +176,9 @@ def exercise(
         c.execute(
             "SELECT redis_async.retire_target(%s,'invalid_configuration')", [target]
         )
-    # Admin cannot silently replace a registered function body; failure is local to those tickets.
+    # Canonical definition guarding is explicit; default "none" permits replacement.
+    c.execute("SELECT redis_async.set_projector_guard('partial','v1','canonical')")
+    # Guarded body changes fail only those tickets.
     c.execute(
         'CREATE OR REPLACE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT \'{"noop":true,"operations":[]}\'::jsonb$$'
     )

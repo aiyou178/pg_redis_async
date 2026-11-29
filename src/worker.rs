@@ -1,7 +1,7 @@
 use super::{DATABASES, REG, SECRETS, Slot, WORKERS, db_oid, proc_slot};
 use crate::{
     delivery::{self, Failure, Material, Pool, Target},
-    io::{Io, Job, Reply},
+    io::{Io, Job, Reply, TaskHandle},
     plan::{self, Work},
     shared,
 };
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ffi::CString,
+    ffi::{CStr, CString},
     os::fd::AsRawFd,
     panic::{RefUnwindSafe, UnwindSafe},
     sync::{Arc, atomic::Ordering},
@@ -82,18 +82,36 @@ fn tx<R, F: FnOnce() -> R + UnwindSafe + RefUnwindSafe>(f: F) -> Option<R> {
         .execute()
 }
 fn warn_limited(msg: &'static str) {
-    thread_local! {static LAST:std::cell::Cell<Option<Instant>>=const{std::cell::Cell::new(None)};}
-    if LAST.with(|s| {
-        if s.get()
+    thread_local! {static LAST:std::cell::RefCell<HashMap<&'static str,Instant>>=std::cell::RefCell::new(HashMap::new());}
+    if LAST.with_borrow_mut(|s| {
+        if s.get(msg)
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
         {
-            s.set(Some(Instant::now()));
+            s.insert(msg, Instant::now());
             true
         } else {
             false
         }
     }) {
         pgrx::warning!("pg_redis_async: {}", msg);
+    }
+}
+fn warn_target(target: &str, code: &'static str) {
+    thread_local! { static LAST: std::cell::RefCell<HashMap<(String,&'static str),Instant>>=std::cell::RefCell::new(HashMap::new()); }
+    let show = LAST.with_borrow_mut(|last| {
+        last.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+        let key = (target.to_owned(), code);
+        if last
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return false;
+        }
+        last.insert(key, Instant::now());
+        true
+    });
+    if show {
+        pgrx::warning!("pg_redis_async: target={} error={}", target, code);
     }
 }
 fn json_sql(sql: &str, v: &Value) -> Option<Value> {
@@ -105,7 +123,13 @@ fn json_sql(sql: &str, v: &Value) -> Option<Value> {
     .flatten()
 }
 fn write(sql: &str, v: &Value) -> bool {
-    tx(|| Spi::run_with_args(sql, &[JsonB(v.clone()).into()]).unwrap()).is_some()
+    let ok = tx(|| Spi::run_with_args(sql, &[JsonB(v.clone()).into()]).unwrap()).is_some();
+    if !ok {
+        if let Some(target) = v.get("t").and_then(Value::as_str) {
+            warn_target(target, "spi_abort");
+        }
+    }
+    ok
 }
 fn sighup() -> bool {
     if BW::sighup_received() {
@@ -148,31 +172,24 @@ struct Child {
 struct Retry {
     failures: u32,
     next: Option<Instant>,
-    change: u64,
+    start: u64,
     last: Option<Instant>,
 }
 #[pg_guard]
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
     BW::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
-    let ns = names();
-    let maintenance = super::MAINTENANCE
-        .get()
-        .and_then(|v| v.into_string().ok())
-        .filter(|v| !v.is_empty())
-        .or_else(|| ns.first().cloned())
-        .unwrap_or_else(|| "template1".into());
-    BW::connect_worker_to_spi(Some(&maintenance), None);
+    // Shared catalogs only: never pins a template, a missing database, or postgres.
+    unsafe {
+        pg_sys::BackgroundWorkerInitializeConnection(std::ptr::null(), std::ptr::null(), 0);
+    }
     REG.exclusive().launcher = proc_slot();
     let mut children = BTreeMap::<u32, Child>::new();
     let mut retries = HashMap::<u32, Retry>::new();
     let mut recovering = true;
     loop {
         let reload = sighup();
-        let recovery =
-            tx(|| Spi::get_one::<bool>("SELECT pg_catalog.pg_is_in_recovery()").unwrap())
-                .flatten()
-                .unwrap_or(true);
+        let recovery = unsafe { pg_sys::RecoveryInProgress() };
         if recovery {
             recovering = true;
             if !BW::wait_latch(Some(Duration::from_secs(1))) {
@@ -185,7 +202,21 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
             recovering = false;
         }
         let ns = names();
-        let known:BTreeMap<u32,String>=json_sql("SELECT coalesce(jsonb_object_agg(oid::text,datname),'{}') FROM pg_catalog.pg_database WHERE datallowconn AND NOT datistemplate AND datname IN(SELECT jsonb_array_elements_text($1))",&json!(ns)).and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default();
+        let Some(catalog) = tx(database_catalog) else {
+            if !BW::wait_latch(Some(Duration::from_secs(1))) {
+                break;
+            }
+            continue;
+        };
+        let alive: HashSet<u32> = catalog.keys().copied().collect();
+        let known: BTreeMap<u32, String> = catalog
+            .into_iter()
+            .filter_map(|(oid, (name, connectable))| {
+                (connectable && ns.contains(&name)).then_some((oid, name))
+            })
+            .collect();
+        crate::quota::reclaim_databases(&alive);
+        shared::reclaim_databases(&alive);
         if known.len() != ns.len() {
             warn_limited(
                 "an allowlisted database is missing, a template or not accepting connections",
@@ -194,8 +225,16 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
         let mut candidates = vec![];
         {
             let mut g = REG.exclusive();
+            for s in &mut g.slots {
+                if s.db != 0 && !known.contains_key(&s.db) && !children.contains_key(&s.db) {
+                    *s = Slot::default();
+                }
+            }
             for &db in known.keys() {
-                shared::allocate(db);
+                if shared::allocate(db).is_none() {
+                    warn_limited("shared database slot capacity exhausted");
+                    continue;
+                }
                 if !g.slots.iter().any(|s| s.db == db) {
                     if let Some(s) = g.slots.iter_mut().find(|s| s.db == 0) {
                         s.db = db;
@@ -217,6 +256,7 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                 if let Some(h) = shared::for_db(*db) {
                     h.sender.store(0, Ordering::Release);
                     h.flying.store(0, Ordering::Release);
+                    shared::signal(h);
                 }
                 let r = retries.entry(*db).or_default();
                 let qualified =
@@ -225,6 +265,9 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                     r.failures = 0;
                     r.next = None;
                 } else {
+                    if let Some(h) = shared::for_db(*db) {
+                        h.dirty.store(false, Ordering::Release);
+                    }
                     r.failures = (r.failures + 1).min(7);
                     r.next = Some(
                         Instant::now() + Duration::from_secs((1u64 << (r.failures - 1)).min(60)),
@@ -241,24 +284,37 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
         let now = Instant::now();
         candidates.retain(|db| {
             let r = retries.entry(*db).or_default();
-            let change = shared::for_db(*db).map_or(0, |h| h.change.load(Ordering::Acquire));
-            if change != r.change {
-                r.change = change;
+            let start = shared::for_db(*db).map_or(0, |h| h.start.load(Ordering::Acquire));
+            if start != r.start {
+                r.start = start;
                 r.next = None;
                 r.failures = 0;
             }
             r.next.is_none_or(|t| now >= t)
                 && (shared::for_db(*db).is_some_and(|h| h.dirty.load(Ordering::Acquire))
+                    || r.failures > 0
                     || r.last.is_none_or(|t| t.elapsed() > Duration::from_secs(30)))
         });
         candidates.sort_by_key(|db| retries.get(db).and_then(|r| r.last));
+        retries.retain(|db, _| alive.contains(db));
         let waiting = candidates.iter().any(|db| !children.contains_key(db));
-        if waiting && children.len() >= WORKERS.get() as usize {
+        let waiting_dirty = candidates.iter().any(|db| {
+            !children.contains_key(db)
+                && shared::for_db(*db).is_some_and(|h| h.dirty.load(Ordering::Acquire))
+        });
+        let excess = children.len() > WORKERS.get() as usize;
+        if excess || (waiting && children.len() >= WORKERS.get() as usize) {
             // Request a drain only for actual dirty/probe work. The sender finishes
             // outstanding ACKs before yielding; network deadlines bound the drain.
             if let Some((db, _)) = children
                 .iter()
-                .filter(|(_, c)| c.since.elapsed() > Duration::from_secs(1))
+                .filter(|(db, c)| {
+                    c.since.elapsed() > Duration::from_secs(1)
+                        && (excess
+                            || waiting_dirty
+                            || shared::for_db(**db)
+                                .is_some_and(|h| !h.dirty.load(Ordering::Acquire)))
+                })
                 .min_by_key(|(_, c)| c.since)
             {
                 if let Some(h) = shared::for_db(*db) {
@@ -320,6 +376,38 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
         }
     }
 }
+fn database_catalog() -> BTreeMap<u32, (String, bool)> {
+    let mut databases = BTreeMap::new();
+    unsafe {
+        let relation =
+            pg_sys::table_open(pg_sys::DatabaseRelationId, pg_sys::AccessShareLock as i32);
+        let scan = pg_sys::systable_beginscan(
+            relation,
+            pg_sys::InvalidOid,
+            false,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        );
+        loop {
+            let tuple = pg_sys::systable_getnext(scan);
+            if tuple.is_null() {
+                break;
+            }
+            let form = &*pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>();
+            let name = CStr::from_ptr(form.datname.data.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            databases.insert(
+                form.oid.to_u32(),
+                (name, form.datallowconn && !form.datistemplate),
+            );
+        }
+        pg_sys::systable_endscan(scan);
+        pg_sys::table_close(relation, pg_sys::AccessShareLock as i32);
+    }
+    databases
+}
 #[derive(Deserialize)]
 struct Settings {
     desired: String,
@@ -343,7 +431,8 @@ struct Peer {
     digest: String,
     material: Result<Material, ()>,
     pool: Option<Pool>,
-    jobs: HashSet<u64>,
+    jobs: HashMap<u64, TaskHandle>,
+    slot: Option<usize>,
     defer: Option<Instant>,
     resolver: Arc<delivery::Resolver>,
 }
@@ -355,7 +444,8 @@ impl Default for Peer {
             digest: String::new(),
             material: Err(()),
             pool: None,
-            jobs: HashSet::new(),
+            jobs: HashMap::new(),
+            slot: None,
             defer: None,
             resolver: Arc::default(),
         }
@@ -368,13 +458,19 @@ impl Peer {
                 + Duration::from_millis(50 + (super::monotonic_ms().unsigned_abs() % 201)),
         );
     }
-    fn reset(&mut self, io: &Io, pending: &mut HashMap<u64, Pending>) {
+    fn reset(&mut self, pending: &mut HashMap<u64, Pending>) {
         if let Some(p) = self.pool.take() {
             p.close();
         }
-        for id in self.jobs.drain() {
-            io.cancel(id);
+        for (id, _handle) in self.jobs.drain() {
             pending.remove(&id);
+        }
+        self.resolver.invalidate();
+        self.clear_flying();
+    }
+    fn clear_flying(&self) {
+        if let (Some(slot), Some(h)) = (self.slot, shared::current()) {
+            h.flying.fetch_and(!(1 << slot), Ordering::Release);
         }
     }
 }
@@ -385,6 +481,8 @@ impl Drop for Peer {
         if let Some(p) = &self.pool {
             p.close();
         }
+        self.jobs.clear();
+        self.clear_flying();
     }
 }
 struct TimeoutGuard;
@@ -399,7 +497,7 @@ impl Drop for TimeoutGuard {
         unsafe { pg_sys::disable_timeout(pg_sys::TimeoutId::STATEMENT_TIMEOUT, false) }
     }
 }
-fn project_batch(raw: &[Value], ms: i32) -> Vec<Result<Value, &'static str>> {
+fn project_batch(raw: &[Value], ms: i32) -> Option<Vec<Result<Value, &'static str>>> {
     let result = tx(|| {
         let batch_started = Instant::now();
         Spi::run("SET TRANSACTION READ ONLY; SET LOCAL search_path=pg_catalog").unwrap();
@@ -420,26 +518,29 @@ fn project_batch(raw: &[Value], ms: i32) -> Vec<Result<Value, &'static str>> {
             .collect::<Vec<_>>()
     });
     match result {
-        Some(v) => v
-            .into_iter()
-            .map(|v| {
-                if let Some(p) = v.get("plan") {
-                    Ok(p.clone())
-                } else {
-                    Err(match v.get("error").and_then(Value::as_str) {
-                        Some("batch_deferred") => "batch_deferred",
-                        Some("projector_missing") => "projector_missing",
-                        Some("projector_digest_mismatch") => "projector_digest_mismatch",
-                        Some("projector_permission_denied") => "projector_permission_denied",
-                        Some("projector_timeout") => "projector_timeout",
-                        Some("projector_null_output") => "projector_null_output",
-                        Some("projector_output_too_large") => "projector_output_too_large",
-                        _ => "projector_sql_error",
-                    })
-                }
-            })
-            .collect(),
-        None => vec![Err("projector_timeout"); raw.len()],
+        Some(v) => Some(
+            v.into_iter()
+                .map(|v| {
+                    if let Some(p) = v.get("plan") {
+                        Ok(p.clone())
+                    } else {
+                        Err(match v.get("error").and_then(Value::as_str) {
+                            Some("batch_deferred") => "batch_deferred",
+                            Some("projector_missing") => "projector_missing",
+                            Some("projector_digest_mismatch") => "projector_digest_mismatch",
+                            Some("projector_permission_denied") => "projector_permission_denied",
+                            Some("projector_timeout") => "projector_timeout",
+                            Some("projector_null_output") => "projector_null_output",
+                            Some("projector_output_too_large") => "projector_output_too_large",
+                            _ => "projector_sql_error",
+                        })
+                    }
+                })
+                .collect(),
+        ),
+        // A transaction-level SPI failure gives no evidence that any identity
+        // is poison. Keep all event-attempt counters unchanged and reproject.
+        None => None,
     }
 }
 fn base(t: &Target, epoch: i64) -> Value {
@@ -463,6 +564,9 @@ fn ack(t: &Target, p: &Pending, results: Vec<Result<(), Failure>>, rtt: f64) -> 
             None
         }
     });
+    if let Some(code) = target_error {
+        warn_target(&t.name, code);
+    }
     j["target_error"] = json!(target_error);
     j["units"]=p.work.iter().zip(results).map(|(w,r)|json!({"work":w,"target_failure":matches!(r,Err(Failure::Target(_))),"error":r.err().map(Failure::code),"noop":w.get("_noop").and_then(Value::as_bool).unwrap_or(false)})).collect();
     j["metrics"] = json!({"last_projection_ms":p.projection_ms,"last_redis_rtt_ms":rtt});
@@ -534,7 +638,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     if exists != Some(true) {
         return;
     }
-    let valid=tx(||Spi::get_one::<bool>("SELECT schema_abi=2 AND NOT EXISTS(SELECT FROM pg_roles r WHERE (rolsuper OR rolbypassrls OR rolcreaterole) AND pg_has_role(current_user,r.oid,'MEMBER')) AND pg_try_advisory_lock(1970651250,0) FROM redis_async.database_control").unwrap()).flatten();
+    let valid=tx(||Spi::get_one::<bool>("SELECT schema_abi=2 AND NOT EXISTS(SELECT FROM pg_roles r WHERE (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication) AND pg_has_role(current_user,r.oid,'MEMBER')) AND pg_try_advisory_lock(1970651250,0) FROM redis_async.database_control").unwrap()).flatten();
     if valid != Some(true) {
         warn_limited(
             "database qualification failed: schema ABI, role privileges or sender ownership",
@@ -550,19 +654,31 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
         s.proc_slot = proc_slot();
         s.started_us = unsafe { pg_sys::GetCurrentTimestamp() };
     }
-    if tx(||Spi::run("SET search_path=pg_catalog; SET synchronous_commit=on; SET lock_timeout='1s'; SET default_transaction_isolation='read committed'; SELECT redis_async._quota_init()").unwrap()).is_none(){return;}
+    if tx(||Spi::run("SET search_path=pg_catalog; SET synchronous_commit=on; SET lock_timeout='1s'; SET default_transaction_isolation='read committed'; SELECT redis_async._quota_init()").unwrap()).is_none(){
+        hot.qualified.store(false,Ordering::Release);
+        return;
+    }
     let Ok(mut io) = Io::new() else {
+        hot.qualified.store(false, Ordering::Release);
         warn_limited("could not start network thread");
         return;
     };
     let mut peers = HashMap::<String, Peer>::new();
+    // Keep the single-flight resolver alive for the slot's whole sender
+    // lifetime, including target replacement. One retired hung getaddrinfo
+    // cannot be replaced repeatedly to fill the runtime's blocking thread pool.
+    let resolvers: [Arc<delivery::Resolver>; 16] = std::array::from_fn(|_| Arc::default());
     let mut pending = HashMap::<u64, Pending>::new();
     let mut next_id = 1u64;
     let mut rotation = 0;
     let mut cleaned = Instant::now() - Duration::from_secs(1);
     let mut metered = Instant::now();
     loop {
-        sighup();
+        if sighup() {
+            for p in peers.values_mut() {
+                p.reload = -1;
+            }
+        }
         if io.is_finished() {
             hot.qualified.store(false, Ordering::Release);
             warn_limited("network runtime stopped; sender exits with unconfirmed work queued");
@@ -584,7 +700,27 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
             continue;
         };
-        if cfg.targets.iter().any(|t| t.slot >= 16) {
+        if cfg.targets.len() > 16
+            || !matches!(cfg.desired.as_str(), "active" | "paused" | "stopped")
+            || cfg.generation < 1
+            || !(0..=cfg.generation).contains(&cfg.sealed)
+            || cfg.reload < 0
+            || cfg.targets.iter().any(|t| !t.valid())
+            || cfg
+                .targets
+                .iter()
+                .map(|t| t.slot)
+                .collect::<HashSet<_>>()
+                .len()
+                != cfg.targets.len()
+            || cfg
+                .targets
+                .iter()
+                .map(|t| &t.name)
+                .collect::<HashSet<_>>()
+                .len()
+                != cfg.targets.len()
+        {
             warn_limited("invalid target metadata; sender backs off");
             if !wait_io(&mut io, 250) {
                 break;
@@ -592,10 +728,24 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             continue;
         }
         let mut progress = false;
+        for t in &cfg.targets {
+            let p = peers.entry(t.name.clone()).or_default();
+            if p.slot != Some(t.slot) {
+                p.reset(&mut pending);
+                p.resolver = resolvers[t.slot].clone();
+                p.slot = Some(t.slot);
+            }
+        }
         while let Ok((id, reply)) = io.rx.try_recv() {
             let Some(job) = pending.remove(&id) else {
                 continue;
             };
+            if let Some(p) = peers.get_mut(&job.target) {
+                p.jobs.remove(&id);
+                if p.jobs.is_empty() {
+                    p.clear_flying();
+                }
+            }
             let Some(t) = cfg
                 .targets
                 .iter()
@@ -604,10 +754,12 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 continue;
             };
             let p = peers.entry(t.name.clone()).or_default();
-            p.jobs.remove(&id);
+            p.slot = Some(t.slot);
             let ok = match reply {
                 Reply::Connected(Ok(pool)) => {
-                    if !write("SELECT redis_async._net($1)", &base(t, job.epoch)) {
+                    let mut connected = base(t, job.epoch);
+                    connected["bootstrap_witness"] = json!(pool.bootstrap_witness());
+                    if !write("SELECT redis_async._connected($1)", &connected) {
                         false
                     } else if !t.active {
                         write("SELECT redis_async._seal($1)", &base(t, job.epoch))
@@ -628,6 +780,8 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                     }
                 }
                 Reply::Connected(Err(e)) => {
+                    warn_target(&t.name, e.code());
+                    p.resolver.invalidate();
                     p.delay();
                     let mut j = base(t, job.epoch);
                     j["err"] = json!(e.code());
@@ -637,7 +791,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                     let target_failure = v.iter().any(|r| matches!(r, Err(Failure::Target(_))));
                     let ok = ack(t, &job, v, rtt);
                     if target_failure {
-                        p.reset(&io, &mut pending);
+                        p.reset(&mut pending);
                         p.delay();
                     }
                     ok
@@ -646,12 +800,12 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                     p.delay();
                     let mut j = base(t, job.epoch);
                     j["err"] = json!("network_task_panic");
-                    p.reset(&io, &mut pending);
+                    p.reset(&mut pending);
                     write("SELECT redis_async._net($1)", &j)
                 }
             };
             if !ok {
-                p.reset(&io, &mut pending);
+                p.reset(&mut pending);
                 p.delay();
             }
             flying(t, !p.jobs.is_empty());
@@ -661,7 +815,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             if cfg.targets.iter().any(|t| &t.name == n) {
                 true
             } else {
-                p.reset(&io, &mut pending);
+                p.reset(&mut pending);
                 false
             }
         });
@@ -674,6 +828,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
         let mut due_work = false;
         for t in &cfg.targets {
             let p = peers.entry(t.name.clone()).or_default();
+            p.slot = Some(t.slot);
             if p.defer.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
@@ -684,7 +839,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                     Err(_) => (Err(()), "invalid".into()),
                 };
                 if p.generation != t.generation || digest != p.digest {
-                    p.reset(&io, &mut pending);
+                    p.reset(&mut pending);
                 }
                 if digest != p.digest && (t.cred.is_some() || t.ca.is_some()) {
                     let updated = tx(|| {
@@ -697,6 +852,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                     .flatten()
                         == Some(true);
                     if !updated {
+                        warn_target(&t.name, "secret_commit_deferred");
                         p.delay();
                         continue;
                     }
@@ -714,17 +870,17 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 p.generation = t.generation;
             }
             if !t.active && t.sealed == t.generation {
-                p.reset(&io, &mut pending);
+                p.reset(&mut pending);
                 flying(t, false);
                 continue;
             }
             if !t.active {
                 if p.pool.is_some()
                     || p.jobs
-                        .iter()
+                        .keys()
                         .any(|id| pending.get(id).is_some_and(|j| !j.work.is_empty()))
                 {
-                    p.reset(&io, &mut pending);
+                    p.reset(&mut pending);
                 }
                 if !p.jobs.is_empty() {
                     continue;
@@ -767,7 +923,9 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 if let Some(epoch) = epoch {
                     let id = next_id;
                     next_id += 1;
-                    if io.submit(id, Job::Connect(t.clone(), m, epoch, p.resolver.clone())) {
+                    if let Some(handle) =
+                        io.submit(id, Job::Connect(t.clone(), m, epoch, p.resolver.clone()))
+                    {
                         pending.insert(
                             id,
                             Pending {
@@ -780,12 +938,15 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                                 projection_ms: 0.,
                             },
                         );
-                        p.jobs.insert(id);
+                        p.jobs.insert(id, handle);
                         flying(t, true);
                         progress = true;
                     } else {
                         p.delay();
                     }
+                } else {
+                    warn_target(&t.name, "epoch_spi_abort");
+                    p.delay();
                 }
                 continue;
             }
@@ -808,20 +969,29 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 ),
                 &q,
             )
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
+            .and_then(|v| v.as_array().cloned());
+            let Some(raw) = raw else {
+                warn_target(&t.name, "metadata_spi_abort");
+                p.delay();
+                continue;
+            };
             if raw.is_empty() {
                 continue;
             }
             due_work = true;
             let start = Instant::now();
-            let projections = project_batch(&raw, t.projection_timeout_ms);
+            let Some(projections) = project_batch(&raw, t.projection_timeout_ms) else {
+                warn_target(&t.name, "projection_spi_abort");
+                p.delay();
+                continue;
+            };
             let projection_ms = start.elapsed().as_secs_f64() * 1000.;
             let mut units = vec![];
             let mut work = vec![];
             let mut keys = HashSet::new();
             let mut identities = vec![];
             let mut bytes = 0usize;
+            let mut local = vec![];
             for (mut v, result) in raw.into_iter().zip(projections) {
                 let parsed = serde_json::from_value::<Work>(v.clone());
                 if parsed.is_err() {
@@ -851,14 +1021,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                             continue;
                         }
                         if w.noop && !t.noop_verify_fence {
-                            let j = base(t, epoch).as_object().unwrap().clone();
-                            let mut j = Value::Object(j);
-                            j["units"] = json!([{"work":v,"noop":true}]);
-                            if !write("SELECT redis_async._result_batch($1)", &j) {
-                                p.delay();
-                            } else {
-                                progress = true;
-                            }
+                            local.push(json!({"work":v,"noop":true}));
                             continue;
                         }
                         v["_noop"] = json!(w.noop);
@@ -888,20 +1051,25 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                                 "projector configuration or permission error; inspect config_errors and dead-letter diagnostics",
                             );
                         }
-                        let mut j = base(t, epoch);
-                        j["units"] = json!([{"work":v,"error":e,"noop":false}]);
-                        if !write("SELECT redis_async._result_batch($1)", &j) {
-                            p.delay();
-                        } else {
-                            progress = true;
-                        }
+                        local.push(json!({"work":v,"error":e,"noop":false}));
                     }
                 }
+            }
+            if !local.is_empty() {
+                let mut j = base(t, epoch);
+                j["units"] = json!(local);
+                j["metrics"] = json!({"last_projection_ms":projection_ms});
+                if !write("SELECT redis_async._result_batch($1)", &j) {
+                    p.reset(&mut pending);
+                    p.delay();
+                    continue;
+                }
+                progress = true;
             }
             if !units.is_empty() {
                 let id = next_id;
                 next_id += 1;
-                if io.submit(id, Job::Apply(pool, t.clone(), units)) {
+                if let Some(handle) = io.submit(id, Job::Apply(pool, t.clone(), units)) {
                     pending.insert(
                         id,
                         Pending {
@@ -914,7 +1082,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                             projection_ms,
                         },
                     );
-                    p.jobs.insert(id);
+                    p.jobs.insert(id, handle);
                     flying(t, true);
                     progress = true;
                 } else {
@@ -923,6 +1091,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
         }
         if cleaned.elapsed() >= Duration::from_secs(1) {
+            let _ = tx(|| Spi::run("SELECT redis_async._maintain_partitions()").unwrap());
             if tx(|| Spi::run("SELECT redis_async._clean()").unwrap()).is_none() {
                 warn_limited("cleanup transaction failed; bounded retry follows");
             }
@@ -940,7 +1109,22 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
             metered = Instant::now();
         }
+        hot.dirty
+            .store(due_work || !pending.is_empty(), Ordering::Release);
+        if hot.change.load(Ordering::Acquire) != sweep_change {
+            hot.dirty.store(true, Ordering::Release);
+        }
         if hot.drain.load(Ordering::Acquire) && pending.is_empty() {
+            // Before yielding, an indexed probe distinguishes "we skipped
+            // dispatch because draining" from a database that actually is idle.
+            let observed = hot.change.load(Ordering::Acquire);
+            let work = tx(|| Spi::get_one::<bool>("SELECT redis_async._has_work()").unwrap())
+                .flatten()
+                .unwrap_or(true);
+            hot.dirty.store(work, Ordering::Release);
+            if hot.change.load(Ordering::Acquire) != observed {
+                hot.dirty.store(true, Ordering::Release);
+            }
             break;
         }
         if cfg.desired != "active"
@@ -967,17 +1151,12 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 break;
             }
         }
-        hot.dirty
-            .store(due_work || !pending.is_empty(), Ordering::Release);
-        if hot.change.load(Ordering::Acquire) != sweep_change {
-            hot.dirty.store(true, Ordering::Release);
-        }
         if !progress && !wait_io(&mut io, if due_work { 50 } else { 250 }) {
             break;
         }
     }
     for p in peers.values_mut() {
-        p.reset(&io, &mut pending);
+        p.reset(&mut pending);
     }
     drop(peers);
     drop(io);
@@ -986,6 +1165,8 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     if let Some(s) = REG.exclusive().slots.iter_mut().find(|s| s.db == db_oid()) {
         s.proc_slot = 0;
     }
+    let _ = tx(|| Spi::run("SELECT pg_catalog.pg_advisory_unlock(1970651250,0)").unwrap());
+    shared::changed();
 }
 unsafe extern "C-unwind" {
     #[link_name = "StatementCancelHandler"]

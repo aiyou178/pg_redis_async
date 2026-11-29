@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(14);
+SELECT plan(16);
 SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.2.0','SQL version is upgraded');
 SELECT is((SELECT desired FROM redis_async.database_control),'stopped','upgrade does not reactivate delivery');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE state='retired' AND reason='upgrade_fixture'),1::bigint,'terminal receipt survives upgrade');
@@ -14,5 +14,7 @@ SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'schema ABI is
 SELECT is((SELECT count(*) FROM redis_async.outbox_active WHERE logical_key IN ('upgrade_pending','upgrade_dead')),2::bigint,'queued and dead obligations survive additive upgrade');
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass),'p','terminal history is partitioned');
 SELECT is((SELECT pg_typeof(roles)::text FROM redis_async.policy LIMIT 1),'text[]','policies store portable role names');
+SELECT is((SELECT array_agg(c::regclass::text ORDER BY c::regclass::text) FROM pg_extension,unnest(extconfig)c WHERE extname='pg_redis_async'),ARRAY['redis_async.access_policy','redis_async.policy','redis_async.projector','redis_async.projector_version','redis_async.quota_policy','redis_async.retention_policy','redis_async.script','redis_async.security_policy','redis_async.target'],'upgraded extconfig matches the fresh-install configuration set');
+SELECT is((SELECT coalesce(sum(applied+retired),0)::bigint FROM redis_async.terminal_partition_counts),(SELECT count(*) FROM redis_async.receipt_terminal),'migrated partition accounting agrees with real history');
 SELECT * FROM finish();
 ROLLBACK;

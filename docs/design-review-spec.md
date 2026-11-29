@@ -1,8 +1,10 @@
 # pg_redis_async Design, Performance, and Flaw Review Specification
 
-Status: **Architecture & Code Review Specification** (reviewed against branch `codex/target-pooling-retention`, HEAD `71d7553`, version `0.0.2` unreleased).  
-Date: 2026-11-28.  
+Status: **Architecture & Code Review Specification** (initial baseline reviewed against `0.0.2` HEAD `71d7553` on 2026-11-28; post-implementation audit of `0.2.0` HEAD `c91b100` added in [Section 7](#7-020-implementation-audit--remediation-addendum) on 2026-11-29).  
+Date: 2026-11-29.  
 Scope: Complete audit of the current `pg_redis_async` design ([docs/design/pg_redis_async.md](design/pg_redis_async.md)), SQL schema and state machine ([sql/](../sql)), native PostgreSQL background worker and Redis runtime ([src/](../src)), packaging ([scripts/](../scripts)), and acceptance requirements ([docs/acceptance.md](acceptance.md)), followed by concrete remediation specifications.
+
+> **Note on Baseline vs. Current Code**: Sections 1–6 preserve the original `0.0.2` (`71d7553`) review baseline and phased remediation plan verbatim. Source line references in Sections 1–6 refer to `71d7553`. For the current `0.2.0` (`c91b100`) remediation status, new defects (`F-15`–`F-24`), and updated regression requirements (`R12`–`R18`), see [Section 7](#7-020-implementation-audit--remediation-addendum). `0.2.0` has not yet been compiled or executed against the test/benchmark matrix.
 
 ---
 
@@ -462,3 +464,226 @@ Measure against an unextended PostgreSQL baseline on real Linux containers (amd6
 | **B04: High writer concurrency** | 100 concurrent connections doing short and 500ms transactions with `enqueue` | Zero `53000` lock rejections, < 1ms p99 enqueue overhead, zero sender `lock_timeout` aborts. |
 | **B05: Multi-target isolation** | Target A healthy (1ms RTT) + Target B blackholed / 100ms slow projection | Verify Target A p99 commit-to-ack degradation stays bounded while Target B stalls or backs off. |
 | **B06: `wait_synced` fan-in** | 64 concurrent waiters awaiting commits at 200 tx/s | Verify latch-driven wakeup latency (< 5ms added overhead) and PG CPU reduction vs 10ms `pg_sleep` polling. |
+
+---
+
+## 7. `0.2.0` Implementation Audit & Remediation Addendum
+
+Reviewed against branch `codex/target-pooling-retention`, commits `ecbfbe8` and `c91b100` (version `0.2.0` unreleased, unbuilt/untested).
+
+The `0.2.0` implementation completes the major architectural shifts outlined in Phases 1–3: a dedicated OS Tokio I/O thread with self-pipe wakeups (`src/io.rs`), lock-free shared-memory atomic quotas (`src/quota.rs`), coalesced `dirty_set` delivery (`sql/config.sql`), UTC-day partitioned `receipt_terminal`, multi-identity pipelined `EVALSHA` with flat RESP arguments (`src/plan.rs`, `src/apply.lua`), expanded Redis data-structure commands, managed-Redis/cache options, latch-driven wait wakeups (`src/shared.rs`), and schema ABI 2 additive upgrades.
+
+However, static review of `c91b100` identifies **critical P0 defects** (including a default `template1` connection that blocks `CREATE DATABASE` cluster-wide, a `0.0.2--0.2.0` migration dump-configuration bug that corrupts post-restore quota accounting, and a UTC midnight partition/lock hazard), several **P1 correctness and concurrency flaws**, and **test/benchmark harness defects** that must be resolved before building, executing the acceptance matrix, or tagging `0.2.0`.
+
+### 7.1 Remediation Status of Original Findings (`F-01`–`F-14`)
+
+| ID | `0.2.0` Status (`c91b100`) | Assessment & Remaining Gaps (Static Review Only; Runtime Unverified) |
+| --- | --- | --- |
+| **F-01** | **Resolved** | `_take_batch()` (`sql/sender.sql:46-47, 51-52`) limits older-revision ordering checks to `state IN ('pending','retry')`, `identity_order` is partial (`sql/storage.sql:189`), and `replay_dead_letter()` replays only the active revision (`sql/sender.sql:199, 217`). |
+| **F-02** | **Partially Resolved** | Replaced 16-row `budget` locks with shared-memory atomics (`src/quota.rs`). Remaining/new gaps: `_quota_init()` takes `SHARE ROW EXCLUSIVE` on active/dirty/terminal tables inside the first business transaction touching an unready scope (including newly configured targets), risking long lock holds and lock-upgrade deadlocks; `_admit()` over-reserves DB-wide quota until commit on failed target reserve; `evict_oldest_applied` runs `_trim_applied(t, 10000)` synchronously inside business DML holding global ACK lock `1970651255`; shmem scope slots (`4096`) never reclaim ([F-18](#f-18-quota-initialization-lock-hazards-deferred-release-over-reservation-and-synchronous-eviction)). |
+| **F-03** | **Partially Resolved** | Added dedicated I/O thread, multi-key `_take_batch`, Redis pipelining, flat RESP args, `dirty_set`, partitioned `receipt_terminal`, and adaptive `_clean()`. Remaining/new gaps: UTC midnight partition race and `ACCESS EXCLUSIVE` DDL on ACK/clean paths ([F-17](#f-17-utc-midnight-partition-race-and-access-exclusive-lock-hazard)); per-row `account_terminal_state` trigger runs 1 `UPDATE terminal_partition_counts` per row (10,000 updates/sweep, [F-18](#f-18-quota-initialization-lock-hazards-deferred-release-over-reservation-and-synchronous-eviction)); N+1 `_result_batch` SPI commits for local noops/errors ([F-23](#f-23-projector-upgrade-breakage-and-runtime-lifecycle-bugs)); `tests/proxy.py` serializes pipelines under delay, invalidating B01 RTT measurements ([F-24](#f-24-observability-cleanup-and-testbenchmark-harness-defects)). |
+| **F-04** | **Partially Resolved** | `write()` now propagates failures; `_result_batch`, `_net`, `_secret_update`, `_seal`, `_db_seal`, and `_clean` check outcomes with 50–250ms local backoff; panics become `Reply::Panic`; `.expect()` removed on metadata parse. Remaining gaps: `project_batch()` outer `tx()` abort blames every batch key with `projector_timeout` (`src/worker.rs:442`); `Io` uses blocking `SyncSender::send` inside Tokio and joins before dropping `rx` ([F-23](#f-23-projector-upgrade-breakage-and-runtime-lifecycle-bugs)). |
+| **F-05** | **Regressed (P0)** | Standby `pg_is_in_recovery()` guard, per-entry allowlist skipping, and 1–60s qualification backoff are implemented. However, defaulting `maintenance_database` to `template1` when `databases` is empty blocks `CREATE DATABASE` cluster-wide (including the repo's own test harness), and falling back to `ns.first()` crash-loops if that DB does not exist yet or is dropped ([F-15](#f-15-launcher-defaults-to-template1-blocking-create-database-cluster-wide)). |
+| **F-06** | **Partially Resolved** | Lua scripts now propagate `current.err`; `classify()` inspects code + detail and defaults unknown/proxy errors to `Failure::Target("redis_uncertain")`. New bugs: `text.contains("OOM")` false-matches benign words (`room`, `bloom`, `zoom`); `apply_batch()` erases `bb8::RunError::User(e)` into `"pool_checkout_timeout"` ([F-22](#f-22-delivery-classification-pool-error-erasure-stale-dns-and-credential-bugs)). |
+| **F-07** | **Partially Resolved** | Dedicated I/O thread, `test_on_check_out(false)`, cached `Arc<ClientConfig>`, per-connection `COMMAND INFO` caching, single-flight `Resolver` with Happy Eyeballs, lightweight pause fencing, and `Peer`/`Session` drop cleanup are implemented. Remaining gap: 30s DNS cache is never invalidated on target connection failure or `Peer::reset()`, delaying failover recovery by up to 30s ([F-22](#f-22-delivery-classification-pool-error-erasure-stale-dns-and-credential-bugs)). |
+| **F-08** | **Partially Resolved (P0 Upgrade Bug)** | Already-sealed paused targets stay sealed across pool/security/option/secret changes; offline stop seals in SQL when no granted writer exists; `utility.rs` permits additive `ALTER EXTENSION UPDATE` with queued/dead work. New P0 bug: `0.0.2--0.2.0` migration registers `terminal_partition_counts` and `resync_state` in `pg_extension_config_dump` ([F-16](#f-16-002--020-migration-dumps-runtime-tables-and-corrupts-post-restore-quotas)). Also `_seal`/`_db_seal`/worker exit miss latch wakeups ([F-20](#f-20-missing-latch-wakeups-on-seal-and-sender-exit)). |
+| **F-09** | **Partially Resolved** | `READ ONLY` projection transactions, RAII `TimeoutGuard`, 11 distinct diagnostic codes, `config_errors`, canonical digest mode, and pinned `search_path` checks are implemented. Remaining/new issues: `_evaluate()` unconditionally breaks pre-`0.2.0` upgraded projectors lacking `SET search_path` ([F-23](#f-23-projector-upgrade-breakage-and-runtime-lifecycle-bugs)); default `digest_mode = 'none'` breaks existing `tests/boundaries.py:179-188` ([F-24](#f-24-observability-cleanup-and-testbenchmark-harness-defects)). |
+| **F-10** | **Partially Resolved** | Added `eviction_check`, `fence_mode`, `0400`/`0600` symlink-following `fstat` credentials, 1-arg `AUTH`, and mTLS. New bugs: `_epoch()` sets `resync_required = true` on every connect for `auto_bootstrap_cache` (making `acknowledge_resync()` ineffective); `install.lua` rejects `strict_persistent` tokens after mode switch ([F-19](#f-19-auto_bootstrap_cache-permanent-resync_required-and-mode-switch-lockout)); `material()` allows empty password + client cert on `tls = 'disabled'` ([F-22](#f-22-delivery-classification-pool-error-erasure-stale-dns-and-credential-bugs)); `SET ... PXAT` silently raises minimum Redis version to 6.2+ ([F-21](#f-21-wire-lua-plan-and-redis-60-compatibility-bugs)). |
+| **F-11** | **Partially Resolved** | Replaced 5s `SIGTERM` with `hot.dirty` / 30s probe and graceful `hot.drain` exit. Remaining gap: graceful drain breaks before updating `hot.dirty` (`src/worker.rs:943-974`), leaving drained idle DBs marked dirty; 1s minimum tenure + 30s idle probes can still churn busy DBs ([F-23](#f-23-projector-upgrade-breakage-and-runtime-lifecycle-bugs)). |
+| **F-12** | **Resolved (Minor Gaps)** | Unified `unknown` receipt privacy default, `authorization_mode` (`session`/`effective`), `grant_receipt_reader`, configurable `sender_role`, `policy.roles text[]`, allowlist removed from `database_stats()`, normalized `tls_server_name`, and volatile secret wiping. Minor gap: unseparated digest fields and plaintext+cert acceptance in `material()` ([F-22](#f-22-delivery-classification-pool-error-erasure-stale-dns-and-credential-bugs)). |
+| **F-13** | **Partially Resolved** | Expanded `Op` vocabulary, flat RESP wire format, local `noop`, expanded stats/views, atomic `shared::Hot`, and configurable target options. New bugs: `min_version` leading-zero comparison bug in `apply.lua`, unchecked `tail.len() > 512`, `JsonSet` sub-path `PERSIST` stripping TTL ([F-21](#f-21-wire-lua-plan-and-redis-60-compatibility-bugs)); stuck `in_flight` on generation change, leaked shmem slots ([F-23](#f-23-projector-upgrade-breakage-and-runtime-lifecycle-bugs)); dead `runtime.total_clean_deleted` column, `_result()` `ack_gt_1s` pollution, shared `warn_limited` throttle ([F-24](#f-24-observability-cleanup-and-testbenchmark-harness-defects)). |
+| **F-14** | **Partially Resolved** | Rewrote `docs/design/pg_redis_async.md`, `README*.md`, `docs/acceptance.md`, and latch-driven waits. New drift introduced by [F-15](#f-15-launcher-defaults-to-template1-blocking-create-database-cluster-wide), [F-16](#f-16-002--020-migration-dumps-runtime-tables-and-corrupts-post-restore-quotas), [F-20](#f-20-missing-latch-wakeups-on-seal-and-sender-exit), and [F-21](#f-21-wire-lua-plan-and-redis-60-compatibility-bugs) (`SET PXAT` vs Redis version claim). |
+
+### 7.2 Newly Identified & Remaining Defects (`F-15`–`F-24`)
+
+#### F-15: Launcher Defaults to `template1`, Blocking `CREATE DATABASE` Cluster-Wide
+
+- **Severity**: P0 (Critical — Cluster-Wide DDL Failure & Immediate Test Harness Breakage)
+- **Locations**: `src/worker.rs:158-165`, `src/lib.rs:85-92`, `docs/design/pg_redis_async.md:86`, `README.md:149-154`
+- **Mechanism**:
+  1. When `pg_redis_async.maintenance_database` is unset and `pg_redis_async.databases` is empty (the default on fresh startup, during upgrade prep, and in `tests/integration.py:127`), `redis_async_launcher` connects to `"template1"` and holds the session open for the postmaster's lifetime.
+  2. In PostgreSQL, any active session connected to `template1` blocks every `CREATE DATABASE <name>` (default `TEMPLATE template1`) with `ERROR: source database "template1" is being accessed by other users`. This breaks both production clusters and the repository's own `tests/integration.py:156, 161` and `tests/upgrade.py:10` on startup.
+  3. Falling back to `ns.first()` causes the launcher to crash and restart every 1 second if the first allowlisted database has not been created yet or is dropped, and `maintenance_database` is `GucContext::Postmaster` so operators cannot redirect it without restarting PostgreSQL.
+- **Required Fix**:
+  - Never connect the launcher to `template1` (or any database with `datistemplate = true`).
+  - Preferred: initialize the launcher without attaching to a specific database (`BackgroundWorkerInitializeConnection(NULL, NULL, 0)` / shared-catalog scan of `DatabaseRelationId` + `RecoveryInProgress()` C API), eliminating the maintenance database dependency altogether.
+  - Alternative if SPI is kept: default `maintenance_database` to `"postgres"` (never `"template1"`), document that a non-template connectable database is required when `"postgres"` is absent, and handle connection failure with bounded backoff rather than locking a template database.
+
+#### F-16: `0.0.2--0.2.0` Migration Dumps Runtime Tables and Corrupts Post-Restore Quotas
+
+- **Severity**: P0 (Critical — Logical Backup/Restore Data & Quota Corruption)
+- **Locations**: `sql/pg_redis_async--0.0.2--0.2.0.sql:1437-1438` (vs. `sql/storage.sql:236, 354-356`, `tests/tap/007_review_contracts.sql:66`)
+- **Mechanism**:
+  1. The upgrade script executes `pg_extension_config_dump('redis_async.terminal_partition_counts', '')` and `pg_extension_config_dump('redis_async.resync_state', '')`, contradicting both fresh installs and the design specification (`docs/design/pg_redis_async.md:60, 68`).
+  2. After `pg_dump` / `pg_restore` of a database upgraded from `0.0.2` to `0.2.0`, `receipt_terminal` is restored empty while `terminal_partition_counts` restores historical non-zero counts. `_quota_init()` (`sql/config.sql:28-29`) then seeds phantom `applied`/`retired` terminal usage that can never be reclaimed (because no matching partitions or rows exist to drop or delete), permanently shrinking terminal quota and risking permanent `53000` admission failures.
+  3. Dumping `resync_state` violates inert restore semantics and fails `tests/tap/007_review_contracts.sql:66` on upgraded databases.
+- **Required Fix**:
+  - Remove lines `1437-1438` from `sql/pg_redis_async--0.0.2--0.2.0.sql`.
+  - Add an upgrade-path regression check asserting `extconfig` parity between fresh `0.2.0` and upgraded `0.0.1 -> 0.0.2 -> 0.2.0` installations, plus a real `pg_dump`/`pg_restore` check on an upgraded database.
+
+#### F-17: UTC Midnight Partition Race and `ACCESS EXCLUSIVE` Lock Hazard
+
+- **Severity**: P0 (Critical — ACK Aborts at UTC Midnight & Lock-Timeout Stalls)
+- **Locations**: `sql/sender.sql:83-102, 151-159`, `src/worker.rs:553`
+- **Mechanism**:
+  1. `_ensure_terminal_partition()` (`sql/sender.sql:85-89`) computes `d := (clock_timestamp() AT TIME ZONE 'UTC')::date` and ensures only day `d`'s partition exists. `_finish()` (`sql/sender.sql:98`) then inserts into `receipt_terminal` using `DEFAULT clock_timestamp()`. If UTC midnight (`00:00:00Z`) crosses between line 85 and line 98, PostgreSQL raises `23514` (`no partition of relation "receipt_terminal" found for row`), aborting `_result_batch()` after Redis has already applied the batch.
+  2. Both `CREATE TABLE ... PARTITION OF receipt_terminal` (inside `_finish()` on the ACK hot path) and `DROP TABLE redis_async.receipt_YYYYMMDD` (inside `_clean()`) acquire **`ACCESS EXCLUSIVE` lock on parent `receipt_terminal`** while the sender runs with `lock_timeout = '1s'` (`src/worker.rs:553`). Any concurrent reader (`receipt_status`, `wait_synced`, monitoring query, or `pg_dump`) holding `ACCESS SHARE` on `receipt_terminal` for >1s causes midnight rollover or partition cleanup to abort with `55P03` (`lock_timeout`), stalling ACKs and redelivering applied work.
+- **Required Fix**:
+  - Capture `now := clock_timestamp()` once in `_finish()`, pass `now` explicitly into both `_ensure_terminal_partition(now)` and `INSERT INTO receipt_terminal(..., terminal_at) VALUES (..., now)`.
+  - Pre-create tomorrow's UTC partition (`d + 1`) proactively during `_clean()` (e.g., hours before UTC midnight) with non-fatal lock-timeout handling so `_finish()` rarely executes partition DDL on the hot path; also prefer creating the standalone table + `ATTACH PARTITION` (requiring `SHARE UPDATE EXCLUSIVE` instead of `ACCESS EXCLUSIVE`) and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` before `DROP TABLE` in a separate maintenance transaction outside `_result_batch` / `1970651255`.
+
+#### F-18: Quota Initialization Lock Hazards, Deferred Release Over-Reservation, and Synchronous Eviction
+
+- **Severity**: P0/P1 (Critical Concurrency & Latency Hazard)
+- **Locations**: `sql/config.sql:16-41, 52-74, 146-178`, `sql/sender.sql:133-141`, `src/quota.rs:12, 186-199, 282-308`
+- **Four Compounding Defects**:
+  1. **`_quota_init()` table lock inside business transactions & upgrade deadlock (`sql/config.sql:22`, `sql/api.sql:400-401`)**: When any new target is added (or after restart before the sender runs), the first business transaction calling `enqueue()` or `mark_dirty()` for that target executes `LOCK TABLE outbox_active, dirty_set, receipt_terminal IN SHARE ROW EXCLUSIVE MODE` and holds it **until the business transaction commits**, freezing all writers and aborting sender `_result_batch()` (`lock_timeout = '1s'`) across every healthy target in the database. Furthermore, if two concurrent transactions already hold `ROW EXCLUSIVE` on `outbox_active` (from an initialized target `'a'`) and both enqueue to a newly added uninitialized target `'c'`, upgrading `ROW EXCLUSIVE -> SHARE ROW EXCLUSIVE` causes an immediate **AB-BA deadlock (`40P01`)**.
+  2. **Deferred `_quota_release` over-reserves DB-wide quota in `_admit()` (`sql/config.sql:57-67`, `src/quota.rs:186-199`)**: `quota_release()` defers `fetch_sub` until `COMMIT`. When target reservation fails (under `fail_open_resync` or `evict_oldest_applied`), line 60 (and line 66 on retry) leaves DB-wide `COUNTERS[''].used` inflated by `n` (or `2n`!) in shared memory until the business transaction commits. Repeated failed enqueues in an open transaction can starve all healthy targets in the same database.
+  3. **Synchronous 10,000-row `_trim_applied` inside business DML (`sql/config.sql:61-67`, `sql/sender.sql:133-141`)**: Under `evict_oldest_applied`, `_admit()` calls `_trim_applied(t, 10000)` inside the business transaction, deleting up to 10,000 rows even when 1 slot is needed and holding global ACK lock `pg_advisory_xact_lock(1970651255, 0)` until business `COMMIT` (blocking all sender ACKs across all targets and triggering a thundering herd because freed credits are only visible to other sessions after commit).
+  4. **Per-row `terminal_partition_counts` trigger amplification (`sql/config.sql:157-178`)**: `account_terminal_state` is a `FOR EACH ROW` trigger executing `_count_terminal()` (`INSERT ... ON CONFLICT DO UPDATE` / `UPDATE`) and two `_quota_state()` C calls *for every single row* inserted or deleted from `receipt_terminal`. A 10,000-row `_clean()` or `_trim_applied()` sweep executes 10,000 sequential updates against the same `(day, target)` row in `terminal_partition_counts`, generating massive dead-tuple churn and bottlenecking B03 cleanup throughput.
+- **Required Fix**:
+  - Initialize new target quota scopes inside `configure_target()` / `_new_target()` (or seed an atomic `0` counter immediately for freshly created targets with zero rows) instead of forcing business DML transactions to acquire `SHARE ROW EXCLUSIVE` on all queue tables; ensure `_quota_init()` on restart runs under a canonical lock order that never upgrades from `ROW EXCLUSIVE`.
+  - Add an immediate in-place undo helper (`_quota_unreserve`) for uncommitted same-statement failed reservations in `_admit()` (or perform atomic reserve-both / rollback-first in a single C call `_quota_reserve_pair(db, target, n, b, r)`), avoiding deferred over-reservation of `''`.
+  - Bound `_trim_applied` to `least(greatest(r, 64), 1000)` and avoid holding global ACK lock `1970651255` across arbitrary business transaction lifetimes (e.g., perform proactive background trimming in `_clean()` whenever usage exceeds a high-water mark, or trim only using row-level `FOR UPDATE SKIP LOCKED` without `1970651255` once `terminal_partition_counts` uses set-based aggregation).
+  - Replace the `FOR EACH ROW` `terminal_partition_counts` update with statement-level transition tables (`FOR EACH STATEMENT REFERENCING NEW TABLE / OLD TABLE`) or aggregate deltas once per `(day, target)` inside `_finish()`, `_clean()`, and `_trim_applied()`.
+
+#### F-19: `auto_bootstrap_cache` Permanent `resync_required` and Mode-Switch Lockout
+
+- **Severity**: P1 (High — Broken Alerting & Operational Transition Failure)
+- **Locations**: `sql/sender.sql:8`, `src/install.lua:10-14`, `src/delivery.rs:446-449`, `sql/config.sql:118-123`
+- **Mechanism**:
+  1. `_epoch()` (`sql/sender.sql:8`) unconditionally executes `resync_required = resync_required OR EXISTS(SELECT FROM target t WHERE t.name = runtime.target AND t.fence_mode = 'auto_bootstrap_cache')`. Every connection, pool resize, credential rotation, sender restart, or re-enable immediately sets `resync_required = true` even when Redis never lost the fence key (`install.lua` returns `1`). Consequently, after an operator rebuilds the cache, pauses, calls `acknowledge_resync(target)` (setting `resync_required = false`), and re-enables delivery, the very first `_epoch()` immediately flips `resync_required` back to `true`, making the flag permanently stuck on and useless for distinguishing genuine cache-cold events from normal operations.
+  2. In `src/install.lua:10-14`, `auto_bootstrap_cache` rejects any existing fence value not matching `'^%d+:[%x%-]+:%d+$'`. Switching an existing target from `strict_persistent` (20-digit token `"00000000000000000005"`) to `auto_bootstrap_cache` returns `-1` (`fence_install`) indefinitely until an operator manually `DEL`s the Redis key.
+- **Required Fix**:
+  - Remove the unconditional `resync_required` set from `_epoch()`. Instead, propagate whether `install.lua` actually bootstrapped a missing key (`ok == 2`) in `Reply::Connected`, and set `runtime.resync_required = true` durably in PostgreSQL only when `ok == 2` occurs on a target that has previously served writes (`writer_epoch > 0` or `total_applied > 0`) — plus on `fail_open_resync` overflow as already done.
+  - Document explicitly or handle transitioning between `strict_persistent` (20-digit decimal) and `auto_bootstrap_cache` tokens in `install.lua` (e.g., after a confirmed paused/sealed transition, allow `auto_bootstrap_cache` to supersede a legacy 20-digit token cleanly, or validate and surface a dedicated diagnostic code).
+
+#### F-20: Missing Latch Wakeups on Seal and Sender Exit
+
+- **Severity**: P1 (High — Control-Plane Latency & Spec Contradiction)
+- **Locations**: `sql/sender.sql:26-31, 444`, `src/worker.rs:984-988`, `docs/design/pg_redis_async.md:136`
+- **Mechanism**:
+  - Neither `_seal()` (`sql/sender.sql:26-28`) nor `_db_seal()` (`sql/sender.sql:29-31`) calls `PERFORM _track('@control', 0)` (or `_track('@ack', 0)`). Because `at_xact()` (`src/lib.rs:197`) only calls `shared::changed()` when `!s.rows.is_empty()`, sealing commits never increment `hot.change` or wake waiters.
+  - Likewise, when `redis_async_sender` finishes and releases its advisory lock (`src/worker.rs:984-988`), it does not call `shared::changed()`.
+  - As a result, `wait_quiescent()` and `wait_worker_stopped()` sleep up to the 1,000ms fallback timeout (`sql/sender.sql:444`) instead of waking immediately, contradicting `docs/design/pg_redis_async.md:136`.
+- **Required Fix**:
+  - Convert `_seal()` and `_db_seal()` to call `PERFORM _track('@control', 0)` when `FOUND` (updating `sealed`), and invoke `shared::changed()` right before `redis_async_sender` exits after releasing its session advisory lock.
+
+#### F-21: Wire, Lua, Plan, and Redis 6.0 Compatibility Bugs
+
+- **Severity**: P1 (High — Silent Stale-Write Skip, Plan Rejections & Version Regression)
+- **Locations**: `src/apply.lua:12, 18`, `src/plan.rs:189, 241-244, 252, 266-267`, `README.md:85`
+- **Four Defects**:
+  1. **`min_version` leading-zero bug (`src/apply.lua:12`, `src/plan.rs:241-244`)**: `plan.rs` strips leading zeros from incoming `version` (`"00010"` -> `"10"`), but `apply.lua:12` compares `#old > #version` directly against Redis `old` without stripping leading zeros from `old`. If Redis holds `"00005"` (accepted by line 11's `^%d+$`), `#old` (5) > `#version` (2), so `apply.lua` falsely skips the newer version `"10"` and returns `3` (silently marking the receipt `applied` without updating Redis).
+  2. **Unchecked `tail.len() > 512` compiler/Lua mismatch (`src/plan.rs:189`, `src/apply.lua:18`)**: `plan.rs` checks `self.ops >= 512` (operation count) rather than `tail.len() > 512`, while `apply.lua:18` rejects `n > 512` with `PGRA_INVALID_PLAN`. Any single `hset`/`zadd` with >256 entries (`tail.len() > 512`) or `sadd`/`hdel`/`srem`/`zrem` with >512 items compiles cleanly in Rust, consumes a Redis RTT, and fails with `plan_schema_invalid`.
+  3. **Silent Redis 6.2+ minimum version requirement (`src/plan.rs:252`)**: `Op::Set` with `Expiry::Absolute` emits `SET key val PXAT <unix_ms>`. `SET ... PXAT` requires **Redis 6.2+**; on Redis 6.0 and earlier it fails with `ERR syntax error` -> `Failure::Event("redis_arguments")` and dead-letters, contradicting `README.md:85` ("no Redis server version gate; compatibility follows `redis-rs`").
+  4. **`Op::JsonSet` sub-path strips existing key TTL (`src/plan.rs:266-267`)**: `Op::JsonSet` with `path != "$"` and `Expiry::None` still emits `PERSIST`, silently stripping TTL from the enclosing JSON key whenever a consumer updates a single sub-path.
+- **Required Fix**:
+  - In `apply.lua:12`, normalize `old = string.gsub(old, '^0+', ''); if old == '' then old = '0' end` before length/lexicographical comparison.
+  - In `plan.rs:189`, check `tail.len() > 512` (returning `plan_limit_exceeded`) so Rust and Lua enforce the exact same argument cap (or chunk large `HSET`/`SADD`/`ZADD` operations cleanly).
+  - For `Op::Set` with `Expiry::Absolute`, either explicitly document Redis 6.2+ as the minimum supported version when using `Expiry::Absolute`, or preserve Redis 6.0 compatibility via `SET` + `PEXPIREAT` (or server-capability detection).
+  - Support explicit TTL preservation (`{"kind":"keep"}`) or avoid emitting `PERSIST` unintentionally on `JsonSet` sub-path updates unless explicitly requested.
+
+#### F-22: Delivery Classification, Pool Error Erasure, Stale DNS, and Credential Bugs
+
+- **Severity**: P1 (High — False Target Outages, Misleading Diagnostics & Slow Failover)
+- **Locations**: `src/delivery.rs:155-174, 226-244, 269-309, 593-596`
+- **Four Defects**:
+  1. **False-positive `"OOM"` substring match (`src/delivery.rs:228-243`)**: `text.contains("OOM")` matches benign error messages containing `"room"`, `"bloom"`, `"zoom"`, `"broom"`, or RedisBloom error strings, falsely classifying deterministic event errors as `Failure::Target("oom")` and tearing down a healthy pool.
+  2. **`bb8::Pool::get()` error erasure (`src/delivery.rs:593-596`)**: `.map_err(|_| Failure::Target("pool_checkout_timeout"))` collapses `bb8::RunError::User(e)` into `"pool_checkout_timeout"`, hiding real `fenced`, `auth`, `acl`, `tls_verify`, `eviction_policy`, and `connect` failures whenever `min_pool_size = 0` or the pool opens new connections on demand.
+  3. **Stale 30s DNS cache across connection failures (`src/delivery.rs:269-309`, `src/worker.rs:348, 371-379`)**: `Resolver` caches resolved addresses for 30s and is reused across `Peer::reset()` without invalidation on failure. After a DNS endpoint failover (ElastiCache, Kubernetes Service, ALB/NLB), the sender continues dialing the dead IP for up to 30 seconds.
+  4. **Credential validation and digest delimiter gaps (`src/delivery.rs:155-174`)**: Line 156 accepts empty `password` when `client_certificate`+`client_key` are present even if `t.tls == "disabled"`, silently skipping both mTLS and `AUTH`; lines 170-174 concatenate `password`, `client_certificate`, `client_key`, and `pem` into SHA-256 without delimiters.
+- **Required Fix**:
+  - Match target error codes (`OOM`, `NOPERM`, `READONLY`, `LOADING`, etc.) on RESP error prefix or token boundaries (e.g., ASCII word boundaries), never arbitrary substrings.
+  - Match `bb8::RunError::User(e) => Err(e)` vs `bb8::RunError::TimedOut => Err(Failure::Target("pool_checkout_timeout"))`.
+  - Add `Resolver::invalidate()` and invoke it on `Peer::reset()` / `Reply::Connected(Err(_))` / target failures.
+  - Reject `client_certificate`/`client_key` (or empty `password` without TLS) when `tls == "disabled"`, and separate all fields in the material digest with length prefixes or `\0` delimiters.
+
+#### F-23: Projector Upgrade Breakage and Runtime Lifecycle Bugs
+
+- **Severity**: P1 (High — Upgrade Breakage, Stuck Telemetry, Poison Blame & Resource Leaks)
+- **Locations**: `sql/sender.sql:74`, `src/worker.rs:197-207, 442, 599-605, 686-688, 853-899, 943-974`, `src/quota.rs:12, 80-84`, `src/shared.rs:7, 48-56`, `src/io.rs:124, 158-165`
+- **Six Defects**:
+  1. **Unannounced projector upgrade breakage (`sql/sender.sql:74`)**: `_evaluate()` unconditionally rejects any projector whose `proconfig` lacks a pinned `search_path`, breaking pre-`0.2.0` upgraded projectors at runtime (`projector_sql_error` -> `dead`) with no check during `ALTER EXTENSION UPDATE` and no compatibility transition notice.
+  2. **Stuck `in_flight = true` across generation changes (`src/worker.rs:599-605, 686-688`)**: A reply arriving after `t.generation` changed hits `continue` without clearing `flying`, and `Peer::reset()` at line 687 never calls `flying(t, false)`, leaving `stats().in_flight = true` while idle until the next job completes.
+  3. **`project_batch()` outer `tx()` abort poisons all batch identities (`src/worker.rs:442`)**: If the `project_batch()` SPI transaction fails outside `_evaluate`'s `EXCEPTION` block (e.g., `lock_timeout` or transient PG error), line 442 maps `None` to `vec![Err("projector_timeout"); raw.len()]`, burning `event_attempts` toward `dead` on every healthy key in the batch instead of backing off transiently.
+  4. **N+1 SPI commits for local noops and projection/compile errors (`src/worker.rs:853-899`)**: Each local noop and each projection/compile error runs its own `_result_batch` transaction, multiplying SPI commits, `runtime` dead tuples, and `total_batches` counts by up to `batch_keys` (32×).
+  5. **Stale `hot.dirty` on graceful drain (`src/worker.rs:943-974`)**: When `hot.drain` is set and `pending.is_empty()`, the sender `break`s at line 944 before updating `hot.dirty` at line 970, leaving a drained idle DB marked `dirty = true` so the launcher immediately schedules another rotation churn cycle.
+  6. **Unreclaimed shared-memory tables & `Io::drop` channel risk (`src/quota.rs:12`, `src/shared.rs:7`, `src/lib.rs:44`, `src/io.rs:124, 158-165`)**: `quota::INDEX` (4,096 scopes), `shared::HOT` (64 DBs), and `REG.slots` (64 DBs) are append-only and never reclaim entries for dropped databases or recreated extensions, permanently exhausting slots over long postmaster lifetimes. In `src/io.rs:124, 158-165`, `results.send()` is a blocking `SyncSender` call inside Tokio's event loop, and `Io::drop` calls `thread.join()` before dropping `self.rx`, risking a shutdown deadlock if `results` ever fills.
+- **Required Fix**:
+  - Check existing registered projectors in `0.0.2--0.2.0.sql` (fail or warn explicitly if unpinned, or document mandatory pre-upgrade `ALTER FUNCTION ... SET search_path = ...`).
+  - Clear `flying(t, false)` in `Peer::reset()` and whenever a stale-generation reply removes the last job for a target.
+  - On `project_batch()` returning `None` (outer SPI abort), treat it as transient worker backoff (`p.delay()`) without incrementing `event_attempts`.
+  - Accumulate all local noops and local errors from one batch into a single `_result_batch()` SPI call per sweep.
+  - Update `hot.dirty` accurately before exiting on `hot.drain`, and add reclamation for dropped DB OIDs/extension OIDs in `REG`/`HOT`/`quota::INDEX` (plus non-blocking/bounded-safe shutdown in `Io::drop` by dropping `rx` or using an async/unbounded-on-shutdown drain).
+
+#### F-24: Observability Cleanup and Test/Benchmark Harness Defects
+
+- **Severity**: P2 (Medium — Broken Existing Test, Invalidated B01 Pipeline Benchmark & Minor Observability Drift)
+- **Locations**: `tests/boundaries.py:179-188`, `tests/proxy.py:67-105`, `tests/review.py:61-71, 254-259`, `tests/benchmarks.py:129-143`, `sql/storage.sql:116`, `sql/sender.sql:45-57, 120, 132, 135, 479, 483`, `src/worker.rs:84-98`
+- **Defects**:
+  1. **Broken existing test `tests/boundaries.py:179-188`**: `demo.partial` is registered with the new default `digest_mode = 'none'`, so replacing its body succeeds instead of failing; `eventually(event_attempts > 0)` will hang until timeout unless the test enables `set_projector_guard('partial', 'v1', 'canonical')`.
+  2. **`tests/proxy.py:67-105` defeats B01 pipeline RTT measurements**: `Relay.serve()` processes one RESP command at a time (`read req -> sleep delay -> forward -> read reply -> sleep delay -> send`). Under `benchmarks.py` B01 (`relay.delay = rtt_ms / 2000`), a 32-key pipeline over one connection incurs **32× the configured RTT**, serializing the pipeline and invalidating B01 latency/throughput measurements at `rtt_ms = 10`.
+  3. **`tests/review.py` assertion gaps**: In R06 (`tests/review.py:63-70`), `event_attempts == 0` is queried immediately upon `relay.hit.wait()` (when the proxy writes the error bytes, before the sender finishes `_result_batch`), creating a race that can pass even if `event_attempts` is later incremented. In R10 (`tests/review.py:254-259`), `cache_cold_events` asserts `is not None` instead of `>= 1`, and `acknowledge_resync()` + re-enable is never tested (masking [F-19](#f-19-auto_bootstrap_cache-permanent-resync_required-and-mode-switch-lockout)).
+  4. **`tests/benchmarks.py:134-142` B02 contention hazard**: 32 concurrent writers all run `UPDATE demo.item SET v=%s WHERE k = ANY(%s)` on the identical 100 rows without ordering, causing PostgreSQL row-lock contention/deadlocks (`40P01`) that terminate writer threads (`break` on exception at line 210) before measuring target hot-key throughput.
+  5. **Dead/minor SQL & logging artifacts**: `runtime.total_clean_deleted` (`sql/storage.sql:116`, `sql/pg_redis_async--0.0.2--0.2.0.sql:24`) is never written (`stats()` reads ephemeral shmem instead); `_result()` (`sql/sender.sql:132`) omits `created_at` so `lat` is `NULL` and falls into `ack_gt_1s`; `_trim_applied` has an unused `retention_floor` variable (`sql/sender.sql:135`); `_take_batch` duplicates `exclude` and `NOT EXISTS` filters twice (`sql/sender.sql:45-57`); `warn_limited` (`src/worker.rs:84-98`) still shares one 30s throttle across all distinct messages.
+
+### 7.3 Additional Mandatory Regression Tests (`R12`–`R18`)
+
+Add and execute these regressions alongside `R01`–`R11` and `B01`–`B06` before releasing `0.2.0`:
+
+| ID | Targets | Scenario | Pass Criterion |
+| --- | --- | --- | --- |
+| **R12** | F-15 | Start PostgreSQL with `shared_preload_libraries='pg_redis_async'`, empty `databases`, unset `maintenance_database`; run `CREATE DATABASE` | `CREATE DATABASE` succeeds immediately; launcher holds no session on `template1` and does not crash-loop when allowlist contains a not-yet-created DB. |
+| **R13** | F-16 | Upgrade `0.0.1 -> 0.0.2 -> 0.2.0` with retained terminal receipts and `resync_state`, then `pg_dump` and `pg_restore` into a fresh DB | `extconfig` matches fresh `0.2.0` exactly; `terminal_partition_counts` and `resync_state` are empty after restore; `_quota_init()` reports `applied = 0, retired = 0`. |
+| **R14** | F-17 | Hold a >1.5s read transaction on `receipt_terminal` during partition rollover (simulated UTC day boundary) and during expired partition drop | `_result_batch` does not fail with `23514` or `55P03`; midnight boundary inserts land in the matching partition without aborting applied ACKs. |
+| **R15** | F-18 | Add a new target `'c'` while active transactions hold `enqueue('a')`; run `fail_open_resync` loop in one open tx while another session enqueues to healthy `'b'`; trigger `evict_oldest_applied` while holding tx open >1.5s | Zero `40P01` deadlocks, zero cross-target `SHARE ROW EXCLUSIVE` stalls, zero DB-wide over-reservation starving `'b'`, and zero sender `1970651255` `lock_timeout` aborts. |
+| **R16** | F-19, F-20 | Under `auto_bootstrap_cache`: rebuild, pause, `acknowledge_resync()`, re-enable without Redis restart; also switch a target from `strict_persistent` to `auto_bootstrap_cache`; measure `wait_quiescent` / `wait_worker_stopped` wakeup latency | `resync_required` stays `false` across normal reconnects/re-enables and flips `true` only on actual missing-fence bootstrap (`ok == 2`); `wait_quiescent` / `wait_worker_stopped` wake via latch (<50ms) rather than 1,000ms fallback. |
+| **R17** | F-21, F-22 | Test `min_version` against Redis key `"00005"` with incoming `"10"`; compile `hset` with 257 fields; inject `"ERR bloom filter error"` and on-demand `min_pool_size=0` `fenced`/`auth` failure; verify DNS failover after IP change | `min_version` updates `"00005"` -> `"10"`; >512 args rejected locally as `plan_limit_exceeded`; `"bloom"` is not classified as `oom`; `bb8::RunError::User` preserves exact error code; DNS cache invalidates on target error. |
+| **R18** | F-23, F-24 | Trigger generation change while a job is in flight; trigger outer `project_batch` abort; verify `boundaries.py` with explicit `canonical` guard; run B01 with non-serializing RTT emulation | `stats().in_flight` resets to `false`; outer SPI abort does not increment `event_attempts`; `boundaries.py` passes; B01 pipeline incurs ~1 RTT per multi-key batch rather than N serial RTTs. |
+
+
+## 8. Source Remediation Map (Implementation, Not Verification)
+
+Sections 1–7 remain the dated review baselines. This section maps their required
+behavior to the revised source. No build, lint, regression, upgrade, or benchmark
+has been run for this revision. A source mapping is not an acceptance result.
+
+| Findings | Owning implementation | Required regression entry |
+| --- | --- | --- |
+| F-01 | `sender.sql::_take_batch` excludes only older live revisions; replay only the active revision | `007_review_contracts.sql`, real revision delivery in `boundaries.py` |
+| F-02/F-18 | atomic CAS admission with post-reservation limit recheck; short recovery barrier; configuration-time scope initialization; immediate unreserve; target-local 64–1,000-row overflow trimming; statement transition-table accounting | `review.py`, `review_followup.py::quotas`, `008_review_followup.sql` |
+| F-03 | continuous I/O thread, multi-identity pipelining, flat RESP, adaptive cleanup/UTC partitions and cardinality-bounded dirty set | native tests, real batch/dirty cases, B01–B06 |
+| F-04 | SPI outcomes and bounded local delay; credential cache only after committed generation match; outer projection abort does not blame keys | `review.py`, `review_followup.py::runtime`, native I/O panic/shutdown tests |
+| F-05/F-15 | launcher uses a database-free backend/shared-catalog scan and recovery API; per-DB backoff resets only on reload/start | `review_followup.py::launcher_startup`, `topology.py`, allowlist regressions |
+| F-06/F-22 | token-boundary error matching, deterministic event allowlist, infrastructure defaults, User pool error preservation; resolver invalidation and length-tagged credential digest; reject mTLS with plain TCP | native delivery tests, `review.py`, pool/DNS tests in `review_followup.py` |
+| F-07 | dedicated Tokio thread, cached TLS/capabilities/DNS, no checkout fence RTT, fence-only pause connection; Peer owns cancel-on-drop task handles | native I/O tests, hostname/min=4/RTT pool regressions |
+| F-08/F-16 | preserved safe seals, offline no-writer stop, queued/dead additive upgrade, exact config-only dump set in both install paths | pgTAP, `upgrade.py/sql`, upgraded-database dump/restore |
+| F-09 | READ ONLY projection batch, timeout RAII, pinned search_path and structured error codes; explicit canonical guard | `review.py`, `boundaries.py` |
+| F-10/F-19 | strict/best-effort/disabled checks, persistent/cache modes, bootstrap witness surviving reply loss, durable deduplicated resync, sealed legacy-token transition, 0400/symlink/password-only/mTLS materials | managed-cache, negative client-certificate and `cache_and_waits` tests |
+| F-11 | graceful work-aware drain; dirty hint re-probed before yield; idle probes cannot evict a busy worker when no dirty DB is waiting | six-DB/two-sender and one-slot topology regressions |
+| F-12 | explicit actor/privacy modes, role-name policies, configurable sender/read grants, sanitized monitoring and secret wiping | permissions/identities/pgTAP |
+| F-13 | plan vocabulary, version guard, configurable limits and live/cumulative metrics; local outcomes aggregate into one ACK transaction and one runtime update | compiler/real-wire/monitoring cases |
+| F-14 | current contract, bilingual README, testcase-only acceptance document and generated additive SQL synchronized | review required on every future API/schema change |
+| F-17 | one terminal timestamp; standalone/ATTACH preparation; independent NOWAIT partition maintenance; no ACK parent ACCESS EXCLUSIVE DDL | `review_followup.py::partitions`, `008_review_followup.sql` |
+| F-20 | seal/db-seal track commit changes; sender releases advisory ownership then signals waiters on exit | `review_followup.py::cache_and_waits` |
+| F-21 | normalize both decimal values; Rust/Lua 512-argument cap; absolute SET + PEXPIREAT; explicit keep/persist and sub-path TTL preservation | native compiler cases, real wire cases and Redis 6.0 B fixture |
+| F-23 | upgrade projector preflight; clear stale in-flight flags; transient outer SPI abort; batch local ACKs; accurate drain hint; DB/extension shared-slot reclamation; async result backpressure with close-before-join | upgrade, runtime/resource-lifetime and native I/O tests |
+| F-24 | explicit canonical test, full-duplex propagation emulator, committed-error assertions, cold-event/re-enable assertions, sharded hot-key load, meaningful timing buckets and warning throttles per diagnostic | `boundaries.py`, `proxy.py`, `review*.py`, `benchmarks.py` |
+
+Partition removal uses a separate, opportunistic NOWAIT maintenance transaction.
+It is deliberately outside `_result_batch` and row `_clean`: a reader delays
+whole-partition removal while bounded row cleanup and ACKs continue. This is the
+SPI-compatible maintenance choice instead of requiring top-level transaction
+control for concurrent detach; continuous readers can defer whole-partition DROP.
+
+B01–B06 drivers record workload, architecture/execution mode, full-duplex delay,
+latency, PostgreSQL/Redis CPU, WAL, storage/cleanup samples and baseline context.
+B06 registers the requested fan-in before resuming delivery, and can compare
+latch waits with exact-receipt 10ms polling on an independent unextended-postmaster
+baseline. Live DNS resolvers stay single-flight per runtime slot across target
+replacement, and SIGHUP reloads referenced credential material. A short run cannot
+qualify the 1h/24h equilibrium cases or the native/emulated Linux matrix. DNS
+failover needs the private Linux `libnss-wrapper` fixture; absence is reported as
+unexecuted. The acceptance document remains the release gate, with no automatic
+performance-pass inference.

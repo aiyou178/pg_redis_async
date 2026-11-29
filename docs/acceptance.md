@@ -16,10 +16,13 @@
 
 ```sh
 # 纯 SQL 契约：pgTAP + Perl prove，不启动 Redis
+cargo test --no-default-features --features pg18 --test native
 uv run --script tests/integration.py --package target/package --sql-only
 
 # 双 Redis、并发连接与进程故障
 uv run --script tests/integration.py --package target/deb-payload --redis-image redis:8.12.0-alpine
+# Redis 6.0 B：验证非 PXAT 的绝对过期、基础命令和 Lua 包裹错误
+uv run --script tests/integration.py --package target/deb-payload --redis-image redis:8.12.0-alpine --redis-image-b redis:6.0.20-alpine
 
 # 私有集群离线替换旧库，再执行 SQL 升级
 uv run --script tests/integration.py --package target/deb-payload --redis-image redis:8.12.0-alpine --upgrade-from target/previous-payload
@@ -90,6 +93,8 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | --- | --- | --- |
 | 注册、权限、事务/savepoint、精确回执、容量、控制 token、池配置与 retention | [tests/tap](../tests/tap) | 用 pgTAP 断言 SQL 契约；不能代替真实投递 |
 | 双目标投递、乱序提交、断网/回复丢失、恢复 | [integration.py](../tests/integration.py)、[proxy.py](../tests/proxy.py) | 真实 Redis；读取两端结果 |
+| review 后续的 launcher/分区/原子配额/缓存见证/DNS/进程资源生命周期 | [review_followup.py](../tests/review_followup.py) | R12–R18；Linux DNS 使用私有 libnss-wrapper 环境，不修改宿主 DNS |
+| 编译器、Redis 错误分类、I/O panic/饱和退出 | [native.rs](../tests/native.rs) | 独立 Rust 测试二进制加载实际网络/编译器源文件，不调用 PG API |
 | 身份、RLS、版本与服务替换 | [boundaries.py](../tests/boundaries.py)、[identities.py](../tests/identities.py) | 真实 sender 身份及独立连接 |
 | 连接池与空闲维护 | [pooling.py](../tests/pooling.py) | 用真实连接 ID 观察复用、缩容、回收、补连和上限 |
 | 配额并发、崩溃、逻辑恢复、主备 | [cases.py](../tests/cases.py)、[topology.py](../tests/topology.py) | 进程级故障与旧主隔离；无生产连接 |
@@ -98,7 +103,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 
 执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A33 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
 
-## 设计评审回归用例 R01–R11
+## 设计评审回归用例 R01–R18
 
 以下要求对应 [design-review-spec.md](design-review-spec.md)，不是通过记录。SQL 状态机优先放入 pgTAP，网络/并发/主备必须用真实服务。测试程序中的单个场景不能替代同一行其他故障分支。
 
@@ -108,13 +113,20 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | R02 | 64 个 backend 入队并持有事务 300 ms，同时投递早先积压；部分回滚 | 无错误的 53000、无 ACK lock timeout/死锁，提交/回滚后计数准确 | review.py 的 64 方 barrier；再测 100/1,000 writers 容量配置 |
 | R03 | A/B replay、finish、clean、configure_limits 并行 | 无 AB-BA；共享容量、状态与 logged 表一致 | review.py 多连接；额外覆盖 retire/config 同批并发 |
 | R04 | ACK/net/secret SPI 更新注入 abort、锁超时；网络 task panic、坏 metadata | 未确认不假 ACK、50–250 ms 本地退避、凭据 cache 只在提交后更新、稳定错误与 SPI abort 指标 | review.py ACK/net/secret trigger 和坏 metadata 注入；io.rs 含 JoinError/self-pipe 用例，须分别执行 |
-| R05 | 物理 standby 含 allowlist；有效库加 >63 字节/超额兄弟条目；SIGHUP/start | standby 无 sender fork storm；有效库继续；资格退避有界且可重置 | topology.py / review.py；不同维护库存在性/权限故障需单独配置 |
-| R06 | 原生与 Lua ERR 包裹 OOM/READONLY/NOPERM、maxclients/CROSSSLOT/未知代理错误，包括 fence GET ACL | 目标退避，健康票不增长 event_attempts、不变 dead；ACL 与 fenced 区分 | delivery.rs 单元场景、review.py RESP/真实 Redis OOM/replica/ACL 故障；Redis 各版本仍逐项要求 |
+| R05 | 物理 standby 含 allowlist；有效库加 >63 字节/超额兄弟条目；SIGHUP/start | standby 无 sender fork storm；有效库继续；资格退避有界且可重置 | topology.py / review.py；无维护库依赖；另测缺失/模板/不可连接条目 |
+| R06 | 原生与 Lua ERR 包裹 OOM/READONLY/NOPERM、maxclients/CROSSSLOT/未知代理错误，包括 fence GET ACL | 目标退避，待 `_result_batch` 或重试状态落地后再断言健康票不增长 `event_attempts`、不变 dead；ACL 与 fenced 区分 | delivery.rs 单元场景、review.py RESP/真实 Redis OOM/replica/ACL 故障（避免在代理仅写出错误帧后立即抢跑断言）；Redis 各版本仍逐项要求 |
 | R07 | hostname、min=4、20 ms RTT，停止新入队等待补连；重复投递 | 四个闲连接持续驱动；无 dns_pending；热连接单身份只有 EVALSHA，无 checkout EVAL/重复 COMMAND | review.py / pooling.py；pipeline 的包级 RTT 另测，不由命令计数推断 |
 | R08 | 已 quiescent 后调池/凭据/安全；先移 allowlist 再离线 stop；带 queued/dead 升级 | 已安全 seal 保持；无未隔离 writer 时无需 worker 也可 seal；升级不要求清空工作 | 007_review_contracts.sql、upgrade.py/sql；实际曾写入会话仍需网络 barrier |
 | R09 | STABLE 调 VOLATILE 写 helper；缺函数/摘要/权限/异常/超时/NULL/超大/非法计划 | READ ONLY 阻写、各稳定诊断码正确、timeout 不泄漏、配置错另计 config_errors | review.py 的真实诊断场景、007 SQL、plan.rs；所有诊断分支分别断言 |
-| R10 | CONFIG ACL 禁止、0400 symlink、password-only AUTH、mTLS；显式 allkeys/cache mode；丢 bootstrap 回复 | 配置模式生效、无降级；严格模式仍失败关闭；cache 模式持久 resync_required、弱保证可见 | review.py managed_cache / mutual_tls；过期/错误客户端证书和 bootstrap 丢回复仍须分别覆盖 |
+| R10 | CONFIG ACL 禁止、0400 symlink、password-only AUTH、mTLS；显式 allkeys/cache mode；丢 bootstrap 回复 | 配置模式生效、无降级；严格模式仍失败关闭；cache 模式断言 `cache_cold_events >= 1` 与持久 `resync_required`、弱保证可见 | review.py managed_cache / mutual_tls；review.py 覆盖缺失/过期/不受信客户端证书；review_followup.py 覆盖 bootstrap 丢回复见证与确认后恢复 |
 | R11 | 六个业务库、max_workers=2；先一忙五闲，再三忙 | 无固定 5 秒 SIGTERM；待派发库公平获得服务；已派发 batch 平滑结束；闲库周期探测 | review.py many_databases + topology.py；长 batch drain/slot 完全耗尽另测 |
+| R12 | 空 `databases`、未设 `maintenance_database` 启动 `shared_preload_libraries='pg_redis_async'` 后执行 `CREATE DATABASE`；另测 allowlist 含尚未创建库 | `CREATE DATABASE` 立即成功；launcher 不占用 `template1`，对不存在库不发生崩溃循环（对应 F-15） | review_followup.py::launcher_startup，经 integration.py 的初始空 allowlist 路径执行 |
+| R13 | 含终态回执与 `resync_state` 的库执行 `0.0.1 -> 0.0.2 -> 0.2.0` 离线升级，再 `pg_dump`/`pg_restore` 到新库 | 升级后 `extconfig` 与全新 `0.2.0` 一致；恢复后 `terminal_partition_counts` 与 `resync_state` 为空，`_quota_init()` 统计 `applied=0, retired=0`（对应 F-16） | upgrade.py / upgrade.sql；真实 upgraded DB 的 pg_dump/pg_restore 和 fresh extconfig 集合断言 |
+| R14 | 在模拟 UTC 跨日切换及过期分区清理期间，对 `receipt_terminal` 持有 >1.5s 读事务 | `_result_batch` 不报 `23514` 或 `55P03`；跨零点插入落入正确分区，不中止已应用 ACK（对应 F-17） | 008_review_followup.sql 与 review_followup.py::partitions，跨日参数时间和 >1.5s 读事务；NOWAIT 忙则推迟整区 DDL |
+| R15 | 活跃事务持有 `enqueue('a')` 时新增目标 `'c'`；单事务循环触发 `fail_open_resync` 同时另一会话入队健康 `'b'`；持事务 >1.5s 触发 `evict_oldest_applied` | 零 `40P01` 死锁、零跨目标 `SHARE ROW EXCLUSIVE` 停顿、零库级配额虚占饿死 `'b'`、零 sender `1970651255` `lock_timeout` 中止（对应 F-18） | review_followup.py::quotas：新 scope、开放失败预留事务与目标局部淘汰，健康目标继续确认 |
+| R16 | `auto_bootstrap_cache` 下重建、暂停、`acknowledge_resync()` 后不重启 Redis 重新启用；`strict_persistent` 切 `auto_bootstrap_cache`；测 `wait_quiescent`/`wait_worker_stopped` 唤醒耗时 | 普通重连/重启投递后 `resync_required` 保持 `false`，仅真正缺 fence bootstrap（`ok==2`）置 `true`；模式切换有明确行为；seal/退出通过 latch 唤醒（<50 ms，对应 F-19、F-20） | review.py managed_cache 与 review_followup.py::cache_and_waits，含实际 seal/stop waiter 注册与计时 |
+| R17 | `min_version` 对 Redis `"00005"` 写入 `"10"`；编译 257 字段 `hset`；`json_set` 子路径 TTL 与 Redis 6.0 `Expiry::Absolute`；注入 `"ERR bloom filter error"` 与 `min_pool_size=0` 按需 `fenced`/`auth` 失败；DNS IP 切换 | `"00005"` 正常更新为 `"10"`；>512 参数本地报 `plan_limit_exceeded`；`"bloom"` 不误判 `oom`；`bb8::RunError::User` 保留真实错误码；目标失败立即失效 DNS 缓存（对应 F-21、F-22） | native.rs 的实际 plan/delivery 单元场景与 review_followup.py wire_plans/on_demand_pool/dns_failover |
+| R18 | 在途 batch 期间触发目标 generation 变更；注入 `project_batch` 外层 SPI abort；启用显式 `canonical` guard 运行 `boundaries.py`；验证 B01 非串行化 RTT 代理 | `stats().in_flight` 复位 `false`；外层 SPI abort 仅短暂退避不增 `event_attempts`；`boundaries.py` 通过；B01 多键 pipeline 约 1 RTT/batch 而非 N 倍串行 RTT（对应 F-23、F-24） | boundaries.py、review_followup.py runtime/resource_lifetime/pipeline_delay、native I/O 饱和退出与 benchmarks.py |
 
 ## 性能测量 B01–B06
 
@@ -126,15 +138,15 @@ uv run --script tests/integration.py --package target/package \
   --benchmark-writers 32 --benchmark-output /tmp/pgra-b01.json
 ```
 
-输出只写任务产物，记录实际 SHA/PG/Redis/硬件、负载/RTT/持续时间、提交样本与容量峰值，不能把目标值写作实测值。基准 driver 提供无扩展业务库基线、负载、确认延迟样本、容量峰值、WAL、库大小和采样 CPU；不同 writers/RTT、1h/24h、黑洞/慢投影和长短事务可用参数选择。仍需按下述要求完整运行并结合流量/OS 观察，才能宣称某项通过。
+输出只写任务产物，长时间运行的延迟使用至多 65,536 项均匀 reservoir，记录总观察数/采样数；吞吐窗口与结束后提交分开。记录实际 SHA/PG/Redis/硬件、负载/RTT/持续时间、提交样本与容量峰值，不能把目标值写作实测值。基准 driver 另启 shared_preload_libraries 为空的独立一次性 postmaster，提供无扩展基线、负载、确认延迟样本、容量峰值、WAL、库大小和采样 CPU；不同 writers/RTT、1h/24h、黑洞/慢投影和长短事务可用参数选择。仍需按下述要求完整运行并结合流量/OS 观察，才能宣称某项通过。
 
 | ID | 负载 | 必须观察 / 目标 |
 | --- | --- | --- |
-| B01 | 独立键、1–32 writers、0.5 ms 与 10 ms RTT，对比无扩展 PG | sustained applied keys/s、commit-to-ack p50/p95/p99、CPU、RTT/batch；0.5 ms 下目标 ≥2,000 keys/s，目标不是能力承诺 |
-| B02 | 10k updates/s、100 hot keys、断网 30 秒后恢复 | dirty_set 基数≤100、零 53000、drain 时间；driver 以 10k/s 为目标节流，未达到实际速率时不能声称完成该分支 |
+| B01 | 独立键、1–32 writers、0.5 ms 与 10 ms RTT，对比无扩展 PG | sustained applied keys/s、commit-to-ack p50/p95/p99、CPU、RTT/batch；RTT 注入代理必须保持全双工 pipeline，禁止逐条命令串行 sleep 放大延迟（见 F-24）；0.5 ms 下目标 ≥2,000 keys/s，目标不是能力承诺 |
+| B02 | 10k updates/s、100 hot keys、断网 30 秒后恢复 | dirty_set 基数≤100、零 53000、drain 时间；并发 writer 须按确定键序或分片更新避免业务表行锁 `40P01` 提前中止压测线程（见 F-24）；driver 以 10k/s 为目标节流，未达到实际速率时不能声称完成该分支 |
 | B03 | 500 tickets/s、applied retention 1h 与 24h、配置足够容量 | 至少覆盖完整窗口达到 equilibrium，清理吞吐≥2倍入队，磁盘/WAL/autovacuum 有界；短跑不能证明 retention 稳态 |
 | B04 | 100 writers，短事务与 500 ms 事务 | 零错误容量拒绝/死锁/ACK timeout；额外 enqueue p99 <1 ms 目标，分别测基线与扩展 |
 | B05 | A 1 ms 健康，B 黑洞与 B 100 ms 投影分别测试 | A p99 commit-to-ack 退化在预先声明预算内；网络线程持续前进；不以 A 只提交无 ACK 证明隔离 |
 | B06 | 64 waiters、200 tx/s | latch 带来的确认后 wake 额外延迟目标<5 ms，PG CPU 相对轮询下降；不能用入队时间代替真实提交时间 |
 
-基准维度参数：`--benchmark-rtt-ms`（B 代理双向应用延迟）、`--benchmark-writers`、`--benchmark-retention-hours 1|24`、`--benchmark-isolation blackhole|slow_projection`、`--benchmark-hold-ms 0|500`。默认执行无扩展业务库基线，可用 `--benchmark-no-baseline` 显式跳过并在报告保留缺失标记。B06 分别记录客户端提交返回至确认、PG terminal_at 至 waiter 返回，两者均有采样与时钟/传输边界，不是内核精确提交时间。
+基准维度参数：`--benchmark-rtt-ms`（B 代理双向应用延迟）、`--benchmark-writers`、`--benchmark-retention-hours 1|24`、`--benchmark-isolation blackhole|slow_projection`、`--benchmark-hold-ms 0|500`、`--benchmark-healthy-rtt-ms`（TLS 健康目标的全双工字节延迟）、`--benchmark-execution-mode native|emulated|unspecified`、`--benchmark-wait-mode latch|poll|compare`（B06 默认同时测 latch/10ms 轮询）。默认执行无扩展业务库基线，可用 `--benchmark-no-baseline` 显式跳过并在报告保留缺失标记。B06 先暂停目标并注册全部 64 个 waiter，再恢复投递；记录实际最大 waiter 数和查询数量，分别记录客户端提交返回至确认、PG terminal_at 至 waiter 返回，两者均有采样与时钟/传输边界，不是内核精确提交时间。

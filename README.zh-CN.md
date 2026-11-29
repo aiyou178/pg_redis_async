@@ -67,7 +67,7 @@ sudo dpkg -i postgresql-18-pg-redis-async_<version>_amd64.deb
 在现有 `shared_preload_libraries` 中加入 `pg_redis_async`，保留其他条目并重启 PG。集群管理员创建受限角色，再在**当前业务数据库**安装：
 
 ```sql
-CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
+CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 SELECT current_database();
 CREATE EXTENSION pg_redis_async;
 ```
@@ -90,7 +90,7 @@ appdb
 
 业务 DML 与 enqueue/mark-dirty 在**同一个数据库、同一事务**中跨 schema 执行，一起提交或回滚，savepoint 也一致。sender 连接 `appdb` 读取工作和消费者投影。消费者通过 SQL API 操作，直接修改 outbox 会绕过授权和记账。不同 PG 数据库各自维护队列、回执和 worker。
 
-`pg_redis_async.databases` 显式列出可启动投递的业务库。`pg_redis_async.maintenance_database` 只用于 launcher 发现：未设置时选 allowlist 的首个有效库名，空列表时使用 `template1`；需要时在启动前指定现有可连接数据库。工作不会被搬到维护库。无效/超额条目逐个告警跳过，不清空有效条目。备库恢复期间不启动 sender；资格失败按 1–60 秒退避。
+`pg_redis_async.databases` 显式列出允许投递的业务库。launcher 不连接任何数据库，直接扫描共享 `pg_database`，不占用模板库或维护库连接。逐条跳过缺失、模板、不可连接、非法或超额条目；recovery 不启动 sender。资格失败退避 1–60 秒，仅配置 reload/显式 start 重置，普通业务提交和 ACK 不会重置。
 
 ## 配置目标
 
@@ -136,7 +136,7 @@ SELECT fence_key FROM redis_async.stats('cache');
 | `eviction_check: "disabled"` | 跳过 CONFIG，操作者负责 fence 持久性 |
 | `fence_mode: "auto_bootstrap_cache"` | 显式允许在 fence 缺失时用持久的时间戳/UUID/epoch token 初始化，可用于临时或 allkeys 缓存 |
 
-缓存模式在**整个键空间丢失后对迟到写入的保证较弱**，也无法证明所有旧缓存已重建。此模式每次重连均保守地持久标记 `resync_required`，观察到 bootstrap 还记录冷缓存指标。消费者应重建/核对完整投影空间，暂停并确认 quiescent，再调用 `acknowledge_resync(target)`；它只确认处理完成，不代替重建。切换 fence 模式或重设不兼容 token 前，必须暂停并隔离 writer。
+缓存模式在**整个键空间丢失后对迟到写入的保证较弱**，也无法证明所有旧缓存已重建。曾有 writer/已应用工作的目标实际发生缺 fence bootstrap 时才持久标记 `resync_required`，普通重连不置位。`<fence>:cold` 见证可在安装回复丢失后恢复同一事件；确认处理后保留见证，重新启用不重复告警。池内冷事件计数与持久总数分开。消费者应重建/核对完整投影空间，暂停并确认 quiescent，再调用 `acknowledge_resync(target)`；它只确认处理完成，不代替重建。切换 fence 模式或重设不兼容 token 前，必须暂停、确认封印并隔离 writer。strict -> cache 可接续已封印的旧十进制 token；cache -> strict 需显式持久 reseed。
 
 Redis ACL 随模式和计划变化：按需 AUTH/SELECT、EVAL/EVALSHA/SCRIPT LOAD、fence GET/SET/PTTL、能力检查及展开后的业务命令都要在目标验证。扩展不会自动换服务器或 Redis DB。
 
@@ -221,15 +221,15 @@ applied 表示 PG 已确认某次 fenced Redis 操作成功，或投影明确返
 | zadd | key、成员到有限 score 的 members 对象 |
 | script | 已注册 name、version、keys、args |
 
-expiry 为 `{"kind":"none"}`、`{"kind":"relative","ms":...}` 或 `{"kind":"absolute","unix_ms":...}`。SET 使用 PX/PXAT 单命令；JSON 操作另设 TTL。相对 TTL 在重试时重新计算。可选计划级 `min_version: {"key":"demo:version:42","value":"123"}` 原子比较非负十进制版本串，旧计划跳过；版本键也校验前缀并参与并发物理键隔离。消费者应独占版本键，并使版本真实反映源状态的新旧。
+expiry 为 `{"kind":"none"}`、`{"kind":"relative","ms":...}` 或 `{"kind":"absolute","unix_ms":...}`。相对 SET 使用 PX，绝对过期使用同一 Lua 组内的 SET + PEXPIREAT，避免隐含 Redis 6.2 PXAT 门槛。另支持 `{"kind":"keep"}` 保留 TTL（SET KEEPTTL 需服务器支持）与 `{"kind":"persist"}` 显式移除 TTL。JSON 子路径更新的 none/keep 保留外层键 TTL；根 JSON 的 none 移除 TTL。相对 TTL 在重试时重新计算。可选计划级 `min_version: {"key":"demo:version:42","value":"123"}` 规范化新旧两侧的前导零后原子比较非负十进制版本串，旧计划跳过；版本键也校验前缀并参与并发物理键隔离。消费者应独占版本键，并使版本真实反映源状态的新旧。
 
 脚本只允许受限模板，不运行任意 Lua：SET、DEL、UNLINK、PERSIST、PEXPIREAT、PEXPIRE、HSET、HDEL，KEYS/ARGV 下标 1–99，最多 64 行。用 `register_script` 注册，在投影中放行 name@version。编译结果使用扁平 RESP 参数和去重 KEYS。pipeline 减少 RTT，各身份仍是独立的 Lua 原子组；**原子执行不等于出错回滚**，部分写入必须能由幂等重试修复。
 
-默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 调度预算，余下身份延后。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
+默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、每命令 512 参数、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 调度预算，余下身份延后。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
 
 ## 容量、retention 与运维
 
-共享原子计数器负责预留容量，首次使用作用域或重启后，先在初始化屏障内从活跃行和事务性终态计数重建。普通写入不持有 budget 行锁到 COMMIT；事务/savepoint 回滚归还预留，删除/ACK 释放的容量提交后才供其他事务复用。少量限额配置变更与准入串行。默认每目标 65,536、全库 262,144 活跃行，每行估算字节预算 1,536，终态预留数为活跃限额的四倍。逐票模式按写入率×保留期规划容量；dirty 模式没有逐次终态增长。
+共享原子计数器负责预留容量，首次使用作用域或重启后，在短暂初始化屏障内从已提交活跃行和事务性终态计数重建，函数返回前释放屏障；新目标配置时初始化，不把队列表写锁持有到业务提交。固定快照事务首次使用前需在 READ COMMITTED 初始化。普通写入不持有 budget 行锁到 COMMIT；事务/savepoint 回滚归还预留，删除/ACK 释放的容量提交后才供其他事务复用。限额降低与 CAS 准入双向复核；配置行仅串行管理员，不阻塞普通入队表锁。目标预留失败立即撤销库级预留。默认每目标 65,536、全库 262,144 活跃行，每行估算字节预算 1,536，终态预留数为活跃限额的四倍。逐票模式按写入率×保留期规划容量；dirty 模式没有逐次终态增长。
 
 ```sql
 SELECT redis_async.configure_limits(
@@ -239,15 +239,15 @@ SELECT redis_async.set_retention('2 hours','7 days');
 SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 可清理已超过最短保留下限的成功证明；fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
+target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 按目标有界清理 64–1,000 条已过最短保留的成功证明，并在容量高水位时主动后台清理；fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
 
-applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；完整过期分区利用事务性日计数直接 DROP，无需扫描整区。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
+applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP，无需扫描整区；读写忙时推迟 DDL，行级有界清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
 
 - 暂停：set_enabled(target,false) 或 set_database_delivery(false)，提交后 wait_quiescent(token)。旧 writer 不可联系时可能无法完成屏障；已安全暂停的目标在调整池/凭据后仍保持 sealed。没有未隔离 writer 时，离线 stop 可在 SQL 内封印，无需运行 worker。
 - 停启：request_worker_stop / wait_worker_stopped，然后按需移出 allowlist；显式 request_worker_start 才恢复 stopped 投递。超额库调度为实际 dirty/探测工作平滑排空并轮转，不每 5 秒强杀。
 - 修复：stats、dead_letter、管理员专用 dead_letter_detail / dirty_dead_letter 提供诊断。修复后 replay_dead_letter；明确放弃用 retire_receipts(tickets,reason) 或 retire_dirty(target,reason)，必须先确认暂停。retire_target 要求没有未完成工作。
-- 观测：stats(target).limits 包含池配置、采样的实时连接数、投影/Redis 延迟、累计 applied/coalesced/batches/reconnects/clean/config_errors，以及互斥的入队到 ACK 延迟桶；不是精确提交时间延迟。database_stats 提供 worker 时间、SPI abort、容量和 retention。cleanup/SPI abort 计数针对当前 postmaster 生命周期，其他持久累计计数跨重启。quota.ready 标识是否已重建，usage 包括开放事务的容量预留。池指标约每秒采样；冷缓存/淘汰警告计数针对当前池。pg_monitor 只有脱敏聚合，不暴露集群 allowlist、凭据或原始逻辑键。
-- 恢复升级：逻辑 dump 只携带配置，不携带队列、dirty、回执、runtime、身份或启用意图；恢复后显式回填并启用。SQL 用 ABI 判断兼容性。增量 UPDATE 可在暂停、封印、停止/移除 sender 并取得独占所有权后保留 pending/dead 工作；替换已加载动态库仍需停止 PG。DROP 要求工作清空且 sender 已封印停止。提升前隔离旧主。
+- 观测：stats(target).limits 包含池配置、采样的实时连接数、投影/Redis 延迟、累计 applied/coalesced/batches/reconnects/clean/config_errors，以及互斥的入队到 ACK 延迟桶；不是精确提交时间延迟。database_stats 提供 worker 时间、SPI abort、容量和 retention。cleanup/SPI abort 计数针对当前 postmaster 生命周期，其他持久累计计数跨重启。quota.ready 标识是否已重建，usage 包括开放事务的容量预留。池指标约每秒采样；池内冷缓存/淘汰警告针对当前池，另有持久冷事件总数；普通重连不置 resync_required。曾写入目标实际缺 fence bootstrap，或 fail-open 溢出时才请求重建。bootstrap 见证可在丢回复后恢复，acknowledge_resync 保留已确认见证，重新启用不重复告警。pg_monitor 只有脱敏聚合，不暴露集群 allowlist、凭据或原始逻辑键。
+- 恢复升级：逻辑 dump 只携带配置，不携带队列、dirty、回执、runtime、身份或启用意图；恢复后显式回填并启用。SQL 用 ABI 判断兼容性。升级前检查全部注册投影的固定 search_path；未固定时明确拒绝，并提示 ALTER FUNCTION ... SET search_path。增量 UPDATE 可在暂停、封印、停止/移除 sender 并取得独占所有权后保留 pending/dead 工作；替换已加载动态库仍需停止 PG。DROP 要求工作清空且 sender 已封印停止。提升前隔离旧主。
 
 ## 开发
 
@@ -255,12 +255,13 @@ applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
 cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
+cargo test --no-default-features --features pg18 --test native
 uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
 uv run --script tests/integration.py --package target/package --benchmark-case B01 --benchmark-seconds 60 --benchmark-output /tmp/pgra-b01.json
 ```
 
-pg15–pg19 只选择一个 Cargo feature。harness 复制 PG 到私有安装，以 prove/psql 运行 pgTAP，再启动两个真实独立的一次性 Redis 和故障代理；不接受外部连接串。Docker、OpenSSL、Perl、pgTAP、uv 只是测试依赖，pgTAP 不是运行依赖。--upgrade-from 增加离线旧包升级场景。[验收要求](docs/acceptance.md)和[设计评审](docs/design-review-spec.md)保存用例与测量目标，不是已通过记录；本次评审实现仍待执行矩阵。
+pg15–pg19 只选择一个 Cargo feature。harness 复制 PG 到私有安装，以 prove/psql 运行 pgTAP，再启动两个真实独立的一次性 Redis 和故障代理；不接受外部连接串。Docker、OpenSSL、Perl、pgTAP、uv 只是测试依赖，pgTAP 不是运行依赖。Linux DNS 切换用 libnss-wrapper，仅影响一次性 PG 的进程环境；--redis-image-b 可选择不同的 B 服务器版本。--upgrade-from 增加离线旧包升级场景。[验收要求](docs/acceptance.md)和[设计评审](docs/design-review-spec.md)保存用例与测量目标，不是已通过记录；本次评审实现仍待执行矩阵。
 
 [Actions](.github/workflows/ci.yml) 定义十个 PG/架构组合的构建测试。package.sh 生成 DEB、归档、manifest 与校验和；tag 发布使用同一包布局并要求版本与 Cargo 一致。不跨 PG major/CPU 架构复用动态库。Homebrew LLVM 构建可能需要 CLANG_NO_DEFAULT_CONFIG、SDKROOT、LIBCLANG_PATH。
 

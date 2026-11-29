@@ -61,6 +61,57 @@ pub struct Target {
     pub batch_keys: usize,
     pub noop_verify_fence: bool,
 }
+impl Target {
+    pub fn valid(&self) -> bool {
+        let name = self.name.as_bytes();
+        !name.is_empty()
+            && name.len() <= 48
+            && name[0].is_ascii_lowercase()
+            && name
+                .iter()
+                .all(|v| v.is_ascii_lowercase() || v.is_ascii_digit() || *v == b'_')
+            && !self.host.is_empty()
+            && self.host.len() <= 253
+            && self.port > 0
+            && self.db >= 0
+            && matches!(self.tls.as_str(), "verify_full" | "disabled")
+            && !self.server.is_empty()
+            && (self.tls != "disabled" || self.ca.is_none())
+            && self.slot < 16
+            && self.generation > 0
+            && (0..=self.generation).contains(&self.sealed)
+            && self.epoch >= 0
+            && self.fence.starts_with("__pg_redis_async:")
+            && self.fence.len() <= 128
+            && self.fence.ends_with(&format!(":{}", self.name))
+            && self.token_prefix.len() == 57
+            && self.token_prefix.as_bytes()[..20]
+                .iter()
+                .all(u8::is_ascii_digit)
+            && self.token_prefix.as_bytes()[20] == b':'
+            && self.token_prefix.as_bytes()[21..]
+                .iter()
+                .all(|v| v.is_ascii_hexdigit() || *v == b'-')
+            && (1..=32).contains(&self.max_pool_size)
+            && self.min_pool_size <= self.max_pool_size
+            && (1..=self.max_pool_size as usize).contains(&self.max_inflight_batches)
+            && matches!(
+                self.eviction_check.as_str(),
+                "strict" | "best_effort" | "disabled"
+            )
+            && matches!(
+                self.fence_mode.as_str(),
+                "strict_persistent" | "auto_bootstrap_cache"
+            )
+            && (50..=60000).contains(&self.connect_timeout_ms)
+            && (50..=60000).contains(&self.command_timeout_ms)
+            && (1..=5000).contains(&self.projection_timeout_ms)
+            && (1..=1000).contains(&self.max_event_attempts)
+            && (1..=1024).contains(&self.batch_rows)
+            && (1..=128).contains(&self.batch_keys)
+            && self.batch_keys <= self.batch_rows
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -137,6 +188,9 @@ fn file(path: Option<&str>) -> Result<File, ()> {
     serde_json::from_slice(&v.0).map_err(|_| ())
 }
 pub fn material(t: &Target, path: Option<&str>) -> Result<(Material, String), ()> {
+    if !matches!(t.tls.as_str(), "verify_full" | "disabled") {
+        return Err(());
+    }
     let f = if t.cred.is_some() || t.ca.is_some() {
         Some(file(path)?)
     } else {
@@ -156,6 +210,7 @@ pub fn material(t: &Target, path: Option<&str>) -> Result<(Material, String), ()
         (a.password.is_empty() && a.client_certificate.is_none())
             || a.username.as_ref().is_some_and(String::is_empty)
             || a.client_certificate.is_some() != a.client_key.is_some()
+            || (t.tls == "disabled" && a.client_certificate.is_some())
     }) {
         return Err(());
     }
@@ -164,14 +219,18 @@ pub fn material(t: &Target, path: Option<&str>) -> Result<(Material, String), ()
             .map(|k| f.as_ref().and_then(|f| f.cas.get(k)).cloned().ok_or(()))
             .transpose()?;
     let mut digest = Sha256::new();
-    if let Some(a) = &auth {
-        digest.update(a.username.as_deref().unwrap_or(""));
-        digest.update([0]);
-        digest.update(&a.password);
-        digest.update(a.client_certificate.as_deref().unwrap_or(""));
-        digest.update(a.client_key.as_deref().unwrap_or(""));
+    for value in [
+        auth.as_ref().and_then(|a| a.username.as_deref()),
+        auth.as_ref().map(|a| a.password.as_str()),
+        auth.as_ref().and_then(|a| a.client_certificate.as_deref()),
+        auth.as_ref().and_then(|a| a.client_key.as_deref()),
+        pem.as_deref(),
+    ] {
+        digest.update([value.is_some() as u8]);
+        let bytes = value.unwrap_or("").as_bytes();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
     }
-    digest.update(pem.as_deref().unwrap_or(""));
     let tls = if t.tls == "verify_full" {
         let mut roots = RootCertStore::empty();
         if let Some(p) = pem {
@@ -237,8 +296,16 @@ pub fn classify(e: &redis::RedisError) -> Failure {
         ("MASTERDOWN", "masterdown"),
         ("MAX NUMBER OF CLIENTS", "maxclients"),
         ("CROSSSLOT", "crossslot"),
+        ("BUSY", "busy"),
+        ("NOSCRIPT", "noscript"),
+        ("CLUSTERDOWN", "clusterdown"),
+        ("MOVED", "moved"),
+        ("ASK", "ask"),
+        ("TRYAGAIN", "tryagain"),
+        ("EXECABORT", "execabort"),
+        ("PGRA_FENCE_MODE", "fence_mode_mismatch"),
     ] {
-        if text.contains(needle) {
+        if error_token(&text, needle) {
             return Failure::Target(code);
         }
     }
@@ -250,43 +317,83 @@ pub fn classify(e: &redis::RedisError) -> Failure {
         Failure::Event("plan_schema_invalid")
     } else if text.contains("SYNTAX ERROR") || text.contains("WRONG NUMBER OF ARGUMENTS") {
         Failure::Event("redis_arguments")
+    } else if text.contains("UNKNOWN COMMAND") {
+        Failure::Event("missing_capability")
+    } else if text.contains("VALUE IS NOT AN INTEGER") || text.contains("NOT A VALID FLOAT") {
+        Failure::Event("redis_arguments")
+    } else if text.contains("JSONPATH") || text.contains("PATH DOES NOT EXIST") {
+        Failure::Event("redis_json_path")
     } else {
         Failure::Target("redis_uncertain")
     }
+}
+fn error_token(text: &str, token: &str) -> bool {
+    text.match_indices(token).any(|(at, _)| {
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        (at == 0 || !is_word(text.as_bytes()[at - 1]))
+            && (at + token.len() == text.len() || !is_word(text.as_bytes()[at + token.len()]))
+    })
 }
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 #[derive(Default)]
 pub struct Resolver {
     state: tokio::sync::Mutex<Dns>,
+    generation: AtomicU64,
 }
 #[derive(Default)]
 struct Dns {
     addresses: Vec<SocketAddr>,
     expires: Option<Instant>,
-    job: Option<tokio::task::JoinHandle<std::io::Result<Vec<SocketAddr>>>>,
+    generation: u64,
+    key: Option<(String, u16)>,
+    job: Option<(
+        u64,
+        tokio::task::JoinHandle<std::io::Result<Vec<SocketAddr>>>,
+    )>,
 }
 impl Resolver {
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
     async fn addresses(&self, t: &Target) -> Result<Vec<SocketAddr>, Failure> {
         if let Ok(ip) = t.host.parse() {
             return Ok(vec![SocketAddr::new(ip, t.port)]);
         }
         let mut s = self.state.lock().await;
-        if s.expires.is_some_and(|i| i > Instant::now()) {
-            return Ok(s.addresses.clone());
+        let key = (t.host.clone(), t.port);
+        if s.key.as_ref() != Some(&key) {
+            self.invalidate();
+            s.key = Some(key);
         }
-        if s.job.is_none() {
-            let addr = (t.host.clone(), t.port);
-            s.job = Some(tokio::task::spawn_blocking(move || {
-                addr.to_socket_addrs().map(|v| v.take(32).collect())
-            }));
-        }
-        // Cancellation preserves the single-flight blocking job for the next waiter.
-        let result = s.job.as_mut().unwrap().await;
-        s.job = None;
-        let mut list = result
-            .map_err(|_| Failure::Target("dns"))?
-            .map_err(|_| Failure::Target("dns"))?;
+        let (resolved_generation, mut list) = loop {
+            let generation = self.generation.load(Ordering::Acquire);
+            if s.generation == generation && s.expires.is_some_and(|i| i > Instant::now()) {
+                return Ok(s.addresses.clone());
+            }
+            if s.job.is_none() {
+                let addr = (t.host.clone(), t.port);
+                s.job = Some((
+                    generation,
+                    tokio::task::spawn_blocking(move || {
+                        addr.to_socket_addrs().map(|v| v.take(32).collect())
+                    }),
+                ));
+            }
+            // Preserve an outstanding resolver on cancellation. An invalidated
+            // lookup must finish before the next starts: at most one per target.
+            let (job_generation, handle) = s.job.as_mut().unwrap();
+            let resolved_generation = *job_generation;
+            let result = handle.await;
+            s.job = None;
+            if resolved_generation != self.generation.load(Ordering::Acquire) {
+                continue;
+            }
+            let list = result
+                .map_err(|_| Failure::Target("dns"))?
+                .map_err(|_| Failure::Target("dns"))?;
+            break (resolved_generation, list);
+        };
         // Interleave families rather than waiting for every broken IPv6 address.
         list.sort_by_key(|a| a.is_ipv4());
         let (v6, v4): (Vec<_>, Vec<_>) = list.into_iter().partition(|a| a.is_ipv6());
@@ -303,6 +410,7 @@ impl Resolver {
             return Err(Failure::Target("dns"));
         }
         s.addresses = list.clone();
+        s.generation = resolved_generation;
         s.expires = Some(Instant::now() + Duration::from_secs(30));
         Ok(list)
     }
@@ -332,6 +440,7 @@ struct Live {
     drivers: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     pub cold: AtomicU64,
     pub warnings: AtomicU64,
+    bootstrap: Mutex<Option<String>>,
 }
 impl Live {
     fn close(&self) {
@@ -377,6 +486,9 @@ impl bb8::ManageConnection for Manager {
             Some(s) => Ok(s),
             None => open(self, false).await,
         };
+        if result.is_err() {
+            self.resolver.invalidate();
+        }
         if self.live.closed.load(Ordering::Acquire) {
             return Err(Failure::Target("pool_closed"));
         }
@@ -392,6 +504,7 @@ impl bb8::ManageConnection for Manager {
 struct Owner {
     inner: Option<bb8::Pool<Manager>>,
     live: Arc<Live>,
+    resolver: Arc<Resolver>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -406,6 +519,10 @@ pub struct Pool {
 impl Pool {
     pub fn close(&self) {
         self.owner.live.close();
+        self.owner.resolver.invalidate();
+    }
+    pub fn bootstrap_witness(&self) -> Option<String> {
+        self.owner.live.bootstrap.lock().unwrap().clone()
     }
     pub fn stats(&self) -> serde_json::Value {
         let (total, idle) = self
@@ -430,27 +547,73 @@ async fn load(c: &mut Conn) -> Result<String, Failure> {
 }
 async fn open(m: &Manager, install: bool) -> Result<Session, Failure> {
     let t = &m.target;
-    timeout(Duration::from_millis(t.connect_timeout_ms),async{
-        let tcp=socket(t,&m.resolver).await?;let _=tcp.set_nodelay(true);
-        let stream:Box<dyn Stream>=if let Some(config)=&m.material.tls{Box::new(TlsConnector::from(config.clone()).connect(ServerName::try_from(t.server.clone()).map_err(|_|Failure::Target("tls_name"))?,tcp).await.map_err(|_|Failure::Target("tls_verify"))?)}else{Box::new(tcp)};
-        let(c,driver)=Conn::new_with_config(&RedisConnectionInfo::default(),stream,redis::AsyncConnectionConfig::new()).await.map_err(|e|classify(&e))?;
-        let driver=tokio::spawn(driver);let id=m.live.next.fetch_add(1,Ordering::Relaxed);
-        {let mut all=m.live.drivers.lock().unwrap();if m.live.closed.load(Ordering::Acquire){driver.abort();return Err(Failure::Target("pool_closed"));}all.insert(id,driver.abort_handle());}
-        let mut s=Session{live:m.live.clone(),id,broken:false,token:m.token.clone(),conn:c,driver,sha:String::new(),caps:HashSet::new()};
-        if let Some(a)=&m.material.auth{if !a.password.is_empty(){let mut q=cmd("AUTH");if let Some(u)=&a.username{q.arg(u);}q.arg(&a.password);q.query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;}}
-        cmd("SELECT").arg(t.db).query_async::<()>(&mut s.conn).await.map_err(|e|classify(&e))?;
-        if t.eviction_check!="disabled" {
-            let policy=cmd("CONFIG").arg("GET").arg("maxmemory-policy").query_async::<BTreeMap<String,String>>(&mut s.conn).await;
-            match policy {Ok(p)=>{if !p.get("maxmemory-policy").is_some_and(|v|v=="noeviction"||v.starts_with("volatile-"))&&t.fence_mode=="strict_persistent"{return Err(Failure::Target("eviction_policy"));}},Err(e)=>{let f=classify(&e);if t.eviction_check=="best_effort"&&(matches!(f,Failure::Target("acl"))||(e.code()==Some("ERR")&&e.detail().is_some_and(|s|s.to_ascii_lowercase().contains("unknown command")))){m.live.warnings.fetch_add(1,Ordering::Relaxed);}else{return Err(Failure::Target("eviction_policy"));}}}
+    timeout(Duration::from_millis(t.connect_timeout_ms), async {
+        if (t.tls == "verify_full") != m.material.tls.is_some() {
+            return Err(Failure::Target("tls_material"));
+        }
+        let tcp = socket(t, &m.resolver).await?;
+        let _ = tcp.set_nodelay(true);
+        let stream: Box<dyn Stream> = if let Some(config) = &m.material.tls {
+            let name = ServerName::try_from(t.server.clone()).map_err(|_| Failure::Target("tls_name"))?;
+            Box::new(TlsConnector::from(config.clone()).connect(name, tcp).await.map_err(|_| Failure::Target("tls_verify"))?)
+        } else {
+            Box::new(tcp)
+        };
+        let (conn, driver) = Conn::new_with_config(&RedisConnectionInfo::default(),stream,redis::AsyncConnectionConfig::new()).await.map_err(|e|classify(&e))?;
+        let driver = tokio::spawn(driver);
+        let id = m.live.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut drivers = m.live.drivers.lock().unwrap();
+            if m.live.closed.load(Ordering::Acquire) {
+                driver.abort();
+                return Err(Failure::Target("pool_closed"));
+            }
+            drivers.insert(id, driver.abort_handle());
+        }
+        let mut s = Session {live:m.live.clone(),id,broken:false,token:m.token.clone(),conn,driver,sha:String::new(),caps:HashSet::new()};
+        if let Some(auth) = &m.material.auth {
+            if !auth.password.is_empty() {
+                let mut command = cmd("AUTH");
+                if let Some(username) = &auth.username { command.arg(username); }
+                command.arg(&auth.password).query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;
+            }
+        }
+        cmd("SELECT").arg(t.db).query_async::<()>(&mut s.conn).await.map_err(|e| match classify(&e) {
+            Failure::Target("redis_uncertain") | Failure::Event(_) => Failure::Target("select_db"),
+            other => other,
+        })?;
+        if t.eviction_check != "disabled" {
+            match cmd("CONFIG").arg("GET").arg("maxmemory-policy").query_async::<BTreeMap<String,String>>(&mut s.conn).await {
+                Ok(policy) => {
+                    let persistent_safe = policy.get("maxmemory-policy").is_some_and(|p|p=="noeviction" || p.starts_with("volatile-"));
+                    if !persistent_safe && t.fence_mode == "strict_persistent" { return Err(Failure::Target("eviction_policy")); }
+                }
+                Err(error) => {
+                    let failure = classify(&error);
+                    let unsupported = matches!(failure,Failure::Event("missing_capability"));
+                    if t.eviction_check == "best_effort" && (matches!(failure,Failure::Target("acl")) || unsupported) {
+                        m.live.warnings.fetch_add(1,Ordering::Relaxed);
+                    } else {
+                        return Err(match failure { Failure::Event(_) => Failure::Target("config_unsupported"), target => target });
+                    }
+                }
+            }
         }
         if install {
-            let ok:i64=cmd("EVAL").arg(include_str!("install.lua")).arg(1).arg(&t.fence).arg(&m.token).arg(&t.fence_mode).query_async(&mut s.conn).await.map_err(|e|classify(&e))?;
-            if ok==2{m.live.cold.fetch_add(1,Ordering::Relaxed);}else if ok!=1{return Err(Failure::Target("fence_install"));}
-        }else{
+            let mut command=cmd("EVAL");
+            command.arg(include_str!("install.lua"));
+            if t.fence_mode == "auto_bootstrap_cache" { command.arg(2).arg(&t.fence).arg(format!("{}:cold",t.fence)); }
+            else { command.arg(1).arg(&t.fence); }
+            let (ok,witness):(i64,Option<String>)=command.arg(&m.token).arg(&t.fence_mode).query_async(&mut s.conn).await.map_err(|e|classify(&e))?;
+            *m.live.bootstrap.lock().unwrap()=witness;
+            if ok==2 { m.live.cold.fetch_add(1,Ordering::Relaxed); }
+            else if ok!=1 { return Err(Failure::Target("fence_install")); }
+        } else {
             let ok:i64=cmd("EVAL").arg("if redis.call('GET',KEYS[1])==ARGV[1] and redis.call('PTTL',KEYS[1])==-1 then return 1 else return 0 end").arg(1).arg(&t.fence).arg(&m.token).query_async(&mut s.conn).await.map_err(|e|classify(&e))?;
-            if ok!=1{return Err(Failure::Target("fenced"));}
+            if ok!=1 { return Err(Failure::Target("fenced")); }
         }
-        if t.active{s.sha=load(&mut s.conn).await?;}Ok(s)
+        if t.active { s.sha=load(&mut s.conn).await?; }
+        Ok(s)
     }).await.map_err(|_|Failure::Target("connect_timeout"))?
 }
 pub async fn connect(
@@ -464,6 +627,7 @@ pub async fn connect(
     let mut owner = Owner {
         inner: None,
         live: live.clone(),
+        resolver: resolver.clone(),
     };
     let token = if t.fence_mode == "strict_persistent" {
         format!("{epoch:020}")
@@ -590,10 +754,10 @@ pub async fn apply_batch(
             .inner
             .as_ref()
             .ok_or(Failure::Target("pool_closed"))?;
-        let mut s = inner
-            .get()
-            .await
-            .map_err(|_| Failure::Target("pool_checkout_timeout"))?;
+        let mut s = inner.get().await.map_err(|e| match e {
+            bb8::RunError::User(e) => e,
+            bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
+        })?;
         s.broken = true;
         let result = pipeline(&mut s, t, units).await;
         // A NOSCRIPT response is uncertain at batch scope; rebuilding reloads the
@@ -638,5 +802,23 @@ mod tests {
             ));
             assert!(matches!(classify(&e), Failure::Target(_)), "{message}");
         }
+    }
+    #[test]
+    fn infrastructure_codes_require_word_boundaries() {
+        for text in [
+            "ERR bloom filter error",
+            "ERR room",
+            "ERR zoom",
+            "ERR broom",
+        ] {
+            let e = redis::RedisError::from((
+                redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+                "ERR",
+                text.to_owned(),
+            ));
+            assert_ne!(classify(&e), Failure::Target("oom"));
+        }
+        assert!(error_token("ERR SCRIPT: OOM COMMAND REJECTED", "OOM"));
+        assert!(!error_token("ERR BLOOM MODULE", "OOM"));
     }
 }

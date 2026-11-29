@@ -139,6 +139,8 @@ enum Op {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Expiry {
     None,
+    Keep,
+    Persist,
     Absolute { unix_ms: i64 },
     Relative { ms: i64 },
 }
@@ -186,7 +188,7 @@ impl Builder<'_> {
         Ok(i)
     }
     fn emit(&mut self, cmd: &str, k: &str, tail: Vec<String>) -> Result<(), &'static str> {
-        if tail.iter().any(|x| x.len() > 256 * 1024) || self.ops >= 512 {
+        if tail.len() > 512 || tail.iter().any(|x| x.len() > 256 * 1024) || self.ops >= 512 {
             return Err("plan_limit_exceeded");
         }
         let i = self.key(k)?;
@@ -202,7 +204,8 @@ impl Builder<'_> {
     }
     fn expiry(&mut self, k: &str, e: Expiry) -> Result<(), &'static str> {
         match e {
-            Expiry::None => self.emit("PERSIST", k, vec![]),
+            Expiry::None | Expiry::Persist => self.emit("PERSIST", k, vec![]),
+            Expiry::Keep => Ok(()),
             Expiry::Absolute { unix_ms } => self.emit("PEXPIREAT", k, vec![millis(unix_ms)?]),
             Expiry::Relative { ms } => self.emit("PEXPIRE", k, vec![millis(ms)?]),
         }
@@ -246,13 +249,18 @@ pub fn compile(v: Value, w: &Work) -> Result<Wire, &'static str> {
     for op in p.operations {
         match op {
             Op::Set { key, value, expiry } => {
-                let mut a = vec![value];
                 match expiry {
-                    Expiry::None => (),
-                    Expiry::Absolute { unix_ms } => a.extend(["PXAT".into(), millis(unix_ms)?]),
-                    Expiry::Relative { ms } => a.extend(["PX".into(), millis(ms)?]),
+                    Expiry::None | Expiry::Persist => b.emit("SET", &key, vec![value])?,
+                    Expiry::Keep => b.emit("SET", &key, vec![value, "KEEPTTL".into()])?,
+                    Expiry::Absolute { unix_ms } => {
+                        let at = millis(unix_ms)?;
+                        b.emit("SET", &key, vec![value])?;
+                        b.emit("PEXPIREAT", &key, vec![at])?;
+                    }
+                    Expiry::Relative { ms } => {
+                        b.emit("SET", &key, vec![value, "PX".into(), millis(ms)?])?;
+                    }
                 };
-                b.emit("SET", &key, a)?;
             }
             Op::JsonSet {
                 key,
@@ -263,8 +271,11 @@ pub fn compile(v: Value, w: &Work) -> Result<Wire, &'static str> {
                 if path.is_empty() {
                     return Err("plan_schema_invalid");
                 }
+                let subpath = path != "$";
                 b.emit("JSON.SET", &key, vec![path, value.to_string()])?;
-                b.expiry(&key, expiry)?;
+                if !(subpath && matches!(expiry, Expiry::None)) {
+                    b.expiry(&key, expiry)?;
+                }
             }
             Op::JsonDel { key, path } => b.emit("JSON.DEL", &key, vec![path])?,
             Op::Delete { keys } => {
@@ -401,5 +412,32 @@ mod tests {
         assert_eq!(w.keys.len(), 2);
         assert!(script("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])").is_ok());
         assert!(script("redis.call('EVAL', KEYS[1], ARGV[1])").is_err());
+    }
+    #[test]
+    fn command_argument_limits_match_lua() {
+        let fields: BTreeMap<String, String> =
+            (0..257).map(|i| (i.to_string(), "v".into())).collect();
+        assert_eq!(
+            compile(
+                serde_json::json!({"operations":[{"kind":"hset","key":"demo:h","fields":fields}]}),
+                &context()
+            )
+            .unwrap_err(),
+            "plan_limit_exceeded"
+        );
+        let members: Vec<_> = (0..513).map(|i| i.to_string()).collect();
+        assert_eq!(compile(serde_json::json!({"operations":[{"kind":"sadd","key":"demo:s","members":members}]}),&context()).unwrap_err(),"plan_limit_exceeded");
+    }
+    #[test]
+    fn expiry_uses_redis_60_commands_and_preserves_json_subpath_ttl() {
+        let absolute=compile(serde_json::json!({"operations":[{"kind":"set","key":"demo:a","value":"v","expiry":{"kind":"absolute","unix_ms":1234}}]}),&context()).unwrap();
+        assert!(absolute.args.iter().any(|v| v == "PEXPIREAT"));
+        assert!(!absolute.args.iter().any(|v| v == "PXAT"));
+        for kind in ["none", "keep"] {
+            let json=compile(serde_json::json!({"operations":[{"kind":"json_set","key":"demo:j","path":"$.a","value":1,"expiry":{"kind":kind}}]}),&context()).unwrap();
+            assert!(!json.args.iter().any(|v| v == "PERSIST"));
+        }
+        let persist=compile(serde_json::json!({"operations":[{"kind":"json_set","key":"demo:j","path":"$.a","value":1,"expiry":{"kind":"persist"}}]}),&context()).unwrap();
+        assert!(persist.args.iter().any(|v| v == "PERSIST"));
     }
 }
