@@ -2,8 +2,17 @@
 
 ## 0.0.2 — Unreleased
 
+- Replan exact receipt lookups across concurrent terminal-partition attachment
+  without splitting the active/terminal snapshot.
+- Qualify restricted senders through the definer settings API without granting
+  direct access to control tables.
+- Account for transaction-private release credits when reducing quota limits.
+- Classify RedisJSON type errors as event failures and rejected fence installs
+  as fenced sessions.
+- Count benchmark wait outcomes independently of successful latency samples and
+  fingerprint build/workload sources before and after measurement.
 - Align R22 active-row assertions with actual quota usage and public nested
-  monitoring fields; execution of the pgTAP requirements remains pending.
+  monitoring fields.
 - Recreate changed internal function signatures during the direct upgrade,
   restore sender grants and pin the compatibility helper search path.
 - Require eviction consent from every failing scope, skip futile cross-target
@@ -17,7 +26,7 @@
   watermark cleanup includes eligible proofs from retired targets.
 - A single generated `0.0.1 -> 0.0.2` upgrade includes all schema ABI 2 changes.
 - R22 native/pgTAP requirements for policy precedence, eviction rollback and
-  retired history cleanup; no validation has been executed for this branch.
+  retired history cleanup.
 
 - Portable PG15–19 catalog tuple access, stop/start generation arbitration and
   deadline-aware waits for locally deferred targets.

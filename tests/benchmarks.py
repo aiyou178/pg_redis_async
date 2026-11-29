@@ -8,6 +8,7 @@ from collections import Counter
 
 import contextlib
 import concurrent.futures
+import hashlib
 import json
 import os
 import platform
@@ -182,6 +183,18 @@ def benchmark(
     working_tree = subprocess.check_output(
         ["git", "status", "--porcelain", "--", *source_paths], text=True
     )
+
+    def source_fingerprints():
+        paths = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", *source_paths], text=True
+        ).split("\0")
+        return {
+            path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            for path in paths
+            if path and Path(path).is_file()
+        }
+
+    source_files = source_fingerprints()
     old_delay = relay.delay
     old_healthy_delay = healthy_link.delay if healthy_link else None
     lock = threading.Lock()
@@ -243,6 +256,8 @@ def benchmark(
             "ack_to_wait_return_ms": Samples(),
         }
         errors = Counter()
+        wait_outcomes = Counter()
+        applied_without_terminal_timestamp = 0
         error_samples = []
         time_series = []
         next_sample = time.monotonic()
@@ -301,6 +316,7 @@ def benchmark(
 
         def work(index):
             nonlocal submitted, wait_queries, polling_waiters, committed_after_window
+            nonlocal applied_without_terminal_timestamp
             counter = 0
             with phase_connect(database, auto=False) as db:
                 while time.monotonic() < deadline:
@@ -398,8 +414,11 @@ def benchmark(
                                     (target, ticket),
                                 ).fetchone()
                                 db.commit()
-                                if outcome == "applied" and terminal:
-                                    with lock:
+                                with lock:
+                                    wait_outcomes[outcome] += 1
+                                    if outcome == "applied" and not terminal:
+                                        applied_without_terminal_timestamp += 1
+                                    if outcome == "applied" and terminal:
                                         samples["client_commit_to_confirm_ms"].append(
                                             max(0, (confirmed - committed) * 1000)
                                         )
@@ -585,6 +604,8 @@ def benchmark(
             / window_elapsed,
             "latency_ms": {key: quantiles(values) for key, values in samples.items()},
             "errors": dict(errors),
+            "wait_outcomes": dict(wait_outcomes),
+            "applied_without_terminal_timestamp": applied_without_terminal_timestamp,
             "error_samples": error_samples,
             "time_series": time_series,
             "redis_cpu_before": cpu_before,
@@ -641,12 +662,14 @@ def benchmark(
             "source_commit": source_commit,
             "working_tree": working_tree,
             "working_tree_scope": source_paths,
+            "source_files_sha256": source_files,
             "source_commit_after": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], text=True
             ).strip(),
             "working_tree_after": subprocess.check_output(
                 ["git", "status", "--porcelain", "--", *source_paths], text=True
             ),
+            "source_files_sha256_after": source_fingerprints(),
             "payload_fingerprint": payload_fingerprint,
             "postgres": c.execute("SHOW server_version").fetchone()[0],
             "redis_a": redis(0, "INFO", "server"),
@@ -690,6 +713,7 @@ def benchmark(
                 "CPU ticks are sampled and may miss exited backend time.",
                 "Client confirmation timing starts after commit returns; very fast ACKs can precede that point.",
                 "Latency quantiles use bounded uniform reservoirs; exact observation/sample counts are included.",
+                "Confirmation latency quantiles include applied waits only; wait_outcomes separately counts timeouts and terminal outcomes.",
                 "No benchmark goal is auto-declared passed.",
             ],
         }

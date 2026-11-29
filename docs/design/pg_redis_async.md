@@ -148,6 +148,6 @@ DROP EXTENSION / schema 保持更严格：空逐票和 dirty 工作、旧 writer
 
 ## 12. 验收与未验证边界
 
-A01–A33/P01–P06 与评审 R01–R22/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；当前实现尚未执行构建、lint、测试和 benchmark。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断。
+A01–A33/P01–P06 与评审 R01–R22/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；执行结果保留在对应源码提交和 payload 校验和的 CI/任务产物中。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断；自动化通过不代表同一用例的全部分支或性能目标均已满足。
 
 性能目标（2,000 keys/s、低延迟 wait、500 receipts/s 长 retention 等）是测量/验收目标，不是能力承诺。benchmark driver 提供独立无扩展 postmaster 基线、负载和采样入口，不代替完整的网络 RTT、CPU/WAL/磁盘与长期 equilibrium 分析；每项必须记录配置、持续时间及未覆盖分支。
