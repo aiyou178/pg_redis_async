@@ -311,7 +311,7 @@ pub fn classify(e: &redis::RedisError) -> Failure {
     }
     if text.contains("PGRA_VERSION_TYPE") {
         Failure::Event("redis_version_type")
-    } else if text.contains("WRONGTYPE") {
+    } else if text.contains("WRONGTYPE") || text.contains("EXISTING KEY HAS WRONG REDIS TYPE") {
         Failure::Event("redis_wrongtype")
     } else if text.contains("PGRA_INVALID_PLAN") {
         Failure::Event("plan_schema_invalid")
@@ -873,6 +873,21 @@ mod tests {
         }
         assert!(error_token("ERR SCRIPT: OOM COMMAND REJECTED", "OOM"));
         assert!(!error_token("ERR BLOOM MODULE", "OOM"));
+    }
+    #[test]
+    fn redis_json_wrong_type_is_an_event_error_with_or_without_a_lua_wrapper() {
+        for message in [
+            "Existing key has wrong Redis type",
+            "ERR Error running script: Existing key has wrong Redis type",
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+        ] {
+            let error = redis::RedisError::from((
+                redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+                "ERR",
+                message.to_owned(),
+            ));
+            assert_eq!(classify(&error), Failure::Event("redis_wrongtype"));
+        }
     }
     #[test]
     fn background_pool_creation_errors_wake_checkouts_without_becoming_timeouts() {

@@ -530,6 +530,9 @@ def benchmark(
                     else 0
                 )
                 window_elapsed = seconds - (deadline - time.monotonic())
+                # Waiting writers can still be observing ACKs after the load
+                # deadline. Include that join time in the backlog drain.
+                drain = time.monotonic()
                 for future in futures:
                     future.result()
         finally:
@@ -538,7 +541,6 @@ def benchmark(
                 slow.join(10)
             relay.online = True
             relay.blackhole = False
-        drain = time.monotonic()
         if extended:
             while (
                 measure.execute(
