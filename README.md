@@ -409,16 +409,21 @@ SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute'
 ```
 
 Omit target (or pass NULL) for database capacity/overflow. A target without a
-`quota_policy` row inherits the database overflow mode. An explicit target row
+`quota_policy` row inherits the database overflow mode and `minimum_retention`.
+The default floor is one minute unless configured at database or target scope.
+An explicit target row
 wins for target-only failures, including `backpressure`; `configure_limits`
-creates a row that copies the then-effective overflow mode, which later database
-changes do not replace. Configure the target policy explicitly when needed.
+creates a row that copies the then-effective overflow mode and floor, which later
+database changes do not replace. Upgrades preserve explicit target policies;
+review and adjust them when changing database defaults.
 
 `backpressure` raises `53000`. `evict_oldest_applied` may discard successful proofs
 past the minimum floor only to relieve terminal capacity pressure, with both
-active rows and bytes available. Admission first trims its own target; if database
-terminal capacity is still exhausted and database eviction is explicitly enabled,
-it may reclaim other targets' eligible proofs. Both steps share a bounded
+active rows and bytes available and **every failing scope** authorizing eviction.
+A failing backpressure or fail-open scope prevents eviction, even if the other
+failing scope allows it. Admission first trims its own target; only once target
+capacity is satisfied may continuing database terminal pressure under database
+eviction reclaim other targets' eligible proofs. Both steps share a bounded
 64–1,000-row budget and respect the database and each target's retention floor.
 If admission still fails, a subtransaction rolls back all speculative proof
 deletions, ledger debits and cleanup counters before deciding the outcome.

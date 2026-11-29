@@ -289,7 +289,7 @@ CREATE INDEX dirty_ready ON redis_async.dirty_set(target,next_attempt_at) WHERE 
 CREATE VIEW redis_async.dead_letter_detail AS
  SELECT target,seq,projector,version,revision,logical_key,event_attempts,total_attempts,reason AS error_subcode,created_at FROM redis_async.outbox_active WHERE state='dead';
 CREATE VIEW redis_async.dirty_dead_letter AS SELECT * FROM redis_async.dirty_set WHERE state='dead';
-CREATE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;
+CREATE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$ BEGIN RETURN; END $$;
 
 CREATE FUNCTION redis_async._new_target ()
   RETURNS TRIGGER

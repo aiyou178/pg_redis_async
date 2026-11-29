@@ -188,7 +188,7 @@ CREATE OR REPLACE FUNCTION redis_async._projector_digest(f oid) RETURNS text LAN
 $$;
 CREATE OR REPLACE FUNCTION redis_async._limits(s text) RETURNS SETOF redis_async.quota_policy LANGUAGE sql STABLE SET search_path=pg_catalog,redis_async,pg_temp AS $$
  SELECT * FROM quota_policy WHERE scope=s
- UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,coalesce((SELECT overflow FROM quota_policy WHERE scope=''),'backpressure'),interval '1 minute' WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
+ UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,coalesce((SELECT overflow FROM quota_policy WHERE scope=''),'backpressure'),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=''),interval '1 minute') WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
 $$;
 CREATE OR REPLACE FUNCTION redis_async._quota_init(scp text DEFAULT NULL) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
@@ -258,8 +258,8 @@ BEGIN
  masks:=_reserve_pair(t,n,b,r);
  IF masks=ARRAY[0,0] THEN RETURN true;END IF;
  IF r>0 AND ((masks[1]|masks[2])&3)=0 AND
-    (((masks[1]&4)<>0 AND dbq.overflow='evict_oldest_applied') OR
-     ((masks[2]&4)<>0 AND q.overflow='evict_oldest_applied')) THEN
+    (masks[1]=0 OR dbq.overflow='evict_oldest_applied') AND
+    (masks[2]=0 OR q.overflow='evict_oldest_applied') THEN
   -- The exception block is a savepoint: a failed retry must roll back every
   -- speculative deletion, ledger debit, state change and private quota credit.
   BEGIN
@@ -267,9 +267,10 @@ BEGIN
    trimmed:=_trim_applied(t,trim_budget);
    masks:=_reserve_pair(t,n,b,r);
    IF masks=ARRAY[0,0] THEN RETURN true;END IF;
-   -- Only actual DB terminal pressure under DB eviction authorizes global
-   -- fallback. Local and global trimming share a single bounded row budget.
-   IF ((masks[1]|masks[2])&3)=0 AND (masks[1]&4)<>0 AND
+   -- Other targets cannot free this target's terminal quota. Global fallback
+   -- requires DB-only terminal pressure after local trim has satisfied target.
+   -- Both steps share one budget; passing scopes do not authorize eviction.
+   IF masks=ARRAY[4,0] AND
       dbq.overflow='evict_oldest_applied' AND trimmed<trim_budget THEN
     PERFORM _trim_applied(NULL,trim_budget-trimmed);
     masks:=_reserve_pair(t,n,b,r);
@@ -1061,6 +1062,9 @@ END IF;
 END
 $$;
 
+DROP FUNCTION IF EXISTS redis_async._seal(jsonb);
+DROP FUNCTION IF EXISTS redis_async._finish(text,bigint[],text,text);
+
 SET LOCAL search_path=pg_catalog,redis_async,pg_temp;
 CREATE OR REPLACE FUNCTION redis_async._settings() RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
  SELECT jsonb_build_object('desired',d.desired,'generation',d.generation,'sealed',d.sealed,'reload',d.reload_generation,'targets',coalesce((SELECT jsonb_agg(
@@ -1221,7 +1225,7 @@ CREATE OR REPLACE FUNCTION redis_async._trim_applied(t text,n integer) RETURNS i
 #variable_conflict use_column
 DECLARE a record;total int:=0;
 BEGIN
- FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<statement_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND (t IS NULL OR target=t) ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+ FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<statement_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),(SELECT minimum_retention FROM _limits(receipt_terminal.target))) AND (t IS NULL OR target=t) ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);total:=total+a.n;
  END LOOP;RETURN total;
 END
@@ -1621,7 +1625,7 @@ END
 $$;
 
 DROP FUNCTION IF EXISTS redis_async._reserve(text,integer);
-CREATE OR REPLACE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;
+CREATE OR REPLACE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$ BEGIN RETURN; END $$;
 SELECT pg_catalog.pg_extension_config_dump('redis_async.retention_policy','');
 SELECT pg_catalog.pg_extension_config_dump('redis_async.quota_policy','');
 SELECT pg_catalog.pg_extension_config_dump('redis_async.access_policy','');

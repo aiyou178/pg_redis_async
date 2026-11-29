@@ -9,15 +9,17 @@ Scope: Consolidated review and remediation contract covering [docs/design/pg_red
 
 ## 1. Executive Summary & Release Readiness
 
-The 0.0.2 source includes remediations for **F-01–F-34**, covering architecture, liveness, concurrency, pool lifecycle, quotas and upgrade packaging. Sections 3–4 map each finding to production code and required testcases; Section 5 retains the release gates. Static implementation coverage does not establish release readiness.
+The 0.0.2 source includes remediations for **F-01–F-36**. This round completes function-signature recreation for the direct upgrade and requires eviction consent from every failing scope, with inherited database retention floors. Sections 3–4 map the implementation and required testcases; Section 5 retains all execution gates. Static implementation coverage does not establish release readiness.
 
-This round adds the following contracts:
+Summary of `F-32`–`F-36` implementation status:
 
-| Severity | ID | Area | Summary |
-| --- | --- | --- | --- |
-| **P2** | [F-32](#f-32-dimension-aware-admission-and-scope-policy-precedence) | Admission / Overflow | Failure masks distinguish active rows, active bytes and terminal slots. Only terminal pressure authorizes eviction; failed speculative eviction rolls back. Policies belong to failing scopes, with explicit target precedence on target-only failure. |
-| **P2** | [F-33](#f-33-publish-only-final-surviving-limits) | Quota Concurrency | Commit publishes only the last surviving limit per shared slot; superseded raises and aborted savepoint values are not exposed. |
-| **Low** | [F-34](#f-34-pool-hygiene-retired-history-and-direct-upgrade) | Pool / Cleanup / Packaging | Reobserving a latched pool failure does not repeatedly invalidate DNS. Database watermark cleanup includes retired targets. All schema changes ship in the generated direct `0.0.1 → 0.0.2` migration. |
+| Severity | ID | Source status | Area | Summary |
+| --- | --- | --- | --- | --- |
+| **P2** | [F-32](#f-32-dimension-aware-admission-and-scope-policy-precedence) | Implemented (unverified) | Admission / Overflow | Failure masks distinguish active rows, active bytes and terminal slots; speculative eviction rolls back on failure; target-only precedence, unanimous degradation policies and floor inheritance are mapped with `F-36`. |
+| **P2** | [F-33](#f-33-publish-only-final-surviving-limits) | Implemented (unverified) | Quota Concurrency | Commit publishes only the last surviving limit per shared slot; superseded raises and aborted savepoint values are not exposed. |
+| **Low** | [F-34](#f-34-pool-hygiene-retired-history-and-direct-upgrade) | Implemented (unverified) | Pool / Cleanup / Packaging | Latched pool failures do not repeatedly invalidate DNS; DB watermark cleanup includes retired histories; the direct migration includes explicit signature recreation from `F-35`. |
+| **P0** | [F-35](#f-35-direct-001--002-upgrade-fails-with-42p13-on-_seal-and-_finish) | Implemented (unverified) | SQL Upgrade | Recreate `_seal` (`void → boolean`) and `_finish` (`st → s`) before appending authoritative sender definitions, restore grants, pin the compatibility helper path and document migrated explicit policies. |
+| **P2** | [F-36](#f-36-simultaneous-terminal-eviction-policy-bypass-and-uninherited-retention-floor) | Implemented (unverified) | Admission / Overflow | Every failing scope must authorize eviction; cross-target fallback requires `[4,0]`; targets without a policy row inherit database overflow and minimum retention. |
 
 ---
 
@@ -100,7 +102,7 @@ Two additional hardening fixes accompany `F-25`–`F-31`:
 
 ---
 
-## 4. Additional Remediation Contracts (`F-32`–`F-34`)
+## 4. Additional Remediation Contracts (`F-32`–`F-36`)
 
 ### F-32: Dimension-Aware Admission and Scope Policy Precedence
 
@@ -109,9 +111,9 @@ Two additional hardening fixes accompany `F-25`–`F-31`:
 - **Contract**:
   1. `_quota_try_reserve` returns `0` on success, or a mask: `1=active_rows`, `2=active_bytes`, `4=terminal`. It attempts all nonzero axes, preserves reservation-local post-CAS revalidation, and undoes every successful increment if any axis fails. The internal boolean wrapper remains available.
   2. `_reserve_pair` returns `[database_mask,target_mask]`. If either fails, neither scope retains a reservation; successful admission retains both.
-  3. Synchronous eviction requires terminal pressure, a failing scope that authorizes eviction, and no active-axis failures in either scope. Local trim and DB fallback share one 64–1,000-row budget. Only continuing DB terminal pressure under DB eviction authorizes cross-target fallback; every row respects both retention floors.
+  3. Synchronous eviction requires terminal pressure, no active-axis failures in either scope, and eviction authorization from **every failing scope** (so neither a failing `backpressure` scope nor a failing `fail_open_resync` scope is bypassed when both DB and target terminal quotas fail simultaneously; see `F-36`). Local trim and DB fallback share one 64–1,000-row budget. Cross-target fallback runs only when database terminal pressure persists while target capacity is satisfied (`masks = [4, 0]`) under DB eviction; every row respects both retention floors.
   4. All speculative deletion runs in one exception subtransaction. An unsuccessful retry raises private `PRA01`, rolling back receipts, ledger debits, state changes and quota credits. Admission then retries outside that aborted child before choosing omission or `53000`. Unrelated errors propagate.
-  5. A target without a `quota_policy` row inherits database overflow. An existing row, including explicit `backpressure`, wins on target-only failure. `configure_limits` creates a row copying the then-effective policy; subsequent database changes do not rewrite it.
+  5. A target without a `quota_policy` row inherits database overflow and `minimum_retention` (see `F-36`). An existing row, including explicit `backpressure`, wins on target-only failure. `configure_limits` creates a row copying the then-effective overflow and floor; subsequent database changes do not rewrite either value.
   6. Only still-failing scopes choose the outcome. **Every failing scope must allow `fail_open_resync`** to omit work; a passing strict scope does not veto omission, and a passing fail-open scope cannot override a failing strict or exhausted eviction scope. Omission returns no receipt and persists the bounded resync request.
 - **Required evidence (`R22`, not executed)**: [010_admission_policy.sql](../tests/tap/010_admission_policy.sql) covers dimensions, policy precedence/inheritance, reservation undo and protected proofs. [review_admission.py](../tests/review_admission.py) gates DELETE in an unallowlisted disposable DB while another connection fills active capacity and raises terminal limits; fail-open must commit with every speculative proof, ledger and cleanup counter restored. Native tests call the production CAS helper.
 
@@ -127,8 +129,36 @@ Two additional hardening fixes accompany `F-25`–`F-31`:
 - **Original issues (Low)**: Idle refill repeatedly invalidated DNS after the first error was already latched; DB watermark cleanup skipped retired histories; unpublished upgrade hops split one release.
 - **Pool contract**: `Live::failed` in [src/delivery.rs](../src/delivery.rs) reports whether it latched the first error. `Manager::connect` invalidates the resolver only on that first fresh failure. Reaper calls observing a retained error do no DNS/TCP/TLS work. Explicit pool close/reset still cancels drivers and pre-driver handshakes.
 - **Cleanup contract**: `_clean` in [sql/sender.sql](../sql/sender.sql) performs one bounded DB-wide `_trim_applied(NULL,1000)` sweep at the 90% terminal watermark under DB eviction, including retired targets and respecting every floor. Per-target proactive sweeps use only that target's policy and watermark. Normal age retention remains independent.
-- **Upgrade contract**: Cargo/lock target **0.0.2**; schema ABI remains **2**. [generate_upgrade.py](../scripts/generate_upgrade.py) emits only [pg_redis_async--0.0.1--0.0.2.sql](../sql/pg_redis_async--0.0.1--0.0.2.sql), including pool columns/checks, retention config, roles, shared quotas and terminal partition/ledger migration. Fresh and upgraded `extconfig` sets match; runtime ledgers and resync requests are excluded. Published `v0.0.1` is not changed.
+- **Upgrade contract**: Cargo/lock target **0.0.2**; schema ABI remains **2**. [generate_upgrade.py](../scripts/generate_upgrade.py) emits only [pg_redis_async--0.0.1--0.0.2.sql](../sql/pg_redis_async--0.0.1--0.0.2.sql), including pool columns/checks, retention config, roles, shared quotas and terminal partition/ledger migration. Fresh and upgraded `extconfig` sets must match; runtime ledgers and resync requests are excluded. Published `v0.0.1` is not changed. Signature changes require explicit recreation as mapped in [F-35](#f-35-direct-001--002-upgrade-fails-with-42p13-on-_seal-and-_finish).
 - **Required evidence (`R13`, `R22`, not executed)**: Native tests repeatedly call the real `Manager::connect` with a retained error and inspect resolver generation. pgTAP seeds retired eligible history plus floor-protected history and checks DB watermark cleanup. Upgrade fixtures retain old pending/dead/applied/retired work, then check direct update path, configuration restore and inert runtime state.
+
+### F-35: Direct `0.0.1 → 0.0.2` Upgrade Fails with `42P13` on `_seal` and `_finish`
+
+- **Severity**: **P0**, implementation added; runtime upgrade gate remains unexecuted.
+- **Locations**: [scripts/generate_upgrade.py](../scripts/generate_upgrade.py), [sql/pg_redis_async--0.0.1--0.0.2.sql](../sql/pg_redis_async--0.0.1--0.0.2.sql), [sql/sender.sql](../sql/sender.sql), [sql/storage.sql](../sql/storage.sql)
+- **Original mechanism in `f85fa2c` (source inspection, not an executed failure)**:
+  1. In released `v0.0.1`, `redis_async._seal(j jsonb)` is declared `RETURNS void`. In `sql/pg_redis_async--0.0.1--0.0.2.sql`, `scripts/generate_upgrade.py` rewrites `CREATE FUNCTION` to `CREATE OR REPLACE FUNCTION redis_async._seal(j jsonb) RETURNS boolean` without dropping the `0.0.1` function first. PostgreSQL unconditionally rejects return-type changes in `CREATE OR REPLACE FUNCTION` with `SQLSTATE 42P13` (`cannot change return type of existing function`).
+  2. In released `v0.0.1`, `redis_async._finish` is declared `(t text, ids bigint[], st text, why text)`. In `sql/pg_redis_async--0.0.1--0.0.2.sql`, it runs `CREATE OR REPLACE FUNCTION redis_async._finish(t text, ids bigint[], s text, why text)` without dropping the `0.0.1` function first. PostgreSQL unconditionally rejects input-parameter renames in `CREATE OR REPLACE FUNCTION` with `SQLSTATE 42P13` (`cannot change name of input parameter "st"`).
+  3. `_init_budget` lacked a pinned search path. Legacy targets migrated from `budget` materialize explicit `quota_policy` rows (`backpressure`), so they do not inherit later database defaults unless explicitly adjusted.
+- **Implemented contract**:
+  - The generator emits `DROP FUNCTION IF EXISTS redis_async._seal(jsonb);` and `DROP FUNCTION IF EXISTS redis_async._finish(text,bigint[],text,text);` immediately before authoritative `sender.sql`. Drops use the default `RESTRICT`: dependent consumer objects block the upgrade instead of being removed by `CASCADE`. The final `grants.sql` restores `_seal` execution for the configured sender and keeps `_finish` internal.
+  - `_init_budget` pins `search_path=pg_catalog` in `storage.sql`; the generator copies this authoritative declaration so fresh and upgraded metadata stay aligned.
+  - Migration retains explicit target quota policies. README and design contracts distinguish persisted target rows from inherited defaults.
+- **Required evidence (`R13`, not executed)**: [upgrade.py](../tests/upgrade.py) must perform the real old-binary to new-binary update with preserved obligations. [upgrade.sql](../tests/upgrade.sql) now asserts the boolean seal result type, final finish argument names, configured sender/public ACLs, helper path, explicit legacy target rows and their behavior after changing database defaults, in addition to `extconfig` parity and restore requirements.
+
+### F-36: Simultaneous Terminal Eviction Policy Bypass and Uninherited Retention Floor
+
+- **Severity**: **P2**, implementation added; SQL/service gates remain unexecuted.
+- **Locations**: `_limits` / `_admit` in [sql/config.sql](../sql/config.sql), `_trim_applied` in [sql/sender.sql](../sql/sender.sql)
+- **Original mechanism in `f85fa2c`**:
+  1. **Simultaneous `[4, 4]` terminal failure bypasses strict/fail-open scopes (`sql/config.sql:83-85`)**: The eviction guard uses `OR` across scopes (`((masks[1]&4)<>0 AND dbq.overflow='evict_oldest_applied') OR ((masks[2]&4)<>0 AND q.overflow='evict_oldest_applied')`). When both database and target terminal quotas fail (`masks = ARRAY[4, 4]`), trimming target `t` frees terminal slots in **both** scopes (`_quota_release(t, ...)` and `_quota_release('', ...)`), allowing `_reserve_pair()` to succeed even when the other failing scope is configured as `backpressure` (bypassing strict `53000` rejection) or `fail_open_resync` (evicting proofs despite the failing scope choosing omission).
+  2. **Wasted cross-target trim while target terminal quota still fails (`sql/config.sql:95-97`)**: Cross-target fallback checks `(masks[1]&4)<>0` without checking `masks[2] = 0`. If local `_trim_applied(t, trim_budget)` could not satisfy target `t`'s own terminal quota (`(masks[2]&4)<>0`), trimming *other* targets via `_trim_applied(NULL, ...)` cannot reduce target `t`'s terminal usage and only locks/deletes other targets' rows before rolling back with `PRA01`.
+  3. **Database `minimum_retention` not inherited by unconfigured targets (`sql/config.sql:14`, `sql/sender.sql:161`)**: `_limits(s)` inherits `overflow` from `quota_policy WHERE scope=''` when a target has no row, but hardcodes `minimum_retention = interval '1 minute'`, and `_trim_applied()` also coalesces absent target rows to `interval '1 minute'`. Configuring `set_overflow_policy(NULL, 'evict_oldest_applied', '0 seconds')` (or `'10 seconds'`) without per-target rows therefore cannot evict proofs younger than 1 minute.
+- **Implemented contract**:
+  - After excluding active-axis failures, `_admit` requires `(database_mask=0 OR database_policy=evict) AND (target_mask=0 OR target_policy=evict)`. Only failing scopes vote. A simultaneous mixed policy fails with `53000` and attempts no deletion; unanimous eviction can reclaim local proofs, while unanimous fail-open can omit work.
+  - Global fallback requires exactly `masks=ARRAY[4,0]`, so it never locks/deletes unrelated proofs to address an unresolved target quota.
+  - `_limits` inherits both overflow and minimum retention from the DB policy, with one minute only as the unconfigured DB default. `_trim_applied` reads `_limits(receipt_terminal.target)` and respects the greater of effective target and DB floors.
+- **Required evidence (`R22`, not executed)**: [010_admission_policy.sql](../tests/tap/010_admission_policy.sql) now includes both directions of backpressure/evict and fail-open/evict under `[4,4]`, unanimous positive cases, target-only eviction with a passing strict DB, no-eligible-local fallback and a five-second-old proof under inherited zero floor. A DELETE trigger increments a nontransactional sequence so even attempted cross-target deletes subsequently rolled back are observable. Explicit rows must retain the overflow and floor copied when first configured.
 
 ---
 
@@ -139,5 +169,5 @@ All functional, concurrency, migration, packaging, and benchmark requirements fo
 1. **Multi-major build & load**: Compile and load cleanly across PostgreSQL **15–19 × Linux `amd64`/`arm64`** (`R19`, `P01`–`P06`), distinguishing native vs. emulated execution.
 2. **Native & SQL state-machine suites**: Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --no-default-features --features pg<N> --test native` (including `admission.rs`, `plan.rs`, `delivery.rs`, and `io.rs`), and all pgTAP suites in [tests/tap/](../tests/tap) (`001`–`010`, including `R22`).
 3. **Real dual-Redis, concurrency, TLS/mTLS, Redis 6.0, and standby suites**: Run [tests/integration.py](../tests/integration.py), including `review.py`, `review_followup.py`, `review_second_round.py`, `review_admission.py`, `pooling.py`, `boundaries.py`, `identities.py`, `cases.py`, and `topology.py` against two independent disposable Redis instances and the full-duplex fault proxy.
-4. **Offline upgrade & logical restore parity (`R13`)**: Seed pending/dead and applied/retired work under **0.0.1**, seal/stop, replace the library offline, then run the direct update to **0.0.2**. Only after upgrade, seed `resync_state` (absent from 0.0.1) and pool/retention config. Assert fresh-install `extconfig` parity, preserved portable config and clean post-`pg_dump`/`pg_restore` runtime ledgers/quota seeding (`applied = 0`, `retired = 0`).
+4. **Offline upgrade & logical restore parity (`R13`)**: Seed pending/dead and applied/retired work under **0.0.1**, seal/stop, replace the library offline, then run the direct update to **0.0.2** (verifying zero `42P13` errors on `_seal`/`_finish`, final metadata and intact sender grants). Only after upgrade, seed `resync_state` (absent from 0.0.1) and pool/retention config. Assert fresh-install `extconfig` parity, preserved portable config and clean post-`pg_dump`/`pg_restore` runtime ledgers/quota seeding (`applied = 0`, `retired = 0`).
 5. **Full-duplex performance benchmarks (`B01`–`B06`)**: Execute against an independent unextended postmaster baseline with resolved PG binaries, reporting exact hardware, commit SHA, configuration, sustained rates, commit-to-ack percentiles, latch-vs-poll wake latency, and any uncovered branches.

@@ -21,6 +21,7 @@ $$;
 CREATE TRIGGER r22_count_trim BEFORE DELETE ON redis_async.receipt_terminal FOR EACH ROW EXECUTE FUNCTION demo.r22_count_trim();
 SELECT ok(NOT has_function_privilege('app','redis_async._quota_try_reserve(text,bigint,bigint,bigint)','EXECUTE'),'dimension masks are an internal entry point');
 SELECT ok(NOT has_function_privilege('app','redis_async._reserve_pair(text,bigint,bigint,bigint)','EXECUTE'),'paired reservations are an internal entry point');
+SELECT is((SELECT proconfig FROM pg_proc WHERE oid='redis_async._init_budget(text,bigint)'::regprocedure),ARRAY['search_path=pg_catalog'],'fresh compatibility helper has a pinned search path');
 
 SAVEPOINT dimensions;
 SELECT redis_async.configure_limits('{"active_rows":1,"active_bytes":1,"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
@@ -89,13 +90,85 @@ SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','both_full')$$,'53
 ROLLBACK TO precedence;
 
 SAVEPOINT inherited;
-SELECT redis_async.set_overflow_policy(NULL,'fail_open_resync') \gset
+SELECT redis_async.set_overflow_policy(NULL,'fail_open_resync','10 seconds') \gset
 SELECT is((SELECT overflow FROM redis_async._limits('admit_other')),'fail_open_resync','an absent target policy inherits DB overflow');
+SELECT is((SELECT minimum_retention FROM redis_async._limits('admit_other')),interval '10 seconds','an absent target policy inherits DB minimum retention');
 SELECT redis_async.configure_limits('{"active_rows":2}','admit_other') \gset
-SELECT redis_async.set_overflow_policy(NULL,'backpressure') \gset
+SELECT redis_async.set_overflow_policy(NULL,'backpressure','2 hours') \gset
 SELECT is((SELECT overflow FROM redis_async._limits('admit_other')),'fail_open_resync','an explicit policy row retains its copied overflow after DB changes');
+SELECT is((SELECT minimum_retention FROM redis_async._limits('admit_other')),interval '10 seconds','an explicit row retains the copied floor after DB changes');
 SELECT is((SELECT overflow FROM redis_async._limits('')),'backpressure','database fallback remains independently configurable');
 ROLLBACK TO inherited;
+
+SAVEPOINT both_terminal;
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}') \gset
+SELECT is(redis_async._reserve_pair('admit',1,512,1),ARRAY[4,4],'DB and target terminal exhaustion are both reported');
+SELECT redis_async.set_overflow_policy(NULL,'backpressure','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','evict_oldest_applied','0 seconds') \gset
+SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','db_strict_target_evict')$$,'53000','queue capacity exhausted','target eviction cannot bypass simultaneous DB backpressure');
+SELECT redis_async.set_overflow_policy(NULL,'evict_oldest_applied','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','backpressure','0 seconds') \gset
+SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','db_evict_target_strict')$$,'53000','queue capacity exhausted','DB eviction cannot bypass simultaneous target backpressure');
+SELECT redis_async.set_overflow_policy('admit','fail_open_resync','0 seconds') \gset
+SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','db_evict_target_open')$$,'53000','queue capacity exhausted','DB eviction cannot replace simultaneous target omission with proof deletion');
+SELECT redis_async.set_overflow_policy(NULL,'fail_open_resync','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','evict_oldest_applied','0 seconds') \gset
+SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','db_open_target_evict')$$,'53000','queue capacity exhausted','target eviction cannot replace simultaneous DB omission with proof deletion');
+SELECT ok(NOT (SELECT is_called FROM demo.r22_trim_attempts),'mixed simultaneous failures never attempt proof deletion');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit'),4::bigint,'mixed simultaneous failures preserve all successful proofs');
+SELECT ok(NOT EXISTS(SELECT FROM redis_async.resync_state WHERE target='admit'),'mixed strict failures do not record a false resync omission');
+SELECT redis_async.set_overflow_policy('admit','fail_open_resync','0 seconds') \gset
+SELECT ok(redis_async.enqueue('admit','admit','both_open') IS NULL,'both failing scopes can explicitly agree to omit work');
+SELECT ok(NOT (SELECT is_called FROM demo.r22_trim_attempts),'unanimous fail-open also leaves all proofs untouched');
+ROLLBACK TO both_terminal;
+
+SAVEPOINT both_evict;
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}') \gset
+SELECT redis_async.set_overflow_policy(NULL,'evict_oldest_applied','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','evict_oldest_applied','0 seconds') \gset
+SELECT ok(redis_async.enqueue('admit','admit','both_evict') IS NOT NULL,'both terminal failures can explicitly authorize local eviction');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit'),0::bigint,'unanimous eviction frees both scopes in one local trim');
+ROLLBACK TO both_evict;
+
+SAVEPOINT target_evict;
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
+SELECT redis_async.set_overflow_policy(NULL,'backpressure','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','evict_oldest_applied','0 seconds') \gset
+SELECT ok(redis_async.enqueue('admit','admit','target_evict') IS NOT NULL,'passing DB backpressure does not veto target-only eviction');
+ROLLBACK TO target_evict;
+
+SAVEPOINT no_global_fallback;
+SELECT redis_async.enqueue('admit_other','admit','eligible_other') AS eligible_other \gset
+SELECT redis_async._finish_at('admit_other',ARRAY[(:'eligible_other'::redis_async.receipt).seq],'applied',NULL,statement_timestamp()-interval '2 minutes') \gset
+SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
+SELECT redis_async.configure_limits('{"terminal_rows":5,"terminal_bytes":1280}') \gset
+SELECT redis_async.set_overflow_policy(NULL,'evict_oldest_applied','0 seconds') \gset
+SELECT redis_async.set_overflow_policy('admit','evict_oldest_applied','1 hour') \gset
+SELECT redis_async.set_overflow_policy('admit_other','backpressure','0 seconds') \gset
+SELECT is(redis_async._reserve_pair('admit',1,512,1),ARRAY[4,4],'both scopes remain full when target proofs are floor-protected');
+SELECT last_value AS trim_calls FROM demo.r22_trim_attempts \gset
+SELECT redis_async._quota_usage('') AS before_db \gset
+SELECT throws_ok($$SELECT redis_async.enqueue('admit','admit','no_futile_fallback')$$,'53000','queue capacity exhausted','a target with no eligible local proofs cannot use global fallback');
+-- Sequence increments survive subtransaction abort: row counts alone would
+-- miss pointless cross-target deletes that were subsequently rolled back.
+SELECT is((SELECT last_value FROM demo.r22_trim_attempts),:trim_calls::bigint,'unresolved target pressure attempts no cross-target deletion');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit_other'),1::bigint,'the other target retains its eligible proof');
+SELECT is(redis_async._quota_usage(''),:'before_db'::jsonb,'failed local eviction preserves all DB credits and counters');
+ROLLBACK TO no_global_fallback;
+
+SAVEPOINT inherited_recent_floor;
+SELECT ok(NOT EXISTS(SELECT FROM redis_async.quota_policy WHERE scope='admit_other'),'recent-floor fixture has no explicit target policy');
+SELECT redis_async.enqueue('admit_other','admit','recent') AS recent \gset
+SELECT redis_async._finish_at('admit_other',ARRAY[(:'recent'::redis_async.receipt).seq],'applied',NULL,statement_timestamp()-interval '5 seconds') \gset
+SELECT redis_async.set_overflow_policy(NULL,'evict_oldest_applied','0 seconds') \gset
+SELECT redis_async.configure_limits('{"terminal_rows":5,"terminal_bytes":1280}') \gset
+SELECT is((SELECT minimum_retention FROM redis_async._limits('admit_other')),interval '0 seconds','a zero DB floor has no hidden one-minute target minimum');
+SELECT ok(redis_async.enqueue('admit_other','admit','after_recent') IS NOT NULL,'DB-only terminal pressure can reclaim a recent proof using the inherited floor');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit_other'),0::bigint,'the recent target proof was actually evicted');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit'),4::bigint,'local recent-proof trim avoids unrelated target history');
+ROLLBACK TO inherited_recent_floor;
 
 SAVEPOINT global_eviction;
 SELECT redis_async.set_overflow_policy('admit','backpressure','0 seconds') \gset

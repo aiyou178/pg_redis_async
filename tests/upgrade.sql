@@ -16,6 +16,17 @@ SELECT ok(EXISTS(SELECT FROM pg_constraint WHERE conrelid='redis_async.target'::
 SELECT ok(NOT has_function_privilege('app','redis_async.set_target_pool(text,integer,integer)','EXECUTE'),'new pool API is not public');
 SELECT ok(NOT has_function_privilege('app','redis_async.set_retention(interval,interval)','EXECUTE'),'new retention API is not public');
 SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'schema ABI is explicit');
+SELECT is((SELECT pg_get_function_result('redis_async._seal(jsonb)'::regprocedure)),'boolean','changed seal return type is recreated during upgrade');
+SELECT is((SELECT proargnames FROM pg_proc WHERE oid='redis_async._finish(text,bigint[],text,text)'::regprocedure),ARRAY['t','ids','s','why'],'changed finish parameter name is recreated during upgrade');
+SELECT ok(has_function_privilege(coalesce(nullif(current_setting('pg_redis_async.sender_role',true),''),'redis_async_sender'),'redis_async._seal(jsonb)','EXECUTE'),'the configured sender regains seal execution after recreation');
+SELECT ok(NOT has_function_privilege('app','redis_async._seal(jsonb)','EXECUTE'),'recreated seal is not public');
+SELECT ok(NOT has_function_privilege(coalesce(nullif(current_setting('pg_redis_async.sender_role',true),''),'redis_async_sender'),'redis_async._finish(text,bigint[],text,text)','EXECUTE'),'finish remains internal after recreation');
+SELECT is((SELECT proconfig FROM pg_proc WHERE oid='redis_async._init_budget(text,bigint)'::regprocedure),ARRAY['search_path=pg_catalog'],'upgraded compatibility helper has the fresh-install search path');
+SELECT ok(NOT EXISTS(SELECT FROM redis_async.target t LEFT JOIN redis_async.quota_policy q ON q.scope=t.name WHERE q.scope IS NULL),'all legacy targets have explicit migrated quota policies');
+SELECT is((SELECT overflow FROM redis_async.quota_policy WHERE scope='a'),'backpressure','legacy target migration retains strict overflow');
+SELECT redis_async.set_overflow_policy(NULL,'fail_open_resync','0 seconds') \gset
+SELECT is((SELECT overflow FROM redis_async._limits('a')),'backpressure','legacy explicit policy does not inherit a later DB overflow change');
+SELECT is((SELECT minimum_retention FROM redis_async._limits('a')),interval '1 minute','legacy explicit policy retains its migrated floor');
 SELECT is((SELECT count(*) FROM redis_async.outbox_active WHERE logical_key IN ('upgrade_pending','upgrade_dead')),2::bigint,'queued and dead obligations survive additive upgrade');
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass),'p','terminal history is partitioned');
 SELECT is((SELECT pg_typeof(roles)::text FROM redis_async.policy LIMIT 1),'text[]','policies store portable role names');

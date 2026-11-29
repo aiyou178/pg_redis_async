@@ -116,6 +116,15 @@ for match in re.finditer(
 ):
     s += match.group()
 for file in ["config.sql", "api.sql", "sender.sql"]:
+    if file == "sender.sql":
+        # CREATE OR REPLACE cannot change a return type or an existing input
+        # parameter name. Recreate these private 0.0.1 functions explicitly;
+        # RESTRICT preserves dependent consumer objects by aborting the upgrade.
+        # The authoritative grants.sql below restores sender-only execution.
+        s += """
+DROP FUNCTION IF EXISTS redis_async._seal(jsonb);
+DROP FUNCTION IF EXISTS redis_async._finish(text,bigint[],text,text);
+"""
     content = (
         (root / "sql" / file)
         .read_text()
@@ -124,8 +133,12 @@ for file in ["config.sql", "api.sql", "sender.sql"]:
     s += "\n" + content
 s += """
 DROP FUNCTION IF EXISTS redis_async._reserve(text,integer);
-CREATE OR REPLACE FUNCTION redis_async._init_budget(s text,n bigint) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$;
 """
+s += (
+    re.search(r"CREATE FUNCTION redis_async\._init_budget\(.*?\$\$;\n", storage, re.S)
+    .group()
+    .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+)
 for name in ["retention_policy", "quota_policy", "access_policy", "security_policy"]:
     s += f"SELECT pg_catalog.pg_extension_config_dump('redis_async.{name}','');\n"
 s += "\n" + (root / "sql/grants.sql").read_text()

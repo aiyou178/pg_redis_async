@@ -11,7 +11,7 @@ CREATE FUNCTION redis_async._projector_digest(f oid) RETURNS text LANGUAGE sql S
 $$;
 CREATE FUNCTION redis_async._limits(s text) RETURNS SETOF redis_async.quota_policy LANGUAGE sql STABLE SET search_path=pg_catalog,redis_async,pg_temp AS $$
  SELECT * FROM quota_policy WHERE scope=s
- UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,coalesce((SELECT overflow FROM quota_policy WHERE scope=''),'backpressure'),interval '1 minute' WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
+ UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,coalesce((SELECT overflow FROM quota_policy WHERE scope=''),'backpressure'),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=''),interval '1 minute') WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
 $$;
 CREATE FUNCTION redis_async._quota_init(scp text DEFAULT NULL) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
@@ -81,8 +81,8 @@ BEGIN
  masks:=_reserve_pair(t,n,b,r);
  IF masks=ARRAY[0,0] THEN RETURN true;END IF;
  IF r>0 AND ((masks[1]|masks[2])&3)=0 AND
-    (((masks[1]&4)<>0 AND dbq.overflow='evict_oldest_applied') OR
-     ((masks[2]&4)<>0 AND q.overflow='evict_oldest_applied')) THEN
+    (masks[1]=0 OR dbq.overflow='evict_oldest_applied') AND
+    (masks[2]=0 OR q.overflow='evict_oldest_applied') THEN
   -- The exception block is a savepoint: a failed retry must roll back every
   -- speculative deletion, ledger debit, state change and private quota credit.
   BEGIN
@@ -90,9 +90,10 @@ BEGIN
    trimmed:=_trim_applied(t,trim_budget);
    masks:=_reserve_pair(t,n,b,r);
    IF masks=ARRAY[0,0] THEN RETURN true;END IF;
-   -- Only actual DB terminal pressure under DB eviction authorizes global
-   -- fallback. Local and global trimming share a single bounded row budget.
-   IF ((masks[1]|masks[2])&3)=0 AND (masks[1]&4)<>0 AND
+   -- Other targets cannot free this target's terminal quota. Global fallback
+   -- requires DB-only terminal pressure after local trim has satisfied target.
+   -- Both steps share one budget; passing scopes do not authorize eviction.
+   IF masks=ARRAY[4,0] AND
       dbq.overflow='evict_oldest_applied' AND trimmed<trim_budget THEN
     PERFORM _trim_applied(NULL,trim_budget-trimmed);
     masks:=_reserve_pair(t,n,b,r);

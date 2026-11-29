@@ -2,6 +2,12 @@
 
 ## 0.0.2 — Unreleased
 
+- Recreate changed internal function signatures during the direct upgrade,
+  restore sender grants and pin the compatibility helper search path.
+- Require eviction consent from every failing scope, skip futile cross-target
+  trimming and inherit database minimum retention on unconfigured targets.
+- Extend R13/R22 upgrade and pgTAP cases for signature/grant preservation,
+  simultaneous terminal pressure and recent-proof retention inheritance.
 - Dimension-aware, scope-specific overflow decisions; speculative applied-proof
   eviction rolls back if admission cannot succeed.
 - Commit publishes only the final surviving limit per shared quota scope.
