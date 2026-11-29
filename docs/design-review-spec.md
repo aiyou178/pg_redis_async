@@ -9,9 +9,9 @@ Scope: Consolidated review and remediation contract covering [docs/design/pg_red
 
 ## 1. Executive Summary & Release Readiness
 
-The 0.0.2 source includes remediations for **F-01–F-37**. Production mappings cover the direct upgrade, transactional admission and delivery contracts; F-37 aligns R22 assertions with the actual monitoring interface. Sections 3–4 map the implementation and required testcases; Section 5 retains all execution gates. Static implementation coverage does not establish release readiness.
+The 0.0.2 source includes remediations for **F-01–F-38**. Production mappings cover the direct upgrade, transactional admission and delivery contracts; F-37 aligns R22 assertions with the actual monitoring interface. Sections 3–4 map the implementation and required testcases; Section 5 retains all execution gates. Static implementation coverage does not establish release readiness.
 
-Summary of `F-32`–`F-37` implementation status:
+Summary of `F-32`–`F-38` implementation status:
 
 | Severity | ID | Source status | Area | Summary |
 | --- | --- | --- | --- | --- |
@@ -21,6 +21,7 @@ Summary of `F-32`–`F-37` implementation status:
 | **P0** | [F-35](#f-35-direct-001--002-upgrade-fails-with-42p13-on-_seal-and-_finish) | Implemented; evidence gated | SQL Upgrade | Recreate `_seal` (`void → boolean`) and `_finish` (`st → s`) before appending authoritative sender definitions, restore grants, pin the compatibility helper path and document migrated explicit policies. |
 | **P2** | [F-36](#f-36-simultaneous-terminal-eviction-policy-bypass-and-uninherited-retention-floor) | Implemented; evidence gated | Admission / Overflow | Every failing scope must authorize eviction; cross-target fallback requires `[4,0]`; targets without a policy row inherit database overflow and minimum retention. |
 | **P1** | [F-37](#f-37-pgtap-r22-global-eviction-assertion-queries-nonexistent-stats-column-active_rows) | Implemented; evidence gated | pgTAP / `R22` | Global-eviction assertions query `_quota_usage` for actual active rows, plus public `stats().pending` and `stats().limits.quota.active_rows`. |
+| **P1** | [F-38](#f-38-native-worker-statistics-must-reach-autovacuum-while-the-sender-lives) | Implemented; evidence gated | Worker / Autovacuum | Report cumulative statistics outside worker transactions and during idle sweeps; verify sender-only inserts reach automatic maintenance without replacing the sender. |
 
 ---
 
@@ -77,7 +78,7 @@ The prior 31 findings and follow-up hardening fixes are mapped below to current 
 | **F-11** | P2 | Oversubscribed multi-DB deployments thrashed with fixed 5 s `SIGTERM` rotation. | Work-aware fair scheduling with graceful batch drain and periodic idle database probes ([src/worker.rs](../src/worker.rs)). | `R11` |
 | **F-12** | P2 | Fragile role OIDs, missing `effective` role mode, privacy/reader controls, and hardcoded sender role. | Policies store `rolname`; explicit `session`/`effective` authorization, `grant_receipt_reader`, `unknown`/`error` privacy modes, configurable `sender_role`, and `pg_monitor` redaction ([sql/storage.sql](../sql/storage.sql), [sql/config.sql](../sql/config.sql), [sql/api.sql](../sql/api.sql)). | `R08`, `R09`, `R10` |
 | **F-13** | P2 | 10 ms `pg_sleep` polling waits, narrow Redis command set, and sparse stats. | Latch-driven waits ([src/shared.rs](../src/shared.rs)), expanded Redis commands (`set`/`hset`/`hdel`/`sadd`/`srem`/`zadd`/`zrem`/`json_set`/`del`, `min_version`, `Expiry` modes), non-overlapping latency buckets, and live pool/latency/abort metrics. | `R16`, `R17`, `B06` |
-| **F-14** | P2 | Spec-to-implementation drift across docs, READMEs, and code limits. | Aligned design contract, acceptance matrix, READMEs, and SQL/Rust bounds. | `A01`–`A33`, `R01`–`R22` |
+| **F-14** | P2 | Spec-to-implementation drift across docs, READMEs, and code limits. | Aligned design contract, acceptance matrix, READMEs, and SQL/Rust bounds. | `A01`–`A34`, `R01`–`R22` |
 | **F-15** | P0 | Defaulting launcher to `template1` blocked `CREATE DATABASE` cluster-wide. | Database-free launcher attaches with `BackgroundWorkerInitializeConnection(NULL, NULL, 0)` and scans shared `pg_database` directly ([src/worker.rs](../src/worker.rs)). | `R12` |
 | **F-16** | P0 | Upgrade script included runtime tables in `pg_extension_config_dump`, corrupting post-restore quotas. | `scripts/generate_upgrade.py` and generated SQL exclude all runtime ledgers, views, and `resync_state` from `pg_extension_config_dump`, matching fresh `extconfig` parity. | `R13` |
 | **F-17** | P0 | UTC midnight partition race (`23514`) and `ACCESS EXCLUSIVE` partition DDL inside ACK/clean paths. | `_finish` samples one timestamp passed to `_finish_at`; `_ensure_terminal_partition` creates standalone checked tables before `ATTACH PARTITION`; `_maintain_partitions` runs in a separate `NOWAIT` transaction ([sql/sender.sql](../sql/sender.sql)). | `R14` |
@@ -171,9 +172,16 @@ Two additional hardening fixes accompany `F-25`–`F-31`:
 
 ---
 
+### F-38: Native Worker Statistics Must Reach Autovacuum While the Sender Lives
+
+- **Severity**: **P1**, cumulative statistics and maintenance visibility.
+- **Defect**: Committing through `BackgroundWorker::transaction` alone does not publish pending cumulative DML/WAL statistics. Terminal rows written only by a long-lived sender can remain invisible to relation statistics until process exit, preventing timely autovacuum/autoanalyze and misleading capacity measurements.
+- **Implemented contract**: The common worker transaction wrapper calls PostgreSQL `pgstat_report_stat(false)` after commit or abort, outside the transaction and after restoring the PG15/16 restricted security context. Idle configuration sweeps use the same path; PostgreSQL controls non-forced reporting frequency. Shared admission counters remain independent of relation statistics.
+- **Required evidence (`A34`)**: A fresh terminal partition receives only a real sender's first applied receipt. With no further enqueue and the same sender PID, its insert count becomes visible. Functional fixtures temporarily shorten autovacuum naptime and lower only that partition's vacuum/analyze thresholds, require both automatic maintenance counters to increase, then restore the settings. Benchmark fixtures preserve ordinary defaults and record relation sizes/statistics separately from total business-database size.
+
 ## 5. Release Verification & Benchmark Gate
 
-All functional, concurrency, migration, packaging, and benchmark requirements for **0.0.2** are defined in [docs/acceptance.md](acceptance.md) (`A01`–`A33`, `P01`–`P06`, `R01`–`R22`, `B01`–`B06`). Review the gates below against the exact-revision CI/task artifacts. Distinguish passing automation from uncovered testcase branches and unmet performance goals:
+All functional, concurrency, migration, packaging, and benchmark requirements for **0.0.2** are defined in [docs/acceptance.md](acceptance.md) (`A01`–`A34`, `P01`–`P06`, `R01`–`R22`, `B01`–`B06`). Review the gates below against the exact-revision CI/task artifacts. Distinguish passing automation from uncovered testcase branches and unmet performance goals:
 
 1. **Multi-major build & load**: Compile and load cleanly across PostgreSQL **15–19 × Linux `amd64`/`arm64`** (`R19`, `P01`–`P06`), distinguishing native vs. emulated execution.
 2. **Native & SQL state-machine suites**: Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --no-default-features --features pg<N> --test native` (including `admission.rs`, `plan.rs`, `delivery.rs`, and `io.rs`), and all pgTAP suites in [tests/tap/](../tests/tap) (`001`–`010`, including `R22` and the corrected F-37 monitoring assertions).

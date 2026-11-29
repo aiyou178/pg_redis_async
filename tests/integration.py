@@ -478,6 +478,11 @@ def run(
             "PASS inert installation, explicit targets, verified TLS/auth/select and exact wait",
             flush=True,
         )
+        from review_followup import cumulative_statistics
+
+        stats_worker = cumulative_statistics(
+            c, q, require_autovacuum=not benchmark_case
+        )
         if benchmark_case:
             from benchmarks import benchmark
 
@@ -507,6 +512,9 @@ def run(
         from pooling import pooling
 
         pooling(c, q, enqueue, wait, redis)
+        from review_followup import autonomous_vacuum
+
+        autonomous_vacuum(c, q, stats_worker)
         from review import (
             review,
             sql_faults_and_projection,

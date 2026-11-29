@@ -1,6 +1,6 @@
 # pg_redis_async 设计契约
 
-本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。下一目标版本为 **0.0.2**，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)维护 0.0.2 的统一评审基线及 `F-01`–`F-37` 源码与用例映射；静态映射不构成已编译或已执行验证。
+本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。下一目标版本为 **0.0.2**，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)维护 0.0.2 的统一评审基线及 `F-01`–`F-38` 源码与用例映射；静态映射不构成已编译或已执行验证。
 
 ## 1. 责任边界与拓扑
 
@@ -140,6 +140,8 @@ stats 计数从原子共享读；最老 pending/retained 用索引定位（SQL m
 
 公开监控的 `limits->>'active_rows'` 是配置上限，`limits->'quota'->>'active_rows'` 是实际预留用量，包含开放事务；stats 没有顶层 active_rows 列。pending/retry/dead 列分别描述工作状态，不将配置上限用作当前用量。R22 对实际预留、公开 pending 和嵌套 quota 分别断言，避免验收脚本与接口形状漂移。
 
+原生 worker 每次事务提交/中止后在事务外调用 PostgreSQL `pgstat_report_stat(false)`；周期性空闲 sweep 也走该路径，采用 PostgreSQL 自身的统计节流，不能依赖进程退出刷新累计 DML/WAL 统计。终态只由 sender 写入时，autovacuum/autoanalyze 仍须看到插入、删除及修改计数；共享配额计数不替代 PostgreSQL 关系统计。A34 使用真实 sender 与 autovacuum 验证此契约。
+
 ## 11. 升级、恢复与发布边界
 
 schema ABI 2 独立于包版本。兼容的 additive UPDATE 可保留 pending/retry/dead/终态，但要求暂停封印、sender 停止/移出 allowlist、advisory 独占和 admission 锁。0.0.2 提供从已发布 0.0.1 的单跳 `pg_redis_async--0.0.1--0.0.2.sql` 升级，由 generate_upgrade.py 从权威 SQL 源生成，包含 pool/retention、角色名称、配额配置、双账本和 terminal 分区迁移，不依赖未发布的中间版本；凡返回类型或参数名变化的内部函数（如 `_seal`、`_finish`）须先 `DROP FUNCTION` 再重建并由末尾授权脚本恢复权限（见 `F-35`）。由旧 `budget` 迁移出的既有目标会落盘显式 `quota_policy` 行（默认 `backpressure`），后续不会自动继承库级 overflow 变更，需按需显式调整。须校验 extconfig 与全新安装完全一致。旧版本不含 resync_state：先保留旧库 pending/dead/终态再升级，升级后注入运行态重建请求，再验证逻辑 dump/restore 不携带该状态。既有 projector 缺少固定 search_path 时明确拒绝并给出修复提示；动态库替换仍须 PG 停机。二进制兼容性、所有 major 构建/迁移需按验收矩阵实际执行；源码存在不构成已通过。
@@ -148,6 +150,6 @@ DROP EXTENSION / schema 保持更严格：空逐票和 dirty 工作、旧 writer
 
 ## 12. 验收与未验证边界
 
-A01–A33/P01–P06 与评审 R01–R22/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；执行结果保留在对应源码提交和 payload 校验和的 CI/任务产物中。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断；自动化通过不代表同一用例的全部分支或性能目标均已满足。
+A01–A34/P01–P06 与评审 R01–R22/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；执行结果保留在对应源码提交和 payload 校验和的 CI/任务产物中。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断；自动化通过不代表同一用例的全部分支或性能目标均已满足。
 
 性能目标（2,000 keys/s、低延迟 wait、500 receipts/s 长 retention 等）是测量/验收目标，不是能力承诺。benchmark driver 提供独立无扩展 postmaster 基线、负载和采样入口，不代替完整的网络 RTT、CPU/WAL/磁盘与长期 equilibrium 分析；每项必须记录配置、持续时间及未覆盖分支。

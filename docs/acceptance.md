@@ -69,6 +69,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | A31 | 独占 A/B；可用 CLIENT LIST/KILL；min=0 和多连接池 | min/max 配置、相同值、NULL/负值/越界、savepoint rollback、仅 B 缩容、杀死连接；用 CLIENT LIST 观察实际连接 ID；设置 min=0，停止所有 enqueue，等待 60 秒空闲窗口及 5 秒检查周期后再入队 | min/max 生效且有界、健康连接复用、B 旧连接关闭而 A epoch 不变；min=0 可按需连接；修复不突破上限；多连接下丢回复/迟到写入仍 fencing；无新写入时池仍回收超出 min 的空闲连接，重新入队可按需补连且不安装旧 epoch |
 | A32 | 管理员/普通角色；终态及活跃状态；可逻辑 dump/restore | 设置/回滚保留窗口，终态跨过独立窗口，缩短/延长、逻辑 dump/restore；覆盖零值、负值、NULL、无限值、日历月/年和清理 batch 边界 | applied/retired 独立过期，清理后 unknown，不删 pending/retry/dead；预算准确；配置恢复但 sender 惰性；无限/日历月及非正值拒绝；普通角色不可修改；回滚恢复旧配置；清理从 1,000 行自适应至 10,000 行/轮，软时间预算可配置；完整过期日分区可 DROP；增长窗口不能恢复已删除证明 |
 | A33 | 匹配 major/CPU 的旧布局包与当前 ABI2 包；allowlist 为空或已安全移除 | 私有安装先启动旧布局，保留 pending/dead/终态与配额，暂停封印停止后换当前库并执行 SQL 升级 | 版本匹配、目标/终态回执/授权/配额保留；旧目标默认池 1/1；新管理 API 非 PUBLIC；不自动恢复投递 |
+| A34 | 新安装，终态表只有真实 sender 写入；不由管理员写终态或执行 VACUUM/ANALYZE | 首票 applied 后停止 enqueue，从独立连接观察子分区 `pg_stat_all_tables.n_tup_ins`；功能测试将 autovacuum naptime 缩为 1 秒，并临时降低该分区的插入 vacuum/analyze 阈值 | sender PID 不变、无新 enqueue 时累计统计仍发布；autovacuum_count 与 autoanalyze_count 增长；测试恢复分区 reloptions。不能依赖 sender 退出才发布统计。基准保持默认 naptime，分开记录扩展表/索引与业务表占用 |
 
 ## 构建、打包与升级用例
 
@@ -102,7 +103,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | 离线升级 | [upgrade.py](../tests/upgrade.py)、[upgrade.sql](../tests/upgrade.sql) | 停机换库后通过 pgTAP 检查升级状态 |
 | 安装器兼容性 | [test_packaging.py](../tests/test_packaging.py) | 覆盖版本、major、CPU 拒绝行为 |
 
-执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A33 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
+执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A34 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
 
 ## 设计评审回归用例 R01–R22
 

@@ -66,7 +66,7 @@ fn tx<R, F: FnOnce() -> R + UnwindSafe + RefUnwindSafe>(f: F) -> Option<R> {
     };
     #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
     let call = f;
-    pg_sys::PgTryBuilder::new(|| Some(BW::transaction(call)))
+    let result = pg_sys::PgTryBuilder::new(|| Some(BW::transaction(call)))
         .catch_others(|_| {
             unsafe {
                 pg_sys::AbortCurrentTransaction();
@@ -79,7 +79,15 @@ fn tx<R, F: FnOnce() -> R + UnwindSafe + RefUnwindSafe>(f: F) -> Option<R> {
             );
             None
         })
-        .execute()
+        .execute();
+    // BW::transaction commits/aborts but does not perform tcop's idle stats
+    // reporting. Publish cumulative DML/WAL counters outside the transaction,
+    // including on otherwise idle sweeps, so autovacuum can see sender work.
+    // PostgreSQL throttles non-forced reporting to its normal minimum interval.
+    unsafe {
+        pg_sys::pgstat_report_stat(false);
+    }
+    result
 }
 fn warn_limited(msg: &'static str) {
     thread_local! {static LAST:std::cell::RefCell<HashMap<&'static str,Instant>>=std::cell::RefCell::new(HashMap::new());}

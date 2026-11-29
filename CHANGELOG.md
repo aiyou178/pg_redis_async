@@ -2,6 +2,10 @@
 
 ## 0.0.2 — Unreleased
 
+- Publish native worker cumulative statistics after transactions and on idle
+  sweeps so autovacuum and autoanalyze can observe sender-only terminal writes.
+- Exercise live-sender statistics/autovacuum and record per-relation size and
+  statistics in benchmark artifacts.
 - Replan exact receipt lookups across concurrent terminal-partition attachment
   without splitting the active/terminal snapshot.
 - Qualify restricted senders through the definer settings API without granting

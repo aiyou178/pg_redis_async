@@ -48,6 +48,68 @@ class RedisWire:
         self.socket.close()
 
 
+def cumulative_statistics(c, q, require_autovacuum):
+    """A34: only the live sender has inserted the first terminal receipt."""
+    worker = q("SELECT worker_pid FROM redis_async.stats('a')")
+    partition = q(
+        "SELECT tableoid::regclass::text FROM redis_async.receipt_terminal LIMIT 1"
+    )
+    assert partition
+    # No admin writes or worker replacement can publish the sender's pending
+    # counters on its behalf. Stop enqueueing and watch its idle loop flush.
+    eventually(
+        lambda: q(
+            "SELECT n_tup_ins FROM pg_stat_all_tables WHERE relid=%s::regclass",
+            partition,
+        )
+        >= 1
+    )
+    assert q("SELECT worker_pid FROM redis_async.stats('a')") == worker
+    if require_autovacuum:
+        from psycopg import sql
+
+        c.execute("ALTER SYSTEM SET autovacuum_naptime='1s'")
+        c.execute("SELECT pg_reload_conf()")
+        table = q("SELECT relname FROM pg_class WHERE oid=%s::regclass", partition)
+        c.execute(
+            sql.SQL(
+                "ALTER TABLE {}.{} SET (autovacuum_vacuum_insert_threshold=0, autovacuum_vacuum_insert_scale_factor=0, autovacuum_analyze_threshold=0, autovacuum_analyze_scale_factor=0)"
+            ).format(sql.Identifier("redis_async"), sql.Identifier(table))
+        )
+    print(
+        "PASS live sender publishes cumulative DML statistics without new enqueue",
+        flush=True,
+    )
+    return worker, partition
+
+
+def autonomous_vacuum(c, q, fixture):
+    """The functional fixture uses a one-second autovacuum naptime."""
+    worker, partition = fixture
+    eventually(
+        lambda: q(
+            "SELECT autovacuum_count>0 AND autoanalyze_count>0 FROM pg_stat_all_tables WHERE relid=%s::regclass",
+            partition,
+        ),
+        seconds=30,
+    )
+    assert q("SELECT worker_pid FROM redis_async.stats('a')") == worker
+    from psycopg import sql
+
+    table = q("SELECT relname FROM pg_class WHERE oid=%s::regclass", partition)
+    c.execute(
+        sql.SQL(
+            "ALTER TABLE {}.{} RESET (autovacuum_vacuum_insert_threshold, autovacuum_vacuum_insert_scale_factor, autovacuum_analyze_threshold, autovacuum_analyze_scale_factor)"
+        ).format(sql.Identifier("redis_async"), sql.Identifier(table))
+    )
+    c.execute("ALTER SYSTEM RESET autovacuum_naptime")
+    c.execute("SELECT pg_reload_conf()")
+    print(
+        "PASS autovacuum and autoanalyze observe live sender-only receipt writes",
+        flush=True,
+    )
+
+
 def launcher_startup(connect):
     """R12: the launcher has no database session, even with a missing name."""
     with connect("postgres") as c:

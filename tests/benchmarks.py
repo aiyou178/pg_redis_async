@@ -261,6 +261,7 @@ def benchmark(
         error_samples = []
         time_series = []
         next_sample = time.monotonic()
+        next_relations = time.monotonic()
         cpu_before = [redis(i, "INFO", "cpu") for i in range(2)]
         submitted = 0
         committed_after_window = 0
@@ -287,6 +288,19 @@ def benchmark(
         stats_before = measure.execute(
             "SELECT to_jsonb(s) FROM pg_stat_database s WHERE datname=%s", (database,)
         ).fetchone()[0]
+
+        def relations():
+            return measure.execute(
+                """SELECT jsonb_agg(jsonb_build_object(
+                  'table',relname,'inserted',n_tup_ins,'updated',n_tup_upd,'deleted',n_tup_del,
+                  'live_tuples_estimate',n_live_tup,'dead_tuples_estimate',n_dead_tup,
+                  'autovacuum_count',autovacuum_count,'autoanalyze_count',autoanalyze_count,
+                  'heap_bytes',pg_relation_size(relid),'index_bytes',pg_indexes_size(relid),
+                  'total_bytes',pg_total_relation_size(relid))ORDER BY relname)
+                FROM pg_stat_user_tables WHERE schemaname='redis_async'"""
+            ).fetchone()[0]
+
+        relations_before = relations() if extended else None
         stop = threading.Event()
         fan_in = (
             threading.Barrier(writers + 1, timeout=20)
@@ -530,6 +544,9 @@ def benchmark(
                                 ).fetchone()[0],
                             }
                         )
+                        if case == "B03" and time.monotonic() >= next_relations:
+                            time_series[-1]["relations"] = relations()
+                            next_relations = time.monotonic() + 30
                         next_sample = time.monotonic() + max(1, seconds / 4096)
                     # Sample private-cluster PG PIDs. Missing /proc is explicit
                     # (e.g. macOS); this is not an exact process-accounting tool.
@@ -630,6 +647,8 @@ def benchmark(
                 "SELECT to_jsonb(s) FROM pg_stat_database s WHERE datname=%s",
                 (database,),
             ).fetchone()[0],
+            "relations_before": relations_before,
+            "relations_after": relations() if extended else None,
             "drain_seconds": drain_seconds,
             "convergence": convergence,
             "remaining": measure.execute(
@@ -714,6 +733,7 @@ def benchmark(
                 "Client confirmation timing starts after commit returns; very fast ACKs can precede that point.",
                 "Latency quantiles use bounded uniform reservoirs; exact observation/sample counts are included.",
                 "Confirmation latency quantiles include applied waits only; wait_outcomes separately counts timeouts and terminal outcomes.",
+                "Relation tuple counts are PostgreSQL statistics estimates; database_bytes also includes the benchmark's business table.",
                 "No benchmark goal is auto-declared passed.",
             ],
         }
