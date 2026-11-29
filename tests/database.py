@@ -46,25 +46,34 @@ def installation(root, package, previous=None):
 
 def contracts(pg, socket, pgtap_sql=None):
     tests = Path(__file__).parent
-    with psycopg.connect(
-        dbname="contracts",
-        user="postgres",
-        host=str(socket),
-        port=5432,
-        autocommit=True,
-    ) as connection:
-        connection.execute("CREATE EXTENSION pg_redis_async")
-        if pgtap_sql:
-            connection.execute(pgtap_sql.read_text())
-        else:
-            connection.execute("CREATE EXTENSION pgtap")
-        for target in ("a", "b"):
-            connection.execute(
-                "SELECT redis_async.configure_target(%s,%s)",
-                (target, f"tap-{target}.invalid"),
-            )
-        connection.execute((tests / "consumer.sql").read_text())
-    tap(pg, socket, "contracts", sorted(tests.glob("tap/*.sql")))
+    options = dict(user="postgres", host=str(socket), port=5432, autocommit=True)
+    failures = []
+    with psycopg.connect(dbname="postgres", **options) as admin:
+        for index, file in enumerate(sorted(tests.glob("tap/*.sql"))):
+            # Transaction/lifecycle cases intentionally COMMIT. Give each file
+            # a fresh database so receipts, retired targets and limits cannot
+            # change another file's capacity or state-machine preconditions.
+            if index:
+                admin.execute("DROP DATABASE contracts")
+                admin.execute("CREATE DATABASE contracts")
+            with psycopg.connect(dbname="contracts", **options) as connection:
+                connection.execute("CREATE EXTENSION pg_redis_async")
+                if pgtap_sql:
+                    connection.execute(pgtap_sql.read_text())
+                else:
+                    connection.execute("CREATE EXTENSION pgtap")
+                for target in ("a", "b"):
+                    connection.execute(
+                        "SELECT redis_async.configure_target(%s,%s)",
+                        (target, f"tap-{target}.invalid"),
+                    )
+                connection.execute((tests / "consumer.sql").read_text())
+            try:
+                tap(pg, socket, "contracts", [file])
+            except subprocess.CalledProcessError:
+                failures.append(file.name)
+    if failures:
+        raise RuntimeError("pgTAP failed: " + ", ".join(failures))
 
 
 def tap(pg, socket, database, files):

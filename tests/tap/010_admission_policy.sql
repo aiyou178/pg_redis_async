@@ -208,5 +208,8 @@ SELECT is((redis_async._quota_usage('')->>'reserved_terminal_rows')::bigint,1::b
 SELECT is((redis_async._quota_usage('admit')->>'total_clean_deleted')::bigint,4::bigint,'retired scope cleanup is accounted once');
 SELECT is((SELECT coalesce(sum(applied+retired),0)::bigint FROM redis_async.terminal_partition_counts),(SELECT count(*) FROM redis_async.receipt_terminal),'proactive cleanup keeps net ledgers equal to history');
 ROLLBACK TO retired_cleanup;
+-- Keep the last assertion outside the rolled-back savepoint, as in the
+-- transaction suite: pgTAP's current-test bookkeeping is transactional too.
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit'),4::bigint,'savepoint rollback restores proofs removed by proactive cleanup');
 SELECT * FROM finish();
 ROLLBACK;
