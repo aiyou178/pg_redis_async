@@ -942,7 +942,10 @@ DECLARE
 BEGIN
   PERFORM
     _check_receipts ($1);
-  FOR item IN
+  -- A wait can span ATTACH PARTITION. Replan this fixed lookup each time:
+  -- a cached empty/older partition tree can otherwise omit a new proof even
+  -- after the same snapshot sees its outbox deletion. Values stay bound.
+  FOR item IN EXECUTE $receipt_lookup$
   SELECT
     x.target,
     x.seq,
@@ -984,7 +987,7 @@ BEGIN
     x.seq)
 ORDER BY
   x.target,
-  x.seq LOOP
+  x.seq $receipt_lookup$ USING $1 LOOP
     IF item.owner_role IS NOT NULL AND item.owner_role <> who AND NOT can_read THEN
       IF coalesce((SELECT receipt_privacy FROM security_policy),'unknown')='error' THEN RAISE EXCEPTION 'receipt unavailable' USING ERRCODE='42501'; END IF;
       item.status:='unknown';item.reason:='not_found';item.next_attempt_at:=NULL;

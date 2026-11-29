@@ -465,7 +465,11 @@ def run(
         a = enqueue(c, "a", "one")
         assert wait("a", a, 50) == "timeout"
         configure_allow("queue")
-        assert wait("a", a) == "applied"
+        initial_wait = q(
+            "SELECT to_jsonb(redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt],15000))",
+            a,
+        )
+        assert initial_wait["outcome"] == "applied", initial_wait
         assert redis(0, "GET", "demo:one") == "first" and not redis(
             1, "GET", "demo:one"
         )
@@ -715,6 +719,25 @@ def run(
         )
         c.close()
     except BaseException:
+        if started:
+            try:
+                with connect() as diagnostic:
+                    diagnostic.execute("SET statement_timeout='1s'")
+                    states = diagnostic.execute(
+                        "SELECT target_name,pending,retry,dead,applied,retired,failures,error_code,generation,sealed,epoch,in_flight,worker_pid,limits->'pool',limits->'metrics' FROM redis_async.stats()"
+                    ).fetchall()
+                    workers = diagnostic.execute(
+                        "SELECT pid,backend_type,state,wait_event_type,wait_event FROM pg_stat_activity WHERE backend_type LIKE 'pg_redis_async%'"
+                    ).fetchall()
+                    print(
+                        "FAILURE aggregate target/worker diagnostics: "
+                        + json.dumps(
+                            {"targets": states, "workers": workers}, default=str
+                        ),
+                        flush=True,
+                    )
+            except Exception:
+                pass
         for h in hosts:
             subprocess.run(["docker", "logs", "--tail", "5", h], check=False)
         if log.exists():

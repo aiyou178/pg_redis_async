@@ -27,7 +27,7 @@ flowchart LR
 - `enqueue` / `enqueue_batch` 与 DML 同事务，logged 行和本地票收集均遵从顶层与 savepoint 回滚。提交回调只发本地唤醒提示，不做 DNS/TLS/Redis 网络。
 - `(target,seq)` 为精确票。序号可以先分配后提交、乱序提交或留下空洞，任何最大值、水位或区间都不能证明单票成功。
 - `transaction_receipts(targets)` 在原 DML 事务最后收集最终存活票。提交后可以换同库、同授权主体的池连接等待；不依赖原 backend。
-- `receipt_status` 在同一 SQL 快照联合查 active/terminal，避免 ACK 迁移的假 unknown。`wait_synced` 要求 READ COMMITTED；只有全 applied 返回 applied，pending 到时为 timeout，dead/retired/unknown 为 terminal。
+- `receipt_status` 在同一 SQL 快照联合查 active/terminal；每次使用绑定参数重新计划固定查询，使已开始的 wait 能看到新 ATTACH 的终态分区，避免缓存旧分区树造成假 unknown。`wait_synced` 要求 READ COMMITTED；只有全 applied 返回 applied，pending 到时为 timeout，dead/retired/unknown 为 terminal。
 - applied 是历史确认：收到成功 fenced Redis 回复并提交 PG ACK，或明确返回本地 noop；不代表 Redis 当前内容/AOF/副本持久化。retired 是显式放弃，不是成功。证明已清理、未授权或未找到默认统一 unknown。
 - 至少一次：写入后丢回复、PG ACK 中止、sender 崩溃都允许重投；每次重新计算最新已提交状态，不回放旧 payload。无 exactly-once、跨目标同时可见或全局提交顺序保证。
 - 所有扩展修改禁止带入 PREPARE TRANSACTION。每事务内部修改/票收集硬上限 65,536；batch/等待最多 1,024 项。
@@ -132,7 +132,7 @@ applied 默认 24h、retired 168h，可按库配置正、有限、无年月的�
 
 ## 10. 权限、唤醒与可观测性
 
-配置/管理默认扩展所有者；应用只授 schema USAGE 和所需 API EXECUTE。策略角色存名称，drop role 后无效角色不授权。默认 session 授权；effective 显式使用外层 SET ROLE 身份，不把 SECURITY DEFINER 扩展所有者当调用者。grant_receipt_reader 显式跨主体，默认隐私 unknown；选择 error 会泄露存在/归属差异，需明确接受。
+配置/管理默认扩展所有者；应用只授 schema USAGE 和所需 API EXECUTE。sender 通过受限的 definer `_settings()` 接口读取 schema ABI 与配置，不授予其控制表原始 SELECT。策略角色存名称，drop role 后无效角色不授权。默认 session 授权；effective 显式使用外层 SET ROLE 身份，不把 SECURITY DEFINER 扩展所有者当调用者。grant_receipt_reader 显式跨主体，默认隐私 unknown；选择 error 会泄露存在/归属差异，需明确接受。
 
 wait 先注册共享 waiter latch、再检查 change generation，避免 lookup 与 sleep 间丢唤醒。ACK、`_seal`/`_db_seal` 控制提交以及 sender 释放 advisory lock 退出时都必须更新 generation 并唤醒 waiter，使 `wait_quiescent` / `wait_worker_stopped` 不依赖 1 秒 fallback；最长 1 秒 fallback、检查取消/退出。64 个事务 advisory waiter 槽用显式 FOR 争取，不用带副作用 WHERE LIMIT。热 sweep/flying/change/dirty 字段为 atomic，普通 commit 不取 REG exclusive。
 
