@@ -21,7 +21,7 @@ pub fn reserve(
         if values[n] == 0 {
             continue;
         }
-        match used[n].fetch_update(SeqCst, SeqCst, |v| {
+        match used[n].try_update(SeqCst, SeqCst, |v| {
             v.checked_add(values[n])
                 .filter(|x| *x <= limits[n].saturating_add(credits[n]))
         }) {

@@ -124,10 +124,8 @@ fn json_sql(sql: &str, v: &Value) -> Option<Value> {
 }
 fn write(sql: &str, v: &Value) -> bool {
     let ok = tx(|| Spi::run_with_args(sql, &[JsonB(v.clone()).into()]).unwrap()).is_some();
-    if !ok {
-        if let Some(target) = v.get("t").and_then(Value::as_str) {
-            warn_target(target, "spi_abort");
-        }
+    if !ok && let Some(target) = v.get("t").and_then(Value::as_str) {
+        warn_target(target, "spi_abort");
     }
     ok
 }
@@ -235,10 +233,10 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                     warn_limited("shared database slot capacity exhausted");
                     continue;
                 }
-                if !g.slots.iter().any(|s| s.db == db) {
-                    if let Some(s) = g.slots.iter_mut().find(|s| s.db == 0) {
-                        s.db = db;
-                    }
+                if !g.slots.iter().any(|s| s.db == db)
+                    && let Some(s) = g.slots.iter_mut().find(|s| s.db == 0)
+                {
+                    s.db = db;
                 }
                 if g.slots.iter().any(|s| s.db == db && !s.stopped) {
                     candidates.push(db);
@@ -316,12 +314,11 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                                 .is_some_and(|h| !h.dirty.load(Ordering::Acquire)))
                 })
                 .min_by_key(|(_, c)| c.since)
+                && let Some(h) = shared::for_db(*db)
             {
-                if let Some(h) = shared::for_db(*db) {
-                    h.drain.store(true, Ordering::Release);
-                    if let Some(s) = REG.share().slots.iter().find(|s| s.db == *db) {
-                        super::wake(s.proc_slot);
-                    }
+                h.drain.store(true, Ordering::Release);
+                if let Some(s) = REG.share().slots.iter().find(|s| s.db == *db) {
+                    super::wake(s.proc_slot);
                 }
             }
         }
@@ -522,31 +519,28 @@ fn project_batch(raw: &[Value], ms: i32) -> Option<Vec<Result<Value, &'static st
             })
             .collect::<Vec<_>>()
     });
-    match result {
-        Some(v) => Some(
-            v.into_iter()
-                .map(|v| {
-                    if let Some(p) = v.get("plan") {
-                        Ok(p.clone())
-                    } else {
-                        Err(match v.get("error").and_then(Value::as_str) {
-                            Some("batch_deferred") => "batch_deferred",
-                            Some("projector_missing") => "projector_missing",
-                            Some("projector_digest_mismatch") => "projector_digest_mismatch",
-                            Some("projector_permission_denied") => "projector_permission_denied",
-                            Some("projector_timeout") => "projector_timeout",
-                            Some("projector_null_output") => "projector_null_output",
-                            Some("projector_output_too_large") => "projector_output_too_large",
-                            _ => "projector_sql_error",
-                        })
-                    }
-                })
-                .collect(),
-        ),
-        // A transaction-level SPI failure gives no evidence that any identity
-        // is poison. Keep all event-attempt counters unchanged and reproject.
-        None => None,
-    }
+    // A transaction-level SPI failure gives no evidence that any identity
+    // is poison. Keep all event-attempt counters unchanged and reproject.
+    result.map(|v| {
+        v.into_iter()
+            .map(|v| {
+                if let Some(p) = v.get("plan") {
+                    Ok(p.clone())
+                } else {
+                    Err(match v.get("error").and_then(Value::as_str) {
+                        Some("batch_deferred") => "batch_deferred",
+                        Some("projector_missing") => "projector_missing",
+                        Some("projector_digest_mismatch") => "projector_digest_mismatch",
+                        Some("projector_permission_denied") => "projector_permission_denied",
+                        Some("projector_timeout") => "projector_timeout",
+                        Some("projector_null_output") => "projector_null_output",
+                        Some("projector_output_too_large") => "projector_output_too_large",
+                        _ => "projector_sql_error",
+                    })
+                }
+            })
+            .collect()
+    })
 }
 fn base(t: &Target, epoch: i64) -> Value {
     json!({"t":t.name,"g":t.generation,"epoch":epoch})
@@ -592,7 +586,7 @@ fn wait_io(io: &mut Io, ms: i64) -> bool {
         pg_sys::ResetLatch(pg_sys::MyLatch);
     }
     io.drain_signal();
-    pgrx::check_for_interrupts!();
+    pgrx::check_for_interrupts();
     !BW::sigterm_received()
 }
 #[pg_guard]
@@ -838,12 +832,12 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
         for t in &cfg.targets {
             let p = peers.entry(t.name.clone()).or_default();
             p.slot = Some(t.slot);
-            if let Some(at) = p.defer {
-                if Instant::now() < at {
-                    due_work = true;
-                    deferred_until = Some(deferred_until.map_or(at, |old| old.min(at)));
-                    continue;
-                }
+            if let Some(at) = p.defer
+                && Instant::now() < at
+            {
+                due_work = true;
+                deferred_until = Some(deferred_until.map_or(at, |old| old.min(at)));
+                continue;
             }
             p.defer = None;
             if p.generation != t.generation || p.reload != cfg.reload {
@@ -1150,10 +1144,9 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                         .unwrap()
                 })
                 .is_none()
+                    && !wait_io(&mut io, 100)
                 {
-                    if !wait_io(&mut io, 100) {
-                        break;
-                    }
+                    break;
                 }
                 continue;
             }

@@ -621,12 +621,12 @@ async fn open(m: &Manager, install: bool) -> Result<Session, Failure> {
             drivers.insert(id, driver.abort_handle());
         }
         let mut s = Session {live:m.live.clone(),id,broken:false,token:m.token.clone(),conn,driver,sha:String::new(),caps:HashSet::new()};
-        if let Some(auth) = &m.material.auth {
-            if !auth.password.is_empty() {
-                let mut command = cmd("AUTH");
-                if let Some(username) = &auth.username { command.arg(username); }
-                command.arg(&auth.password).query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;
-            }
+        if let Some(auth) = &m.material.auth
+            && !auth.password.is_empty()
+        {
+            let mut command = cmd("AUTH");
+            if let Some(username) = &auth.username { command.arg(username); }
+            command.arg(&auth.password).query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;
         }
         cmd("SELECT").arg(t.db).query_async::<()>(&mut s.conn).await.map_err(|e| match classify(&e) {
             Failure::Target("redis_uncertain") | Failure::Event(_) => Failure::Target("select_db"),

@@ -29,7 +29,7 @@ pub fn script(text: &str) -> Result<Vec<Line>, ()> {
             .collect();
         let valid = match &c[1] {
             "DEL" | "UNLINK" | "PERSIST" => args.is_empty(),
-            "HSET" => !args.is_empty() && args.len() % 2 == 0,
+            "HSET" => !args.is_empty() && args.len().is_multiple_of(2),
             "HDEL" => !args.is_empty(),
             _ => args.len() == 1,
         };

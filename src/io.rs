@@ -30,7 +30,7 @@ pub enum Reply {
     Panic,
 }
 enum Command {
-    Run(u64, Job, Arc<Task>),
+    Run(u64, Box<Job>, Arc<Task>),
     Stop,
 }
 #[derive(Default)]
@@ -89,10 +89,10 @@ impl Io {
                             break;
                         }
                         let event = std::future::poll_fn(|cx| {
-                            if !jobs.is_empty() {
-                                if let Poll::Ready(Some(result)) = jobs.poll_join_next_with_id(cx) {
-                                    return Poll::Ready(Event::Done(result));
-                                }
+                            if !jobs.is_empty()
+                                && let Poll::Ready(Some(result)) = jobs.poll_join_next_with_id(cx)
+                            {
+                                return Poll::Ready(Event::Done(result));
                             }
                             commands.poll_recv(cx).map(Event::Command)
                         })
@@ -103,7 +103,7 @@ impl Io {
                                     continue;
                                 }
                                 let handle = jobs.spawn(async move {
-                                    let result = match job {
+                                    let result = match *job {
                                         #[cfg(test)]
                                         Job::Panic => panic!("injected network task panic"),
                                         #[cfg(test)]
@@ -177,7 +177,9 @@ impl Io {
     }
     pub fn submit(&self, id: u64, job: Job) -> Option<TaskHandle> {
         let task = Arc::new(Task::default());
-        self.tx.try_send(Command::Run(id, job, task.clone())).ok()?;
+        self.tx
+            .try_send(Command::Run(id, Box::new(job), task.clone()))
+            .ok()?;
         Some(TaskHandle(task))
     }
     pub fn drain_signal(&mut self) {

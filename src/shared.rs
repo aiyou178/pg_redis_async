@@ -129,7 +129,7 @@ pub fn wait_change(generation: i64, timeout_ms: i32) {
                 pg_sys::PG_WAIT_EXTENSION,
             );
         }
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 

@@ -2,7 +2,7 @@
 //! negative deltas become reusable only at commit. Subtransaction abort undoes
 //! reservations; crash recovery rebuilds from the logged tables before admission.
 use pgrx::prelude::*;
-use pgrx::{PgAtomic, PgLwLock};
+use pgrx::{JsonB, PgAtomic, PgLwLock};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -57,7 +57,8 @@ struct Local {
     retired: Vec<(u32, u32)>,
     created: Vec<(u32, usize, u64)>,
 }
-thread_local! { static CACHE:RefCell<HashMap<(u32,u32),HashMap<String,(usize,u64)>>>=RefCell::default(); static LOCAL:RefCell<Local>=RefCell::default(); }
+type ScopeCache = HashMap<(u32, u32), HashMap<String, (usize, u64)>>;
+thread_local! { static CACHE:RefCell<ScopeCache>=RefCell::default(); static LOCAL:RefCell<Local>=RefCell::default(); }
 pub fn init() {
     pgrx::pg_shmem_init!(
         INDEX = Index {
@@ -73,10 +74,9 @@ fn index(scope: &str) -> usize {
     CACHE.with_borrow_mut(|c| c.retain(|(db, ext), _| *db != id.0 || *ext == extension));
     if let Some((i, generation)) =
         CACHE.with_borrow(|c| c.get(&id).and_then(|m| m.get(scope)).copied())
+        && COUNTERS.get()[i].generation.load(Acquire) == generation
     {
-        if COUNTERS.get()[i].generation.load(Acquire) == generation {
-            return i;
-        }
+        return i;
     }
     let hash = Sha256::digest(format!("{}:{extension}:{scope}", crate::db_oid()).as_bytes());
     let key: [u8; 32] = hash.into();
