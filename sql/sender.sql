@@ -1,6 +1,6 @@
 SET LOCAL search_path=pg_catalog,redis_async,pg_temp;
 CREATE FUNCTION redis_async._settings() RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
- SELECT jsonb_build_object('desired',d.desired,'generation',d.generation,'sealed',d.sealed,'reload',d.reload_generation,'targets',coalesce((SELECT jsonb_agg(
+ SELECT jsonb_build_object('schema_abi',d.schema_abi,'desired',d.desired,'generation',d.generation,'sealed',d.sealed,'reload',d.reload_generation,'targets',coalesce((SELECT jsonb_agg(
  (to_jsonb(t)-'retired'-'retirement_reason'-'name'-'server_name')||jsonb_build_object('name',t.name,'server',t.server_name,'slot',r.slot,'gen',r.generation,'epoch',r.epoch,'may_write',r.writer_epoch>r.sealed_epoch,'sealed',r.sealed,'active',r.enabled AND d.desired='active','ready',r.retry_at IS NULL OR r.retry_at<=statement_timestamp(),'fence','__pg_redis_async:'||d.instance||':'||_database_oid()||':'||t.name,'token_prefix',d.fence_started) ORDER BY r.slot)
  FROM target t JOIN runtime r ON r.target=t.name WHERE NOT t.retired),'[]')) FROM database_control d
 $$;

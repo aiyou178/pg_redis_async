@@ -3,6 +3,10 @@
 BEGIN;
 SELECT no_plan();
 SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'worker qualification uses schema ABI');
+SET SESSION AUTHORIZATION redis_async_sender;
+SELECT is((redis_async._settings()->>'schema_abi')::integer,2,'the restricted sender can qualify through its definer configuration API');
+SELECT throws_ok($$SELECT schema_abi FROM redis_async.database_control$$,'42501',NULL,'sender qualification does not grant direct control-table access');
+RESET SESSION AUTHORIZATION;
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass),'p','terminal history uses time partitions');
 SELECT is((SELECT pg_typeof(roles)::text FROM redis_async.policy LIMIT 1),'text[]','role policies survive dumps as names');
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.budget'::regclass),'v','budget is monitoring only, no MVCC escrow');

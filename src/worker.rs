@@ -409,6 +409,7 @@ fn database_catalog() -> BTreeMap<u32, (String, bool)> {
 }
 #[derive(Deserialize)]
 struct Settings {
+    schema_abi: i32,
     desired: String,
     generation: i64,
     sealed: i64,
@@ -637,7 +638,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     if exists != Some(true) {
         return;
     }
-    let valid=tx(||Spi::get_one::<bool>("SELECT schema_abi=2 AND NOT EXISTS(SELECT FROM pg_roles r WHERE (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication) AND pg_has_role(current_user,r.oid,'MEMBER')) AND pg_try_advisory_lock(1970651250,0) FROM redis_async.database_control").unwrap()).flatten();
+    let valid=tx(||Spi::get_one::<bool>("SELECT (redis_async._settings()->>'schema_abi')::integer=2 AND NOT EXISTS(SELECT FROM pg_roles r WHERE (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication) AND pg_has_role(current_user,r.oid,'MEMBER')) AND pg_try_advisory_lock(1970651250,0)").unwrap()).flatten();
     if valid != Some(true) {
         warn_limited(
             "database qualification failed: schema ABI, role privileges or sender ownership",
@@ -702,7 +703,8 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
             continue;
         };
-        if cfg.targets.len() > 16
+        if cfg.schema_abi != 2
+            || cfg.targets.len() > 16
             || !matches!(cfg.desired.as_str(), "active" | "paused" | "stopped")
             || cfg.generation < 1
             || !(0..=cfg.generation).contains(&cfg.sealed)
