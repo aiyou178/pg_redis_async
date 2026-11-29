@@ -5,8 +5,9 @@ from boundaries import eventually
 
 def pooling(c, q, enqueue, wait, redis):
     def clients(index):
-        # redis-cli's own CLIENT LIST connection is excluded. Each fixture Redis
-        # is exclusive, so the remaining DB-selected clients belong to sender.
+        # Exclude redis-cli's own CLIENT LIST connection. Redis 6 reports
+        # cmd=client, while newer servers report cmd=client|list. Each fixture
+        # is exclusive, so remaining DB-selected clients belong to the sender.
         rows = [
             dict(part.split("=", 1) for part in line.split())
             for line in redis(index, "CLIENT", "LIST").splitlines()
@@ -14,7 +15,8 @@ def pooling(c, q, enqueue, wait, redis):
         return {
             row["id"]
             for row in rows
-            if row.get("db") == str(2 + index) and row.get("cmd") != "client|list"
+            if row.get("db") == str(2 + index)
+            and row.get("cmd") not in ("client", "client|list")
         }
 
     c.execute("SELECT redis_async.set_target_pool('a',2,3)")
