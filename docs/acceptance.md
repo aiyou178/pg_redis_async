@@ -94,6 +94,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | 注册、权限、事务/savepoint、精确回执、容量、控制 token、池配置与 retention | [tests/tap](../tests/tap) | 用 pgTAP 断言 SQL 契约；不能代替真实投递 |
 | 双目标投递、乱序提交、断网/回复丢失、恢复 | [integration.py](../tests/integration.py)、[proxy.py](../tests/proxy.py) | 真实 Redis；读取两端结果 |
 | review 后续的 launcher/分区/原子配额/缓存见证/DNS/进程资源生命周期 | [review_followup.py](../tests/review_followup.py) | R12–R18；Linux DNS 使用私有 libnss-wrapper 环境，不修改宿主 DNS |
+| 作用域 overflow、试探淘汰回滚与最终限额发布 | [010_admission_policy.sql](../tests/tap/010_admission_policy.sql)、[review_admission.py](../tests/review_admission.py)、[native.rs](../tests/native.rs) | R22；纯 SQL 优先 pgTAP，真实并发用无 allowlist 的一次性业务库，CAS/发布顺序调用生产 Rust helper |
 | 编译器、Redis 错误分类、I/O panic/饱和退出 | [native.rs](../tests/native.rs) | 独立 Rust 测试二进制加载实际网络/编译器源文件，不调用 PG API |
 | 身份、RLS、版本与服务替换 | [boundaries.py](../tests/boundaries.py)、[identities.py](../tests/identities.py) | 真实 sender 身份及独立连接 |
 | 连接池与空闲维护 | [pooling.py](../tests/pooling.py) | 用真实连接 ID 观察复用、缩容、回收、补连和上限 |
@@ -103,7 +104,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 
 执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A33 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
 
-## 设计评审回归用例 R01–R18
+## 设计评审回归用例 R01–R22
 
 以下要求对应 [design-review-spec.md](design-review-spec.md)，不是通过记录。SQL 状态机优先放入 pgTAP，网络/并发/主备必须用真实服务。测试程序中的单个场景不能替代同一行其他故障分支。
 
@@ -121,7 +122,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | R10 | CONFIG ACL 禁止、0400 symlink、password-only AUTH、mTLS；显式 allkeys/cache mode；丢 bootstrap 回复 | 配置模式生效、无降级；严格模式仍失败关闭；cache 模式断言 `cache_cold_events >= 1` 与持久 `resync_required`、弱保证可见 | review.py managed_cache / mutual_tls；review.py 覆盖缺失/过期/不受信客户端证书；review_followup.py 覆盖 bootstrap 丢回复见证与确认后恢复 |
 | R11 | 六个业务库、max_workers=2；先一忙五闲，再三忙 | 无固定 5 秒 SIGTERM；待派发库公平获得服务；已派发 batch 平滑结束；闲库周期探测 | review.py many_databases + topology.py；长 batch drain/slot 完全耗尽另测 |
 | R12 | 空 `databases`、未设 `maintenance_database` 启动 `shared_preload_libraries='pg_redis_async'` 后执行 `CREATE DATABASE`；另测 allowlist 含尚未创建库 | `CREATE DATABASE` 立即成功；launcher 不占用 `template1`，对不存在库不发生崩溃循环（对应 F-15） | review_followup.py::launcher_startup，经 integration.py 的初始空 allowlist 路径执行 |
-| R13 | 含终态回执与 `resync_state` 的库执行 `0.0.1 -> 0.0.2 -> 0.2.0` 离线升级，再 `pg_dump`/`pg_restore` 到新库 | 升级后 `extconfig` 与全新 `0.2.0` 一致；恢复后 `terminal_partition_counts` 与 `resync_state` 为空，`_quota_init()` 统计 `applied=0, retired=0`（对应 F-16） | upgrade.py / upgrade.sql；真实 upgraded DB 的 pg_dump/pg_restore 和 fresh extconfig 集合断言 |
+| R13 | 0.0.1 库保留 pending/dead/applied/retired，封印停止后离线替换库并直接升级到 0.0.2；升级后设置 pool/retention、注入 resync_state，再 pg_dump/pg_restore 到新库 | 单跳路径；旧工作/配置保留、池约束齐全；extconfig 与全新安装完全一致；恢复后池/保留配置存在，terminal 两份账本/净视图与 resync_state 为空，_quota_init 的 applied=0、retired=0、sender inert（对应 F-16、F-34） | upgrade.py / upgrade.sql；0.0.1 不含 resync_state，不在旧格式下注入；须加载实际旧/新二进制并比较配置集合 |
 | R14 | 在模拟 UTC 跨日切换及过期分区清理期间，对 `receipt_terminal` 持有 >1.5s 读事务 | `_result_batch` 不报 `23514` 或 `55P03`；跨零点插入落入正确分区，不中止已应用 ACK（对应 F-17） | 008_review_followup.sql 与 review_followup.py::partitions，跨日参数时间和 >1.5s 读事务；NOWAIT 忙则推迟整区 DDL |
 | R15 | 活跃事务持有 `enqueue('a')` 时新增目标 `'c'`；单事务循环触发 `fail_open_resync` 同时另一会话入队健康 `'b'`；持事务 >1.5s 触发 `evict_oldest_applied` | 零 `40P01` 死锁、零跨目标 `SHARE ROW EXCLUSIVE` 停顿、零库级配额虚占饿死 `'b'`、零 sender `1970651255` `lock_timeout` 中止（对应 F-18） | review_followup.py::quotas 覆盖跨目标局部淘汰（`review_trim` 与 `'b'`）；同目标当日分区热点锁与库级跨目标回退见 R20 / F-29 |
 | R16 | `auto_bootstrap_cache` 下重建、暂停、`acknowledge_resync()` 后不重启 Redis 重新启用；`strict_persistent` 切 `auto_bootstrap_cache`；测 `wait_quiescent`/`wait_worker_stopped` 唤醒耗时 | 普通重连/重启投递后 `resync_required` 保持 `false`，仅真正缺 fence bootstrap（`ok==2`）置 `true`；模式切换有明确行为；seal/退出通过 latch 唤醒（<50 ms，对应 F-19、F-20） | review.py managed_cache 与 review_followup.py::cache_and_waits，含实际 seal/stop waiter 注册与计时 |
@@ -130,6 +131,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | R19 | 在 PG15、PG16、PG17（及 PG18–19）编译加载扩展；用合法 `client.crt`/`client.key` 及缺失/过期/不受信证书运行 `mutual_tls()`；在首个 1s metered 刷新前执行 `managed_cache()`，并在 `PATH` 不含 `pg_ctl` 时运行 `unextended_cluster()` | PG15–19 均无 `pg_sys::GETSTRUCT` 编译错误；`mutual_tls()` 正向与全部负向用例通过；`cache_cold_events` 查询不因 `None` 抛 `TypeError`；无扩展基线正确解析 PG 二进制路径（对应 F-25、F-27、F-30） | PG15–19 Actions 矩阵、review.py 的正确 client.crt/coalesce 及 benchmarks.py 显式 pg 路径与独立子进程 PATH；均待执行 |
 | R20 | 会话 A 持未提交删除 credits 或事务局部提额时，并发会话 B 在紧配额下入队；在开启 >1.5s 的业务事务中触发同目标当日 UTC 分区 `evict_oldest_applied`，同时 sender 向该目标写入 ACK；库级 `evict_oldest_applied` 下由目标 A 占满终态配额，0 applied 行的健康目标 B 入队 | 会话 B 零误拒（无错误 `53000` / `fail_open_resync`）；同目标当日分区淘汰期间 sender ACK 零 `55P03` 超时中止；目标 B 触发库级跨目标回退回收并成功入队，受保护 floor 的其他目标证明保留（对应 F-26、F-29） | admission.rs 用同一生产算法确定性插入 CAS/复核间的私有 credits；review_second_round.py private_credits/same_target_eviction/database_eviction、009_second_round.sql 的事务性双账本；均待执行 |
 | R21 | 在 sender 读取 `_settings()`（`desired = 'stopped'`）至退出置位 `s.stopped = true` 的窗口内并发提交 `request_worker_start()`；反复顶层/savepoint 回滚 `configure_target()`；传入 `terminal_bytes < 256`；单目标短 `p.defer`；并发修改不同限额字段 | worker 保持活跃或立即重启，不出现 `desired='active'` 且 `s.stopped=true` 的假死；回滚不泄漏共享槽、复用后计数为零；`terminal_bytes < 256` 明确拒绝；deferred 到期无额外 250ms 闲等；并发部分限额修改均保留（对应 F-28、F-31） | review_second_round.py stop_start 用 advisory gate 拦住最终 stop 快照，scope_rollback/deferred_target/configuration_serialization；009_second_round.sql 覆盖 savepoint 槽位、256 字节边界、双账本回滚与权限；均待执行 |
+| R22 | 分别耗尽 active_rows/active_bytes/terminal，多维同时不足及零增量；组合 DB/目标的 backpressure、evict、fail-open、显式/缺省策略；在 DELETE 开始后用另一个 backend 填满活跃容量并提高终态限额；同一事务跨 scope 反复提额/降额并回滚 savepoint；退休目标保留合格 applied，另一目标 floor 保护；空闲池反复观察已锁存故障 | 位掩码准确且失败不留任一维度/作用域预留；活跃容量失败不尝试删证明；仅目标失败遵守显式目标策略，无显式行才继承 DB；真实 DB 终态不足仍可跨目标有界回收；未成功准入的试探淘汰整体回滚，最终 fail-open 提交仍完整保留证明/删除账本/清理计数；只有全部仍失败作用域允许 fail-open 才省略，否则 53000；提交每槽只发布最终存活限额；DB 90% sweep 包含退休历史并保护 floor；反复池维护不再次失效 DNS（对应 F-32–F-34） | 010_admission_policy.sql：维度、策略组合/继承、回滚、退休水位与权限；review_admission.py：真实 DELETE gate + 并发容量变化、最终限额提交；native.rs：生产 CAS/发布 helper 与真实 Manager.connect 的 retained-error/DNS 代次断言；均待执行 |
 
 ## 性能测量 B01–B06
 

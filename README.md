@@ -408,13 +408,27 @@ SELECT redis_async.set_retention('2 hours','7 days');
 SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-Omit target (or pass NULL) for database capacity/overflow. Policies are explicit:
-`backpressure` raises `53000`; `evict_oldest_applied` may discard old successful
-proofs past the configured minimum floor. Admission first trims its own target;
-if database capacity is still exhausted and database eviction is explicitly
-enabled, it may reclaim other targets' eligible proofs. Local and cross-target
-trimming share a bounded 64–1,000-row budget and respect both the database and
-each target's retention floor. `fail_open_resync` persists
+Omit target (or pass NULL) for database capacity/overflow. A target without a
+`quota_policy` row inherits the database overflow mode. An explicit target row
+wins for target-only failures, including `backpressure`; `configure_limits`
+creates a row that copies the then-effective overflow mode, which later database
+changes do not replace. Configure the target policy explicitly when needed.
+
+`backpressure` raises `53000`. `evict_oldest_applied` may discard successful proofs
+past the minimum floor only to relieve terminal capacity pressure, with both
+active rows and bytes available. Admission first trims its own target; if database
+terminal capacity is still exhausted and database eviction is explicitly enabled,
+it may reclaim other targets' eligible proofs. Both steps share a bounded
+64–1,000-row budget and respect the database and each target's retention floor.
+If admission still fails, a subtransaction rolls back all speculative proof
+deletions, ledger debits and cleanup counters before deciding the outcome.
+Background cleanup also trims at the 90% terminal watermark; the database sweep
+includes eligible history from retired targets.
+
+Only still-failing scopes decide the outcome: omission requires **every failing
+scope** to allow `fail_open_resync`; a failing backpressure or exhausted eviction
+scope rejects the statement even if the other scope allows omission.
+`fail_open_resync` persists
 a bounded per-target resync request (exposed as `resync_required`) and omits new work instead of aborting the business transaction.
 Under fail-open, receipted batch enqueue returns an **empty array**, scalar enqueue
 returns NULL, and dirty mode may omit newly distinct keys. Existing obligations

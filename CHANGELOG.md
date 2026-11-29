@@ -1,6 +1,15 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.0.2 — Unreleased
+
+- Dimension-aware, scope-specific overflow decisions; speculative applied-proof
+  eviction rolls back if admission cannot succeed.
+- Commit publishes only the final surviving limit per shared quota scope.
+- Latched pool refill failures no longer repeatedly invalidate DNS; database
+  watermark cleanup includes eligible proofs from retired targets.
+- A single generated `0.0.1 -> 0.0.2` upgrade includes all schema ABI 2 changes.
+- R22 native/pgTAP requirements for policy precedence, eviction rollback and
+  retired history cleanup; no validation has been executed for this branch.
 
 - Portable PG15–19 catalog tuple access, stop/start generation arbitration and
   deadline-aware waits for locally deferred targets.

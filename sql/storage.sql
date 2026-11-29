@@ -371,6 +371,7 @@ SELECT pg_catalog.pg_extension_config_dump('redis_async.security_policy','');
 CREATE FUNCTION redis_async._quota_ready(text) RETURNS boolean LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_ready_wrapper';
 CREATE FUNCTION redis_async._quota_seed(text,bigint,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_seed_wrapper';
 CREATE FUNCTION redis_async._quota_reserve(text,bigint,bigint,bigint) RETURNS boolean LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_reserve_wrapper';
+CREATE FUNCTION redis_async._quota_try_reserve(text,bigint,bigint,bigint) RETURNS integer LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_try_reserve_wrapper';
 CREATE FUNCTION redis_async._quota_release(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_release_wrapper';
 CREATE FUNCTION redis_async._quota_limits(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_limits_wrapper';
 CREATE FUNCTION redis_async._quota_usage(text) RETURNS jsonb LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_usage_wrapper';

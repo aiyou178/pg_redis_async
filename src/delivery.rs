@@ -445,12 +445,15 @@ struct Live {
     failed: tokio::sync::Notify,
 }
 impl Live {
-    fn failed(&self, error: Failure) {
+    /// True only for the first error of this fenced pool generation.
+    fn failed(&self, error: Failure) -> bool {
         let mut first = self.failure.lock().unwrap();
-        if first.is_none() {
+        let fresh = first.is_none();
+        if fresh {
             *first = Some(error);
         }
         self.failed.notify_waiters();
+        fresh
     }
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -499,14 +502,13 @@ impl bb8::ManageConnection for Manager {
             // Resolver retains its one blocking getaddrinfo job per slot.
             None => until_pool_failure(&self.live, open(self, false)).await,
         };
-        if result.is_err() {
-            self.resolver.invalidate();
-        }
         if let Err(error) = &result {
             // bb8's background creation path reports to an error sink and can
             // otherwise leave get() waiting until TimedOut. Wake checkouts with
             // the actual sanitized error, even with min_idle=0.
-            self.live.failed(*error);
+            if self.live.failed(*error) && !self.live.closed.load(Ordering::Acquire) {
+                self.resolver.invalidate();
+            }
         }
         if self.live.closed.load(Ordering::Acquire) {
             return Err(Failure::Target("pool_closed"));
@@ -928,6 +930,74 @@ mod tests {
                 Err(Failure::Target("pool_closed"))
             );
             assert!(dropped.load(Ordering::Acquire));
+        });
+    }
+    #[test]
+    fn latched_refill_errors_do_not_invalidate_dns_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let live = Arc::new(Live::default());
+            let resolver = Arc::new(Resolver::default());
+            let target = Target {
+                name: "idle".into(),
+                host: "unused.invalid".into(),
+                port: 6379,
+                db: 0,
+                tls: "disabled".into(),
+                server: "unused.invalid".into(),
+                cred: None,
+                ca: None,
+                slot: 0,
+                generation: 1,
+                epoch: 1,
+                may_write: false,
+                sealed: 1,
+                active: true,
+                ready: true,
+                fence: "__pg_redis_async:test:idle".into(),
+                min_pool_size: 4,
+                max_pool_size: 4,
+                max_inflight_batches: 1,
+                eviction_check: "strict".into(),
+                fence_mode: "strict_persistent".into(),
+                token_prefix: "00000000000000000001:00000000-0000-0000-0000-000000000001".into(),
+                connect_timeout_ms: 2000,
+                command_timeout_ms: 2000,
+                projection_timeout_ms: 100,
+                max_event_attempts: 10,
+                batch_rows: 128,
+                batch_keys: 32,
+                noop_verify_fence: false,
+            };
+            assert!(target.valid());
+            let manager = Manager {
+                target,
+                material: Material::default(),
+                token: "00000000000000000001".into(),
+                resolver: resolver.clone(),
+                live: live.clone(),
+                initial: Mutex::new(None),
+            };
+            // Model the first failed open. Later reaper attempts must observe
+            // the retained error before polling DNS/TCP/TLS at all.
+            assert!(live.failed(Failure::Target("auth")));
+            resolver.invalidate();
+            let generation = resolver.generation.load(Ordering::Acquire);
+            for _ in 0..64 {
+                let result = bb8::ManageConnection::connect(&manager).await;
+                assert!(matches!(result, Err(Failure::Target("auth"))));
+                assert_eq!(resolver.generation.load(Ordering::Acquire), generation);
+                assert!(resolver.state.lock().await.job.is_none());
+            }
+            live.close();
+            assert!(matches!(
+                bb8::ManageConnection::connect(&manager).await,
+                Err(Failure::Target("pool_closed"))
+            ));
+            assert_eq!(resolver.generation.load(Ordering::Acquire), generation);
         });
     }
 }

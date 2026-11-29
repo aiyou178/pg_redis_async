@@ -1,13 +1,18 @@
 BEGIN;
-SELECT plan(20);
-SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.2.0','SQL version is upgraded');
+SELECT no_plan();
+SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.0.2','SQL version is upgraded');
 SELECT is((SELECT desired FROM redis_async.database_control),'stopped','upgrade does not reactivate delivery');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE state='retired' AND reason='upgrade_fixture'),1::bigint,'terminal receipt survives upgrade');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE state='applied' AND reason='upgrade_fixture'),1::bigint,'successful proof survives the direct upgrade');
 SELECT is((SELECT retired FROM redis_async.stats('a')),1::bigint,'existing quota counts survive');
 SELECT is((SELECT limits->>'active_rows' FROM redis_async.stats('a')),'32','existing capacity configuration survives');
 SELECT is((SELECT min_pool_size FROM redis_async.target WHERE name='a'),1,'old target gets default pool');
+SELECT is((SELECT default_version FROM pg_available_extensions WHERE name='pg_redis_async'),'0.0.2','control defaults to the next release');
+SELECT is((SELECT path FROM pg_extension_update_paths('pg_redis_async') WHERE source='0.0.1' AND target='0.0.2'),'0.0.1--0.0.2','one direct migration upgrades the released SQL');
+SELECT ok(NOT EXISTS(SELECT FROM pg_available_extension_versions WHERE name='pg_redis_async' AND version='0.2.0'),'there is no unpublished intermediate release');
 SELECT lives_ok($$SELECT redis_async.set_target_pool('a',2,4)$$,'new pool API works after upgrade');
 SELECT lives_ok($$SELECT redis_async.set_retention('2 days','8 days')$$,'new retention API works after upgrade');
+SELECT ok(EXISTS(SELECT FROM pg_constraint WHERE conrelid='redis_async.target'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%min_pool_size%max_pool_size%'),'upgraded targets have the same pool bounds constraint as fresh targets');
 SELECT ok(NOT has_function_privilege('app','redis_async.set_target_pool(text,integer,integer)','EXECUTE'),'new pool API is not public');
 SELECT ok(NOT has_function_privilege('app','redis_async.set_retention(interval,interval)','EXECUTE'),'new retention API is not public');
 SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'schema ABI is explicit');
@@ -20,5 +25,7 @@ SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.terminal_pa
 SELECT is((SELECT count(*) FROM redis_async.terminal_partition_deletes),0::bigint,'migration seeds no synthetic deletion credits');
 SELECT is((SELECT sum(applied+retired)::bigint FROM redis_async.terminal_partition_inserts),(SELECT count(*) FROM redis_async.receipt_terminal),'migration seeds the insertion stream from actual terminal rows');
 SELECT throws_ok($$SELECT redis_async.configure_limits('{"terminal_bytes":255}','a')$$,'P0001','terminal_bytes must be at least 256','upgraded limits reject truncating byte capacity');
+SELECT is(redis_async._quota_try_reserve('a',33,0,0),1,'upgraded SQL exposes dimension-aware internal admission');
+SELECT ok(NOT has_function_privilege('app','redis_async._quota_try_reserve(text,bigint,bigint,bigint)','EXECUTE'),'upgraded mask entry point is not public');
 SELECT * FROM finish();
 ROLLBACK;

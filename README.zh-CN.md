@@ -241,7 +241,11 @@ SELECT redis_async.set_retention('2 hours','7 days');
 SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 优先清理当前目标的成功证明，若库级容量仍不足且库级显式开启淘汰，再跨目标回收；两步共用 64–1,000 行有界预算，每行遵守库级与所属目标的最短保留 floor。容量高水位也会主动后台清理。fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
+target 省略/NULL 表示数据库级策略。目标没有 `quota_policy` 行时继承库级 overflow；已有显式目标行在仅目标受限时优先，包括 backpressure。`configure_limits` 会创建一行并复制当时的有效 overflow，后续库级策略变更不覆盖它，需要时显式调整目标策略。
+
+backpressure 抛 53000。evict_oldest_applied 仅在终态容量不足且活跃行/字节均可满足时，淘汰过最短保留 floor 的成功证明。优先清理当前目标；若库级终态容量仍不足且库级显式开启淘汰，再跨目标回收。两步共用 64–1,000 行有界预算，每行遵守库级与所属目标的 floor。重试仍无法入队时，通过子事务回滚本次试探性淘汰、删除账本和清理计数，再决定失败或省略。后台在 90% 终态容量水位主动清理，库级扫描也包含已退休目标的合格证明。
+
+仅仍然受限的作用域决定结果：**所有受限作用域**均允许 fail_open_resync 才省略新工作；任一受限作用域选择 backpressure 或淘汰后仍不足，语句就抛 53000。fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
 
 applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP，无需扫描整区；读写忙时推迟 DDL，行级有界清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。插入与删除分别记账，删除项复用 PostgreSQL 固定进程槽，汇总净计数用于重建和整区回收；未提交的业务淘汰不锁住同目标 ACK 使用的插入计数行。两份账本随过期分区移除，不参与逻辑配置 dump。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
 

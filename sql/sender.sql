@@ -168,9 +168,16 @@ CREATE FUNCTION redis_async._clean() RETURNS integer LANGUAGE plpgsql SECURITY D
 DECLARE a record;n int:=0;k int;batch int:=coalesce(nullif(current_setting('pg_redis_async.clean_batch_size',true),'')::int,1000);budget interval:=make_interval(secs=>coalesce(nullif(current_setting('pg_redis_async.clean_budget_ms',true),'')::int,50)/1000.0);started timestamptz:=clock_timestamp();aw interval:=coalesce((SELECT applied FROM retention_policy),interval '24 hours');rw interval:=coalesce((SELECT retired FROM retention_policy),interval '168 hours');
 BEGIN
  PERFORM _quota_init();
- -- Near-capacity trimming happens proactively as well as on bounded admission.
- FOR a IN SELECT name FROM target WHERE NOT retired AND ((SELECT overflow FROM _limits(name))='evict_oldest_applied' OR (SELECT overflow FROM _limits(''))='evict_oldest_applied') ORDER BY name LOOP
-  IF (_quota_usage(a.name)->>'reserved_terminal_rows')::bigint*10 >= (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(a.name))*9 OR (_quota_usage('')->>'reserved_terminal_rows')::bigint*10 >= (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(''))*9 THEN n:=n+_trim_applied(a.name,1000);END IF;
+ -- A DB-wide sweep includes retired targets' retained proofs and honors each
+ -- row's target floor. Do it once, rather than once per live target.
+ IF (SELECT overflow FROM _limits(''))='evict_oldest_applied' AND
+    (_quota_usage('')->>'reserved_terminal_rows')::bigint*10 >=
+    (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(''))*9 THEN
+  n:=n+_trim_applied(NULL,1000);
+  IF clock_timestamp()-started>budget THEN RETURN n;END IF;
+ END IF;
+ FOR a IN SELECT name FROM target WHERE NOT retired AND (SELECT overflow FROM _limits(name))='evict_oldest_applied' ORDER BY name LOOP
+  IF (_quota_usage(a.name)->>'reserved_terminal_rows')::bigint*10 >= (SELECT least(terminal_rows,terminal_bytes/256) FROM _limits(a.name))*9 THEN n:=n+_trim_applied(a.name,1000);END IF;
   IF clock_timestamp()-started>budget THEN RETURN n;END IF;
  END LOOP;
  LOOP

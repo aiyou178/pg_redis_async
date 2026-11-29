@@ -11,7 +11,7 @@ CREATE FUNCTION redis_async._projector_digest(f oid) RETURNS text LANGUAGE sql S
 $$;
 CREATE FUNCTION redis_async._limits(s text) RETURNS SETOF redis_async.quota_policy LANGUAGE sql STABLE SET search_path=pg_catalog,redis_async,pg_temp AS $$
  SELECT * FROM quota_policy WHERE scope=s
- UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,'backpressure',interval '1 minute' WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
+ UNION ALL SELECT s,CASE WHEN s='' THEN 262144 ELSE 65536 END,CASE WHEN s='' THEN 402653184 ELSE 100663296 END,CASE WHEN s='' THEN 1048576 ELSE 262144 END,CASE WHEN s='' THEN 268435456 ELSE 67108864 END,coalesce((SELECT overflow FROM quota_policy WHERE scope=''),'backpressure'),interval '1 minute' WHERE NOT EXISTS(SELECT FROM quota_policy WHERE scope=s)
 $$;
 CREATE FUNCTION redis_async._quota_init(scp text DEFAULT NULL) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
@@ -58,37 +58,63 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'projector or target not authorized' USING ERRCODE='42501';END IF;RETURN v;
 END
 $$;
+-- Masks: active rows=1, active bytes=2, terminal slots=4. A failed pair
+-- retains neither scope's reservation, even if the other scope admitted it.
+CREATE FUNCTION redis_async._reserve_pair(t text,n bigint,b bigint,r bigint) RETURNS integer[] LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE db_mask integer;target_mask integer;
+BEGIN
+ db_mask:=_quota_try_reserve('',n,b,r);
+ target_mask:=_quota_try_reserve(t,n,b,r);
+ IF db_mask<>0 OR target_mask<>0 THEN
+  IF db_mask=0 THEN PERFORM _quota_unreserve('',n,b,r);END IF;
+  IF target_mask=0 THEN PERFORM _quota_unreserve(t,n,b,r);END IF;
+ END IF;
+ RETURN ARRAY[db_mask,target_mask];
+END
+$$;
 CREATE FUNCTION redis_async._admit(t text,n bigint,b bigint,r bigint) RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE db_ok boolean; target_ok boolean; q quota_policy; dbq quota_policy; trimmed integer; trim_budget integer;
+DECLARE masks integer[];q quota_policy;dbq quota_policy;trimmed integer;trim_budget integer;
 BEGIN
  SELECT * INTO q FROM _limits(t);SELECT * INTO dbq FROM _limits('');
- db_ok:=_quota_reserve('',n,b,r);
- IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
- IF db_ok AND target_ok THEN RETURN true;END IF;
- IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
- IF r>0 AND (q.overflow='evict_oldest_applied' OR dbq.overflow='evict_oldest_applied') THEN
-  trim_budget:=least(greatest(r,64),1000)::integer;
-  trimmed:=_trim_applied(t,trim_budget);
-  db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
-  IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
-  IF db_ok AND target_ok THEN RETURN true;END IF;
-  IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
-  -- Only explicit database eviction authorizes cross-target reclamation.
-  -- Keep the combined local/fallback work under one bounded admission budget.
-  IF NOT db_ok AND dbq.overflow='evict_oldest_applied' AND trimmed<trim_budget THEN
-   PERFORM _trim_applied(NULL,trim_budget-trimmed);
-   db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
-   IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
-   IF db_ok AND target_ok THEN RETURN true;END IF;
-   IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
-  END IF;
+ masks:=_reserve_pair(t,n,b,r);
+ IF masks=ARRAY[0,0] THEN RETURN true;END IF;
+ IF r>0 AND ((masks[1]|masks[2])&3)=0 AND
+    (((masks[1]&4)<>0 AND dbq.overflow='evict_oldest_applied') OR
+     ((masks[2]&4)<>0 AND q.overflow='evict_oldest_applied')) THEN
+  -- The exception block is a savepoint: a failed retry must roll back every
+  -- speculative deletion, ledger debit, state change and private quota credit.
+  BEGIN
+   trim_budget:=least(greatest(r,64),1000)::integer;
+   trimmed:=_trim_applied(t,trim_budget);
+   masks:=_reserve_pair(t,n,b,r);
+   IF masks=ARRAY[0,0] THEN RETURN true;END IF;
+   -- Only actual DB terminal pressure under DB eviction authorizes global
+   -- fallback. Local and global trimming share a single bounded row budget.
+   IF ((masks[1]|masks[2])&3)=0 AND (masks[1]&4)<>0 AND
+      dbq.overflow='evict_oldest_applied' AND trimmed<trim_budget THEN
+    PERFORM _trim_applied(NULL,trim_budget-trimmed);
+    masks:=_reserve_pair(t,n,b,r);
+    IF masks=ARRAY[0,0] THEN RETURN true;END IF;
+   END IF;
+   RAISE EXCEPTION 'speculative admission did not succeed' USING ERRCODE='PRA01';
+  EXCEPTION WHEN SQLSTATE 'PRA01' THEN NULL;
+  END;
+  -- Re-evaluate after abort restores credits and concurrent capacity may have
+  -- changed. Never decide fail-open using masks from the rolled-back block.
+  masks:=_reserve_pair(t,n,b,r);
+  IF masks=ARRAY[0,0] THEN RETURN true;END IF;
  END IF;
- IF q.overflow='fail_open_resync' OR dbq.overflow='fail_open_resync' THEN
+ -- Passing scopes do not choose the failure policy. All still-failing scopes
+ -- must allow omission; a strict or exhausted eviction scope rejects the write.
+ IF (masks[1]=0 OR dbq.overflow='fail_open_resync') AND
+    (masks[2]=0 OR q.overflow='fail_open_resync') THEN
   INSERT INTO resync_state(target) SELECT t WHERE NOT EXISTS(SELECT FROM runtime WHERE target=t AND resync_required) AND NOT EXISTS(SELECT FROM resync_state WHERE target=t) ON CONFLICT DO NOTHING;
   PERFORM _track('@control',0); RETURN false;
  END IF;
- RAISE EXCEPTION 'queue capacity exhausted' USING ERRCODE='53000';
+ RAISE EXCEPTION 'queue capacity exhausted' USING ERRCODE='53000',
+  DETAIL=format('capacity failure masks: database=%s, target=%s',masks[1],masks[2]);
 END
 $$;
 CREATE FUNCTION redis_async.mark_dirty_batch(target text,projector text,logical_keys text[]) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$

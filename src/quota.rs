@@ -175,6 +175,10 @@ pub fn quota_scope_created(scope: &str) {
 }
 #[pg_extern(sql = false)]
 pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool {
+    quota_try_reserve(scope, rows, bytes, terminal) == 0
+}
+#[pg_extern(sql = false)]
+pub fn quota_try_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> i32 {
     crate::track("@quota", 0);
     let i = index(scope);
     let c = &COUNTERS.get()[i];
@@ -210,7 +214,7 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
     // A concurrent administrator may have lowered a limit after the CAS read.
     // Use our post-CAS values: later totals may include another transaction's
     // private limit increase or uncommitted deletion/replacement credits.
-    if !crate::admission::reserve(&c.used, values, credits, limits, || {
+    let failed = crate::admission::reserve(&c.used, values, credits, limits, || {
         LOCAL
             .with_borrow(|l| {
                 l.limits
@@ -220,8 +224,9 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
                     .map(|(_, _, _, v)| *v)
             })
             .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)))
-    }) {
-        return false;
+    });
+    if failed != 0 {
+        return i32::from(failed);
     }
     LOCAL.with_borrow_mut(|l| {
         l.deltas.push(Delta {
@@ -230,7 +235,7 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
             values,
         })
     });
-    true
+    0
 }
 /// Undo only this statement's positive reservation; unlike release, this is
 /// immediately reusable by other targets and disappears from the abort journal.
@@ -386,12 +391,14 @@ pub fn end(commit: bool) {
                     a.fetch_add(*b, AcqRel);
                 }
             }
-            for (_, i, _, v) in &l.limits {
-                let c = &COUNTERS.get()[*i];
-                for (a, b) in c.limits.iter().zip(v) {
-                    a.store(*b, SeqCst);
-                }
-            }
+            crate::admission::publish_final_limits(
+                l.limits.iter().map(|(_, i, _, v)| (*i, v)),
+                |i, v| {
+                    for (a, b) in COUNTERS.get()[i].limits.iter().zip(v) {
+                        a.store(b, SeqCst);
+                    }
+                },
+            );
             for (_, extension) in &l.retired {
                 reclaim(|e| e.db == crate::db_oid() && e.extension == *extension);
             }

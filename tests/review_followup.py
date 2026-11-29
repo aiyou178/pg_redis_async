@@ -1,4 +1,4 @@
-"""R12–R21 real disposable-cluster regressions. These are testcases, not results."""
+"""R12–R22 real disposable-cluster regressions. These are testcases, not results."""
 
 import concurrent.futures
 import json
@@ -594,6 +594,9 @@ def run(
     from review_second_round import run as second_round
 
     second_round(c, connect, q, enqueue, wait, relay, control, quiescent)
+    from review_admission import run as admission_races
+
+    admission_races(connect)
     resource_lifetime(c, connect, q)
     print(
         "PASS review follow-up partition/quota/cache/wait/runtime/wire regressions",

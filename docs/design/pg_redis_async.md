@@ -1,6 +1,6 @@
 # pg_redis_async 设计契约
 
-本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)保留了原始审查与后续审计基线；第 9 节是 `affa437` 的第二轮审计（`F-25`–`F-31`、`R19`–`R21`），第 10 节记录随后补入的源码与用例映射。历史源码位置不代表当前实现；实现映射不构成已编译或已执行验证。
+本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。下一目标版本为 **0.0.2**，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)维护 0.0.2 的统一评审基线及 `F-01`–`F-34` 源码与用例映射；静态映射不构成已编译或已执行验证。
 
 ## 1. 责任边界与拓扑
 
@@ -74,7 +74,7 @@ flowchart LR
 
 凭据绝对路径，跟随 secret symlink 后 fstat：PG OS UID、普通文件、0400/0600、≤1 MiB。密码及原始 secret 字节在析构时覆写；不记录秘密。支持 username/password、单参数 AUTH、mTLS certificate/key、定制/公开根 CA；明文显式配置，不降级。材料摘要/TLS config 按目标缓存，只有 `_secret` 提交后才更新内存 cache；只轮换受影响目标。
 
-每目标 bb8 池：默认 min/max 1/1，min 为尽力维护的空闲数；max 含借出。超出 min 空闲 60 秒、5 秒维护周期。初次连接提交 PG 新 epoch，再安装 Redis fence；备用连接只校验该 token。checkout 不额外检查 fence，实际写 Lua 原子检查；按需/后台补连失败通过保留首个错误的通知唤醒等待借用者，不依赖 bb8 后台错误转发为 `RunError::User`，仅真实池等待超时记录 pool_checkout_timeout。失败随池代次重建清除。COMMAND INFO 能力缓存至连接结束。DNS 每个 runtime slot 单飞并跨目标替换保留解析器，缓存同时绑定 host/port，32 地址上限、30 秒缓存、交错 IPv6/IPv4 并有界竞速；目标连接失败、整池关闭与 Peer reset 均失效 DNS 缓存，正在执行的阻塞解析仍先完成，随后丢弃过期结果并重新解析；退役目标的未结束解析仍占自己的 slot，替换不能累积阻塞线程挤占其他目标。
+每目标 bb8 池：默认 min/max 1/1，min 为尽力维护的空闲数；max 含借出。超出 min 空闲 60 秒、5 秒维护周期。初次连接提交 PG 新 epoch，再安装 Redis fence；备用连接只校验该 token。checkout 不额外检查 fence，实际写 Lua 原子检查；按需/后台补连失败通过保留首个错误的通知唤醒等待借用者，不依赖 bb8 后台错误转发为 `RunError::User`，仅真实池等待超时记录 pool_checkout_timeout。失败随池代次重建清除，维护周期再次观察同一已锁存错误不重复失效 DNS。COMMAND INFO 能力缓存至连接结束。DNS 每个 runtime slot 单飞并跨目标替换保留解析器，缓存同时绑定 host/port，32 地址上限、30 秒缓存、交错 IPv6/IPv4 并有界竞速；目标首次连接失败、整池关闭与 Peer reset 均失效 DNS 缓存，正在执行的阻塞解析仍先完成，随后丢弃过期结果并重新解析；退役目标的未结束解析仍占自己的 slot，替换不能累积阻塞线程挤占其他目标。
 
 默认 strict_persistent：管理员预置 20 位零 token，无 TTL，必须保留；每次 epoch 安装要求新值更大。Lua fence GET 的 ACL/基础设施错误保留原错误，不合并为 fenced。
 
@@ -122,11 +122,11 @@ retire_receipts、retire_dirty 需确认目标暂停；理由为短审计码。r
 
 共享容量包含 active rows/bytes、已预留终态数（active receipt + retained terminal）。状态统计也在共享原子中，以实际 statement transition tables 聚合记账，避免 UPDATE 的 EvalPlanQual 重算造成重复计数；整分区 DROP 单独聚合。按 DB OID/extension OID/作用域索引，不依赖 16 桶，普通写事务无 budget 行锁。backend 缓存槽位置，热路径不反复取全局 LWLock。共享 scope 固定上限 4,096、数据库 hint/wait 槽 64；耗尽需运维容量处理，不能承诺无界。
 
-新目标在 configure_target 内初始化，并登记 scope 的事务/subxid 所有权；顶层或 savepoint 回滚在撤销预留后按代次回收，提交后保留。重启或逻辑恢复后，所有准入/确认/清理入口在修改行前通过短暂的库级 session advisory 重建屏障：从 READ COMMITTED 的活跃行和事务性日计数重建未就绪 scope，先发布各目标、最后发布库 ready；函数正常返回及异常均释放屏障，不持有队列表写锁到业务提交，也不执行行锁升级。固定快照事务首次使用前应先在 READ COMMITTED 完成初始化。正向容量以 CAS 立即预留，失败时立即撤销同一语句的库级预留；abort/savepoint 撤销正向预留，删除的负向 credits 提交后才供其他事务复用。管理员先锁 database_control 再读/合并部分限额，避免旧快照覆盖其他字段；降低限额先发布再检查用量，准入复核各维度本次 CAS 的 after 值，不读取随后混入其他事务私有 credits 的全局总数；零增量维度不占新容量。增加仅提交后对其他事务生效，回滚恢复原限额，普通写入无 budget/队列表串行锁。terminal_bytes 至少 256，不截断为零条终态容量。状态增量按 subxid/scope 合并。scope/cache 有代次，DROP EXTENSION 提交后回收旧 extension OID，launcher 回收已删除数据库的 scope 与 hot/REG 槽；过期 backend cache 不可指向重新分配的计数器。stats.ready=false 不证明无积压。
+新目标在 configure_target 内初始化，并登记 scope 的事务/subxid 所有权；顶层或 savepoint 回滚在撤销预留后按代次回收，提交后保留。重启或逻辑恢复后，所有准入/确认/清理入口在修改行前通过短暂的库级 session advisory 重建屏障：从 READ COMMITTED 的活跃行和事务性日计数重建未就绪 scope，先发布各目标、最后发布库 ready；函数正常返回及异常均释放屏障，不持有队列表写锁到业务提交，也不执行行锁升级。固定快照事务首次使用前应先在 READ COMMITTED 完成初始化。正向容量以 CAS 立即预留，失败返回各维度位掩码（active_rows=1、active_bytes=2、terminal=4），并撤销本次所有成功维度；库和目标独立尝试后，只要一个失败，就立即撤销另一个成功作用域的预留。abort/savepoint 撤销正向预留，删除的负向 credits 提交后才供其他事务复用。管理员先锁 database_control 再读/合并部分限额，避免旧快照覆盖其他字段；降低限额先发布再检查用量，准入复核各维度本次 CAS 的 after 值，不读取随后混入其他事务私有 credits 的全局总数；零增量维度不占新容量。增加仅提交后对其他事务生效，同一事务多次修改只发布各 scope 最后存活的配置，不能短暂公布已被覆盖的中间提额；savepoint/top-level 回滚恢复原限额。普通写入无 budget/队列表串行锁。terminal_bytes 至少 256，不截断为零条终态容量。状态增量按 subxid/scope 合并。scope/cache 有代次，DROP EXTENSION 提交后回收旧 extension OID，launcher 回收已删除数据库的 scope 与 hot/REG 槽；过期 backend cache 不可指向重新分配的计数器。stats.ready=false 不证明无积压。
 
 默认目标 65,536 / DB 262,144 活跃行、每行估算字节 1,536、终态预留 4 倍；硬配额不能替代实际磁盘/WAL/bloat 预算。逐票严格保留需要按写入率×保留期规划；dirty 模式更适合无逐次屏障的热点。
 
-显式 overflow：backpressure（53000，默认）、evict_oldest_applied（过最短保留 floor 的成功证明可提前 unknown，优先清理当前目标；库级容量仍不足且库级显式开启淘汰时，允许跨目标回退，合计共用 64–1,000 行预算、FOR UPDATE SKIP LOCKED 并遵守每行所属目标及库级的 floor；淘汰只更新删除账本，不持有 ACK 插入计数行或全库 ACK 锁；后台在 90% 终态容量水位主动清理）、fail_open_resync（独立的、有界 resync_state 记录持久重建请求，观测入口合并为 resync_required；省略新工作；批返回空票/标量 NULL）。现有 pending/dead 不因 overflow 删除；fail-open 必须由消费者监控/重建，不能伪 ACK。dirty 热点已有行仍更新；新增不同键在超额时可省略。
+显式 overflow：backpressure（53000，默认）、evict_oldest_applied（仅当终态不足且双方活跃行/字节可满足时，过最短保留 floor 的成功证明可提前 unknown；优先当前目标，仅在库级终态仍不足且库级开启淘汰时跨目标回退；合计 64–1,000 行、FOR UPDATE SKIP LOCKED、每行遵守所属目标及库级 floor；淘汰只更新删除账本，不锁 ACK 插入计数行；试探性淘汰在异常子事务内执行，重试不成功即整体回滚，并在回滚后重新尝试容量以决定结果）、fail_open_resync（独立、有界 resync_state 持久请求重建，观测合并为 resync_required；省略新工作，批空票/标量 NULL）。目标无 quota_policy 行时继承库级 overflow；已有行保留自身策略，configure_limits 首次创建行时复制当时的有效策略。仅失败作用域参与最终决策；仅目标不足时显式目标策略优先；多个作用域不足时，全部失败作用域均为 fail_open_resync 才可省略，否则抛 53000。通过的一方不能授权或否决另一方的 fail-open；淘汰后仍失败的 evict 作用域按 backpressure 处理。后台 90% 终态水位清理独立于单次准入，库级 sweep 包含退休目标且遵守其 floor；目标级 sweep 只检查本目标水位。pending/dead 不因 overflow 删除；消费者监控/重建，不得伪 ACK。dirty 已有热点行仍更新，新增不同键可在 fail-open 时省略。
 
 applied 默认 24h、retired 168h，可按库配置正、有限、无年月的固定时长；天规范为 24h。缩短立即影响已有终态，延长不恢复已删证明。行清理初始 1,000、自适应至 10,000，默认 50 ms 软预算，GUC 支持 reload；单 SQL/DDL 可超过软预算。_finish 只采样一次时间，并传给 _finish_at 的分区创建与 INSERT；_ensure_terminal_partition 独立建空表、加已验证范围 CHECK 后 ATTACH，兼容父表普通读写。sender 用独立维护事务预建今日/次日分区；整区回收使用 NOWAIT 父/子锁，忙则跳过 DDL、继续有界行清理。维护不进入 ACK/_clean 事务、不使用全库 ACK advisory 锁；独立短维护事务适配 SPI，代价是忙表下整区 DROP 延后。ledger 用 statement transition tables 按 day/target 聚合插入；删除另按 day/target/固定 PGPROC slot 累加，规模受分区、目标与 PostgreSQL 进程容量约束，不按 PID 或事务数无限追加；同一 slot 的后继 backend 只在前驱退出后使用，原事务已结束。净计数视图合并两份账本。完整过期分区按净计数释放共享配额后移出扩展并 DROP，并删除对应的两份账本，不扫描堆行。pending/retry/dead 永不年龄清理。sender 停止后不后台清理，管理员可显式 _clean；_maintain_partitions 是所有者/原生 sender 的维护入口。
 
@@ -140,12 +140,12 @@ stats 计数从原子共享读；最老 pending/retained 用索引定位（SQL m
 
 ## 11. 升级、恢复与发布边界
 
-schema ABI 2 独立于包版本。兼容的 additive UPDATE 可保留 pending/retry/dead/终态，但要求暂停封印、sender 停止/移出 allowlist、advisory 独占和 admission 锁。现有 SQL 升级链包括旧格式到 ABI2 的 pool/retention、角色名称、配额配置和 terminal 分区迁移，且必须校验 `extconfig` 与全新安装一致并明确检查或提示既有 projector 缺少固定 `search_path` 的升级前置要求；动态库替换仍必须 PG 停机。二进制兼容性、所有 major 构建/迁移需按验收矩阵实际执行；源码存在不构成已通过。
+schema ABI 2 独立于包版本。兼容的 additive UPDATE 可保留 pending/retry/dead/终态，但要求暂停封印、sender 停止/移出 allowlist、advisory 独占和 admission 锁。0.0.2 提供从已发布 0.0.1 的单跳 `pg_redis_async--0.0.1--0.0.2.sql` 升级，由 generate_upgrade.py 从权威 SQL 源生成，包含 pool/retention、角色名称、配额配置、双账本和 terminal 分区迁移，不依赖未发布的中间版本。须校验 extconfig 与全新安装完全一致。旧版本不含 resync_state：先保留旧库 pending/dead/终态再升级，升级后注入运行态重建请求，再验证逻辑 dump/restore 不携带该状态。既有 projector 缺少固定 search_path 时明确拒绝并给出修复提示；动态库替换仍须 PG 停机。二进制兼容性、所有 major 构建/迁移需按验收矩阵实际执行；源码存在不构成已通过。
 
 DROP EXTENSION / schema 保持更严格：空逐票和 dirty 工作、旧 writer sealed、停止并移出 allowlist，不自动删除消费者表/触发器规则。物理 promotion 前必须操作层硬隔离旧 PG 主机，扩展不防数据库 split brain。无新 tag、发布或部署由设计实现自动触发。
 
 ## 12. 验收与未验证边界
 
-A01–A33/P01–P06 与评审 R01–R21/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；当前实现尚未执行构建、lint、测试和 benchmark。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断。
+A01–A33/P01–P06 与评审 R01–R22/B01–B06 的唯一测试要求在 [acceptance.md](../acceptance.md)。源码含 native/pgTAP、真实双 Redis/并发/进程故障与基准入口；当前实现尚未执行构建、lint、测试和 benchmark。Linux 原生/模拟、PG15–19、managed Redis/mTLS、配额回调与升级兼容性均要用实际执行结果判断。
 
 性能目标（2,000 keys/s、低延迟 wait、500 receipts/s 长 retention 等）是测量/验收目标，不是能力承诺。benchmark driver 提供独立无扩展 postmaster 基线、负载和采样入口，不代替完整的网络 RTT、CPU/WAL/磁盘与长期 equilibrium 分析；每项必须记录配置、持续时间及未覆盖分支。

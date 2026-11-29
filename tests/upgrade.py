@@ -21,6 +21,9 @@ def prepare(connect):
             "SELECT redis_async.retire_receipts(ARRAY[redis_async.enqueue('a','item','upgrade_retired')],'upgrade_fixture')"
         )
         c.execute("SELECT redis_async.configure_limits('{\"active_rows\":32}','a')")
+        c.execute(
+            "SELECT redis_async._finish('a',ARRAY[(redis_async.enqueue('a','item','upgrade_applied')).seq],'applied','upgrade_fixture')"
+        )
         c.execute("SELECT redis_async.enqueue('a','item','upgrade_pending')")
         c.execute("SELECT redis_async.enqueue('a','item','upgrade_dead')")
         c.execute(
@@ -36,13 +39,13 @@ def verify(pg, socket, connect, pgtap_sql):
         # upgrade; an unpinned one cannot silently turn a healthy backlog dead.
         c.execute("ALTER FUNCTION demo.item_v1(text,jsonb) RESET search_path")
         try:
-            c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.2.0'")
+            c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2'")
         except Exception as error:
             assert "pinned search_path" in str(error)
         else:
             raise AssertionError("upgrade accepted an unpinned registered projector")
         c.execute("ALTER FUNCTION demo.item_v1(text,jsonb) SET search_path=pg_catalog")
-        c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.2.0'")
+        c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.0.2'")
         c.execute("SELECT redis_async._quota_init()")
         if pgtap_sql:
             c.execute(pgtap_sql.read_text())
@@ -52,6 +55,10 @@ def verify(pg, socket, connect, pgtap_sql):
     # Runtime circuit/partition accounting must never leak into a logical clone.
     with connect("upgrade_fixture") as c:
         c.execute("INSERT INTO redis_async.resync_state(target) VALUES('a')")
+        # pgTAP rolls its mutations back; persist explicit config separately
+        # before testing that the direct upgrade's dump set carries it.
+        c.execute("SELECT redis_async.set_target_pool('a',2,4)")
+        c.execute("SELECT redis_async.set_retention('2 days','8 days')")
         upgraded_config = c.execute(
             "SELECT array_agg(c::regclass::text ORDER BY c::regclass::text) FROM pg_extension,unnest(extconfig)c WHERE extname='pg_redis_async'"
         ).fetchone()[0]
@@ -108,6 +115,12 @@ def verify(pg, socket, connect, pgtap_sql):
         assert c.execute(
             "SELECT desired='paused' FROM redis_async.database_control"
         ).fetchone()[0]
+        assert c.execute(
+            "SELECT applied=interval '48 hours' AND retired=interval '192 hours' FROM redis_async.retention_policy"
+        ).fetchone()[0]
+        assert c.execute(
+            "SELECT min_pool_size=2 AND max_pool_size=4 FROM redis_async.target WHERE name='a'"
+        ).fetchone()[0]
         assert (
             c.execute(
                 "SELECT array_agg(c::regclass::text ORDER BY c::regclass::text) FROM pg_extension,unnest(extconfig)c WHERE extname='pg_redis_async'"
@@ -117,4 +130,4 @@ def verify(pg, socket, connect, pgtap_sql):
     with connect("postgres") as c:
         c.execute("DROP DATABASE upgrade_restore")
         c.execute("DROP DATABASE upgrade_fixture")
-    print("PASS offline 0.0.1 binary to 0.2.0 binary and SQL upgrade", flush=True)
+    print("PASS offline 0.0.1 binary to 0.0.2 binary and SQL upgrade", flush=True)
