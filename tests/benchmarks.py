@@ -148,6 +148,7 @@ def benchmark(
     execution_mode="unspecified",
     wait_mode="compare",
     pg=None,
+    payload_fingerprint=None,
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
@@ -187,7 +188,7 @@ def benchmark(
     observer = threading.Semaphore(8)
     hot = [f"bench_hot_{i}" for i in range(100)]
     target = "b" if case == "B01" else "a"
-    rate = {"B02": 10000, "B03": 500, "B06": 200}.get(case)
+    rate = {"B02": 10000, "B03": 500, "B05": 200, "B06": 200}.get(case)
     retain = f"{retention_hours} hours"
     c.execute(
         'SELECT redis_async.configure_limits(\'{"terminal_rows":100000000,"terminal_bytes":25600000000}\')'
@@ -226,7 +227,12 @@ def benchmark(
                 (hot,),
             )
 
-    def phase(database, extended, polling=False, admin=None, dial=None):
+    phase_number = 0
+
+    def phase(database, extended, polling=False, admin=None, dial=None, fault=True):
+        nonlocal phase_number
+        phase_id = phase_number
+        phase_number += 1
         measure = admin or c
         phase_connect = dial or connect
         samples = {
@@ -303,7 +309,7 @@ def benchmark(
                     amount = len(shard) if case == "B02" else 1
                     enqueue_ms = 0.0
                     try:
-                        key = f"bench_{index}_{counter}"
+                        key = f"bench_{phase_id}_{index}_{counter}"
                         if case == "B02":
                             db.execute(
                                 "WITH locked AS MATERIALIZED (SELECT k FROM demo.item WHERE k=ANY(%s) ORDER BY k FOR UPDATE) UPDATE demo.item i SET v=%s FROM locked WHERE i.k=locked.k",
@@ -434,9 +440,9 @@ def benchmark(
 
         if extended and case in ("B02", "B05"):
             relay.online = case != "B02"
-            relay.blackhole = case == "B05" and isolation == "blackhole"
+            relay.blackhole = case == "B05" and fault and isolation == "blackhole"
         slow = None
-        if extended and case == "B05":
+        if extended and case == "B05" and fault:
             slow = threading.Thread(target=slow_target)
             slow.start()
         try:
@@ -549,7 +555,25 @@ def benchmark(
                 and time.monotonic() - drain < 120
             ):
                 time.sleep(0.02)
+        drain_seconds = time.monotonic() - drain
         wal_after = measure.execute("SELECT wal_bytes FROM pg_stat_wal").fetchone()[0]
+        convergence = None
+        if extended and case == "B02":
+            expected = measure.execute(
+                "SELECT k,v FROM demo.item WHERE k=ANY(%s) ORDER BY k", (hot,)
+            ).fetchall()
+            actual = redis(
+                1, "MGET", *(f"demo:{key}" for key, _ in expected)
+            ).splitlines()
+            convergence = {
+                "keys": len(expected),
+                "mismatches": [
+                    key
+                    for index, (key, value) in enumerate(expected)
+                    if index >= len(actual) or actual[index] != value
+                ],
+                "returned_values": len(actual),
+            }
         return {
             "wait_mode": "poll_10ms" if polling else "latch",
             "submitted": submitted,
@@ -585,7 +609,8 @@ def benchmark(
                 "SELECT to_jsonb(s) FROM pg_stat_database s WHERE datname=%s",
                 (database,),
             ).fetchone()[0],
-            "drain_seconds": time.monotonic() - drain,
+            "drain_seconds": drain_seconds,
+            "convergence": convergence,
             "remaining": measure.execute(
                 "SELECT redis_async.database_stats()"
             ).fetchone()[0]
@@ -604,6 +629,7 @@ def benchmark(
                 setup("postgres", dial)
                 baseline_result = phase("postgres", False, admin=admin, dial=dial)
         setup("queue")
+        healthy_reference = phase("queue", True, fault=False) if case == "B05" else None
         result = phase("queue", True, polling=(case == "B06" and wait_mode == "poll"))
         polling_result = (
             phase("queue", True, polling=True)
@@ -621,6 +647,7 @@ def benchmark(
             "working_tree_after": subprocess.check_output(
                 ["git", "status", "--porcelain", "--", *source_paths], text=True
             ),
+            "payload_fingerprint": payload_fingerprint,
             "postgres": c.execute("SHOW server_version").fetchone()[0],
             "redis_a": redis(0, "INFO", "server"),
             "redis_b": redis(1, "INFO", "server"),
@@ -641,6 +668,13 @@ def benchmark(
             "target": target,
             "hold_ms": hold_ms if case == "B04" else 0,
             "isolation": isolation if case == "B05" else None,
+            "healthy_reference": healthy_reference,
+            "declared_budgets": {
+                "healthy_ack_p99_ms": 250,
+                "healthy_ack_p99_degradation_ms": 200,
+            }
+            if case == "B05"
+            else None,
             "retention_hours": retention_hours,
             "retention_window_covered": case == "B03"
             and seconds >= retention_hours * 3600,

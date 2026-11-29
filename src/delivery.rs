@@ -657,6 +657,7 @@ async fn open(m: &Manager, install: bool) -> Result<Session, Failure> {
             let (ok,witness):(i64,Option<String>)=command.arg(&m.token).arg(&t.fence_mode).query_async(&mut s.conn).await.map_err(|e|classify(&e))?;
             *m.live.bootstrap.lock().unwrap()=witness;
             if ok==2 { m.live.cold.fetch_add(1,Ordering::Relaxed); }
+            else if ok == -1 { return Err(Failure::Target("fenced")); }
             else if ok!=1 { return Err(Failure::Target("fence_install")); }
         } else {
             let ok:i64=cmd("EVAL").arg("if redis.call('GET',KEYS[1])==ARGV[1] and redis.call('PTTL',KEYS[1])==-1 then return 1 else return 0 end").arg(1).arg(&t.fence).arg(&m.token).query_async(&mut s.conn).await.map_err(|e|classify(&e))?;

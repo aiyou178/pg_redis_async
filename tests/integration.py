@@ -7,6 +7,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -492,6 +493,13 @@ def run(
                 wait,
                 healthy_link=healthy_link,
                 pg=pg,
+                payload_fingerprint={
+                    str(path.relative_to(package)): hashlib.sha256(
+                        path.read_bytes()
+                    ).hexdigest()
+                    for path in sorted(package.rglob("pg_redis_async*"))
+                    if path.is_file()
+                },
                 **(benchmark_options or {}),
             )
             c.close()

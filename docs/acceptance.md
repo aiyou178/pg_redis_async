@@ -151,7 +151,7 @@ uv run --script tests/integration.py --package target/package \
 | B02 | 10k updates/s、100 hot keys、断网 30 秒后恢复 | dirty_set 基数≤100、零 53000、drain 时间；并发 writer 须按确定键序或分片更新避免业务表行锁 `40P01` 提前中止压测线程（见 F-24）；driver 以 10k/s 为目标节流，未达到实际速率时不能声称完成该分支 |
 | B03 | 500 tickets/s、applied retention 1h 与 24h、配置足够容量 | 至少覆盖完整窗口达到 equilibrium，清理吞吐≥2倍入队，磁盘/WAL/autovacuum 有界；短跑不能证明 retention 稳态 |
 | B04 | 100 writers，短事务与 500 ms 事务 | 零错误容量拒绝/死锁/ACK timeout；额外 enqueue p99 <1 ms 目标，分别测基线与扩展 |
-| B05 | A 1 ms 健康，B 黑洞与 B 100 ms 投影分别测试 | A p99 commit-to-ack 退化在预先声明预算内；网络线程持续前进；不以 A 只提交无 ACK 证明隔离 |
+| B05 | A 1 ms 健康、200 tickets/s，先测 A-only 投递参考，再分别测试 B 黑洞与 B 100 ms 投影；各阶段使用独立键以保持相同 INSERT 负载 | A p99 commit-to-ack 绝对预算默认 250 ms、相对 A-only 参考退化默认不超过 200 ms；运行前可另行声明预算与负载，不能事后放宽；网络线程持续前进；不以 A 只提交无 ACK 证明隔离 |
 | B06 | 64 waiters、200 tx/s | latch 带来的确认后 wake 额外延迟目标<5 ms，PG CPU 相对轮询下降；不能用入队时间代替真实提交时间 |
 
 基准维度参数：`--benchmark-rtt-ms`（B 代理双向应用延迟）、`--benchmark-writers`、`--benchmark-retention-hours 1|24`、`--benchmark-isolation blackhole|slow_projection`、`--benchmark-hold-ms 0|500`、`--benchmark-healthy-rtt-ms`（TLS 健康目标的全双工字节延迟）、`--benchmark-execution-mode native|emulated|unspecified`、`--benchmark-wait-mode latch|poll|compare`（B06 默认同时测 latch/10ms 轮询）。默认执行无扩展业务库基线，可用 `--benchmark-no-baseline` 显式跳过并在报告保留缺失标记。B06 先暂停目标并注册全部 64 个 waiter，再恢复投递；记录实际最大 waiter 数和查询数量，分别记录客户端提交返回至确认、PG terminal_at 至 waiter 返回，两者均有采样与时钟/传输边界，不是内核精确提交时间。
