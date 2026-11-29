@@ -441,10 +441,20 @@ struct Live {
     pub cold: AtomicU64,
     pub warnings: AtomicU64,
     bootstrap: Mutex<Option<String>>,
+    failure: Mutex<Option<Failure>>,
+    failed: tokio::sync::Notify,
 }
 impl Live {
+    fn failed(&self, error: Failure) {
+        let mut first = self.failure.lock().unwrap();
+        if first.is_none() {
+            *first = Some(error);
+        }
+        self.failed.notify_waiters();
+    }
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.failed(Failure::Target("pool_closed"));
         for d in self.drivers.lock().unwrap().values() {
             d.abort();
         }
@@ -489,6 +499,12 @@ impl bb8::ManageConnection for Manager {
         if result.is_err() {
             self.resolver.invalidate();
         }
+        if let Err(error) = &result {
+            // bb8's background creation path reports to an error sink and can
+            // otherwise leave get() waiting until TimedOut. Wake checkouts with
+            // the actual sanitized error, even with min_idle=0.
+            self.live.failed(*error);
+        }
         if self.live.closed.load(Ordering::Acquire) {
             return Err(Failure::Target("pool_closed"));
         }
@@ -500,6 +516,40 @@ impl bb8::ManageConnection for Manager {
     fn has_broken(&self, s: &mut Session) -> bool {
         s.broken || s.driver.is_finished() || self.live.closed.load(Ordering::Acquire)
     }
+}
+async fn checkout<C>(
+    live: &Live,
+    get: impl std::future::Future<Output = Result<C, bb8::RunError<Failure>>>,
+) -> Result<C, Failure> {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    let mut get = std::pin::pin!(get);
+    // Register before checking the durable first error, so a notification
+    // between either poll cannot disappear. The failure stays latched until
+    // the whole fenced pool generation is replaced.
+    let error = async {
+        loop {
+            let mut notified = std::pin::pin!(live.failed.notified());
+            let _ = notified.as_mut().enable();
+            if let Some(error) = *live.failure.lock().unwrap() {
+                return error;
+            }
+            notified.await;
+        }
+    };
+    let mut error = std::pin::pin!(error);
+    poll_fn(|cx| {
+        if let Poll::Ready(error) = Future::poll(error.as_mut(), cx) {
+            return Poll::Ready(Err(error));
+        }
+        Future::poll(get.as_mut(), cx).map(|result| {
+            result.map_err(|error| match error {
+                bb8::RunError::User(error) => error,
+                bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
+            })
+        })
+    })
+    .await
 }
 struct Owner {
     inner: Option<bb8::Pool<Manager>>,
@@ -754,10 +804,7 @@ pub async fn apply_batch(
             .inner
             .as_ref()
             .ok_or(Failure::Target("pool_closed"))?;
-        let mut s = inner.get().await.map_err(|e| match e {
-            bb8::RunError::User(e) => e,
-            bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
-        })?;
+        let mut s = checkout(&pool.owner.live, inner.get()).await?;
         s.broken = true;
         let result = pipeline(&mut s, t, units).await;
         // A NOSCRIPT response is uncertain at batch scope; rebuilding reloads the
@@ -820,5 +867,35 @@ mod tests {
         }
         assert!(error_token("ERR SCRIPT: OOM COMMAND REJECTED", "OOM"));
         assert!(!error_token("ERR BLOOM MODULE", "OOM"));
+    }
+    #[test]
+    fn background_pool_creation_errors_wake_checkouts_without_becoming_timeouts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let live = Arc::new(Live::default());
+            let reporter = live.clone();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                reporter.failed(Failure::Target("auth"));
+            });
+            assert_eq!(
+                checkout(
+                    &live,
+                    std::future::pending::<Result<(), bb8::RunError<Failure>>>()
+                )
+                .await,
+                Err(Failure::Target("auth"))
+            );
+            // Failure is retained for later/concurrent borrowers of this epoch.
+            assert_eq!(
+                checkout(&live, std::future::ready(Ok(()))).await,
+                Err(Failure::Target("auth"))
+            );
+            live.failed(Failure::Target("connect"));
+            assert_eq!(*live.failure.lock().unwrap(), Some(Failure::Target("auth")));
+        });
     }
 }

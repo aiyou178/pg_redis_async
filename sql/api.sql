@@ -45,6 +45,7 @@ BEGIN
   PERFORM _quota_init();
   INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
     VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
+  PERFORM _quota_scope_created($1);
   PERFORM _quota_init($1);
 END
 $$;
@@ -380,9 +381,12 @@ CREATE FUNCTION redis_async.configure_limits(limits jsonb,target text DEFAULT NU
 DECLARE q quota_policy;
 BEGIN
  IF $1 IS NULL OR jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
+ IF $1 ? 'terminal_bytes' AND ($1->>'terminal_bytes')::bigint<256 THEN RAISE EXCEPTION 'terminal_bytes must be at least 256';END IF;
+ -- Serialize before reading/merging, including a previously absent policy.
+ -- An UPSERT alone can overwrite a concurrent update to another field using
+ -- the stale _limits snapshot. Ordinary admission never takes this row lock.
+ PERFORM FROM database_control FOR UPDATE;
  IF $2 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target t WHERE t.name=$2 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
- -- The quota-policy row serializes administrators. CAS admission rechecks
- -- decreases without upgrading any queue table lock.
  PERFORM _quota_init(coalesce($2,''));
  SELECT * INTO q FROM _limits(coalesce($2,''));
  INSERT INTO quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes,overflow,minimum_retention)

@@ -394,7 +394,9 @@ fn database_catalog() -> BTreeMap<u32, (String, bool)> {
             if tuple.is_null() {
                 break;
             }
-            let form = &*pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>();
+            let form = &*pg_sys::GETSTRUCT!(tuple)
+                .get()
+                .cast::<pg_sys::FormData_pg_database>();
             let name = CStr::from_ptr(form.datname.data.as_ptr())
                 .to_string_lossy()
                 .into_owned();
@@ -503,6 +505,9 @@ fn project_batch(raw: &[Value], ms: i32) -> Option<Vec<Result<Value, &'static st
         Spi::run("SET TRANSACTION READ ONLY; SET LOCAL search_path=pg_catalog").unwrap();
         raw.iter()
             .map(|v| {
+                // Soft dispatch budget: do not start another identity once
+                // exhausted. A started projection retains its configured
+                // per-identity timeout (which may exceed the shared budget).
                 if batch_started.elapsed() > Duration::from_millis(500) {
                     return json!({"error":"batch_deferred"});
                 }
@@ -688,6 +693,9 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             break;
         }
         let sweep_change = hot.change.load(Ordering::Acquire);
+        // A start committed after this point supersedes a stopped SQL snapshot.
+        // Compare under REG's lock before publishing the stopped hint at exit.
+        let start_generation = hot.start.load(Ordering::Acquire);
         hot.sweep
             .store(unsafe { pg_sys::GetCurrentTimestamp() }, Ordering::Release);
         let Some(mut cfg) = tx(|| Spi::get_one::<JsonB>("SELECT redis_async._settings()").unwrap())
@@ -826,11 +834,16 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
         }
         let path = SECRETS.get().and_then(|v| v.into_string().ok());
         let mut due_work = false;
+        let mut deferred_until: Option<Instant> = None;
         for t in &cfg.targets {
             let p = peers.entry(t.name.clone()).or_default();
             p.slot = Some(t.slot);
-            if p.defer.is_some_and(|at| Instant::now() < at) {
-                continue;
+            if let Some(at) = p.defer {
+                if Instant::now() < at {
+                    due_work = true;
+                    deferred_until = Some(deferred_until.map_or(at, |old| old.min(at)));
+                    continue;
+                }
             }
             p.defer = None;
             if p.generation != t.generation || p.reload != cfg.reload {
@@ -1145,13 +1158,32 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 continue;
             }
             if cfg.desired == "stopped" {
-                if let Some(s) = REG.exclusive().slots.iter_mut().find(|s| s.db == db_oid()) {
-                    s.stopped = true;
+                let stopped = {
+                    let mut g = REG.exclusive();
+                    if hot.start.load(Ordering::Acquire) != start_generation {
+                        false
+                    } else {
+                        if let Some(s) = g.slots.iter_mut().find(|s| s.db == db_oid()) {
+                            s.stopped = true;
+                        }
+                        true
+                    }
+                };
+                if stopped {
+                    break;
                 }
-                break;
+                continue;
             }
         }
-        if !progress && !wait_io(&mut io, if due_work { 50 } else { 250 }) {
+        let mut wait_ms = if due_work { 50 } else { 250 };
+        if let Some(at) = deferred_until {
+            wait_ms = wait_ms.min(
+                at.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 50) as i64,
+            );
+        }
+        if !progress && !wait_io(&mut io, wait_ms) {
             break;
         }
     }

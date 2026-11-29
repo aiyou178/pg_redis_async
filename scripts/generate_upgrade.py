@@ -50,7 +50,8 @@ ALTER TABLE redis_async.outbox_active ALTER COLUMN db_bucket SET DEFAULT 0,ALTER
 # New config/dirty tables and views precede their functions.
 for name in [
     "quota_policy",
-    "terminal_partition_counts",
+    "terminal_partition_inserts",
+    "terminal_partition_deletes",
     "resync_state",
     "access_policy",
     "security_policy",
@@ -59,6 +60,18 @@ for name in [
     s += re.search(
         r"CREATE TABLE redis_async\." + name + r" \(.*?;\n", storage, re.S
     ).group()
+s += re.search(
+    r"CREATE VIEW redis_async\.terminal_partition_counts AS.*?;\n", storage, re.S
+).group()
+s += """DO $$
+BEGIN
+ IF EXISTS(SELECT FROM redis_async.budget GROUP BY scope HAVING sum(max_terminal_bytes)<256) THEN
+  RAISE EXCEPTION 'terminal_bytes must be at least 256 before upgrade'
+   USING HINT='Increase each affected scope with configure_limits under the previous SQL version, then retry ALTER EXTENSION UPDATE.';
+ END IF;
+END
+$$;
+"""
 s += "INSERT INTO redis_async.quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes) SELECT scope,sum(max_rows),sum(max_bytes),sum(max_terminal),sum(max_terminal_bytes) FROM redis_async.budget GROUP BY scope;\n"
 s += """ALTER TABLE redis_async.receipt_terminal RENAME TO receipt_terminal_legacy;
 ALTER INDEX redis_async.receipt_terminal_pkey RENAME TO receipt_terminal_legacy_pkey;
@@ -80,7 +93,7 @@ BEGIN
 END
 $$;
 INSERT INTO redis_async.receipt_terminal SELECT * FROM redis_async.receipt_terminal_legacy;
-INSERT INTO redis_async.terminal_partition_counts SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM redis_async.receipt_terminal GROUP BY 1,2;
+INSERT INTO redis_async.terminal_partition_inserts SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM redis_async.receipt_terminal GROUP BY 1,2;
 DROP TABLE redis_async.receipt_terminal_legacy;
 DROP TABLE redis_async.budget;
 """

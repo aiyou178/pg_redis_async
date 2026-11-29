@@ -32,6 +32,7 @@ class Relay:
         self.delay = 0
         self.counts = Counter()
         self.hit = threading.Event()
+        self.executed = threading.Event()
         self.release = threading.Event()
         self.started = threading.Event()
         self.loop = asyncio.new_event_loop()
@@ -57,6 +58,7 @@ class Relay:
 
     def fault(self, name):
         self.hit.clear()
+        self.executed.clear()
         self.release.clear()
         self.arm = name
 
@@ -140,6 +142,7 @@ class Relay:
                         reply = b"-" + message + b"\r\n"
                     if mode in ("late_write", "late_install"):
                         held_executed.set()
+                        self.executed.set()
                     if mode in ("lost_reply", "lost_install"):
                         self.hit.set()
                     await replies.put(

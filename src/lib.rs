@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+mod admission;
 mod delivery;
 mod io;
 mod plan;
@@ -289,6 +290,11 @@ fn worker_clock() -> pgrx::JsonB {
 #[pg_extern(sql = false)]
 fn caller_role() -> pg_sys::Oid {
     unsafe { pg_sys::GetOuterUserId() }
+}
+
+#[pg_extern(sql = false)]
+fn ledger_slot() -> i32 {
+    proc_slot()
 }
 
 // Owner-only diagnostics for resource-lifetime regression tests and capacity.

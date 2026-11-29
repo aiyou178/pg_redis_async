@@ -2,6 +2,17 @@
 
 ## 0.2.0 — Unreleased
 
+- Portable PG15–19 catalog tuple access, stop/start generation arbitration and
+  deadline-aware waits for locally deferred targets.
+- Reservation-local CAS revalidation, rollback reclamation of provisional
+  scopes, serialized partial limit updates and a one-terminal-row byte minimum.
+- Separate insertion/process-slot deletion ledgers and bounded database-wide
+  overflow fallback, preserving target retention floors.
+- Background pool creation errors wake checkouts with their original codes;
+  regression fixtures use valid client certificates and resolved PG binaries.
+- R19–R21 native/pgTAP/service requirements and deterministic race fixtures;
+  these changes remain unbuilt and untested.
+
 - Database-free launcher, configuration-only upgrade dumps, single-timestamp
   terminal routing and independent nonblocking partition maintenance.
 - Transaction-short quota reconstruction, immediate failed-reservation undo,

@@ -1,4 +1,4 @@
-"""R12–R18 real disposable-cluster regressions. These are testcases, not results."""
+"""R12–R21 real disposable-cluster regressions. These are testcases, not results."""
 
 import concurrent.futures
 import json
@@ -591,6 +591,9 @@ def run(
     cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiescent)
     dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss)
     on_demand_pool(c, q, enqueue, wait, relay, creds, control, quiescent)
+    from review_second_round import run as second_round
+
+    second_round(c, connect, q, enqueue, wait, relay, control, quiescent)
     resource_lifetime(c, connect, q)
     print(
         "PASS review follow-up partition/quota/cache/wait/runtime/wire regressions",
@@ -627,7 +630,7 @@ def resource_lifetime(c, connect, q):
 
 
 def on_demand_pool(c, q, enqueue, wait, relay, creds, control, quiescent):
-    """R17: on-demand socket errors remain auth/fenced rather than pool timeout."""
+    """R17/R19: an extra on-demand socket preserves auth/fenced, with no idle wait."""
     password = json.loads(creds.read_bytes())["credentials"]["b"]["password"]
     admin = RedisWire(relay.upstream, password)
     admin.command("SELECT", 3)
@@ -636,61 +639,69 @@ def on_demand_pool(c, q, enqueue, wait, relay, creds, control, quiescent):
     c.execute(
         "CREATE FUNCTION demo.review_pool_error() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.target='b' AND NEW.error_code IS NOT NULL THEN INSERT INTO demo.review_pool_errors VALUES(NEW.error_code);END IF;RETURN NEW;END$$;CREATE TRIGGER review_pool_error BEFORE UPDATE ON redis_async.runtime FOR EACH ROW EXECUTE FUNCTION demo.review_pool_error()"
     )
-    c.execute("SELECT redis_async.set_target_pool('b',0,1)")
+    c.execute("SELECT redis_async.set_target_pool('b',0,2)")
+    c.execute(
+        "SELECT redis_async.set_target_options('b','{\"max_inflight_batches\":2,\"batch_keys\":1}')"
+    )
     assert wait("b", enqueue(c, "b", "one")) == "applied"
     try:
-        # Wait for the real pool's idle reap. Bootstrap is already installed, so
-        # subsequent .get() has to use Manager::connect(install=false).
-        eventually(
-            lambda: q(
-                "SELECT (limits#>>'{metrics,pool_connections_total}')::int FROM redis_async.stats('b')"
+        for error in ("auth", "fenced"):
+            assert quiescent(control("b", False)) == "quiescent"
+            control("b", True)
+            assert wait("b", enqueue(c, "b", "one")) == "applied"
+            c.execute("TRUNCATE demo.review_pool_errors")
+            # Hold the existing socket's first batch. A disjoint identity must
+            # create a second physical socket in this same fenced pool epoch.
+            relay.fault("late_write")
+            held = enqueue(c, "b", "review_pool_held_" + error)
+            assert relay.hit.wait(10)
+            if error == "auth":
+                admin.command(
+                    "ACL",
+                    "SETUSER",
+                    "default",
+                    "resetpass",
+                    ">review-temporary-password",
+                )
+            else:
+                admin.command("DEL", fence)
+            ticket = enqueue(c, "b", "one")
+            eventually(
+                lambda: q(
+                    "SELECT EXISTS(SELECT FROM demo.review_pool_errors WHERE code=%s)",
+                    error,
+                )
             )
-            == 0,
-            seconds=75,
-        )
-        admin.command(
-            "ACL", "SETUSER", "default", "resetpass", ">review-temporary-password"
-        )
-        ticket = enqueue(c, "b", "one")
-        eventually(
-            lambda: q(
-                "SELECT EXISTS(SELECT FROM demo.review_pool_errors WHERE code='auth')"
+            assert (
+                q(
+                    "SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s",
+                    ticket,
+                )
+                == 0
             )
-        )
-        assert (
-            q(
-                "SELECT event_attempts FROM redis_async.outbox_active WHERE seq=%s",
-                ticket,
+            if error == "auth":
+                admin.command("ACL", "SETUSER", "default", "resetpass", ">" + password)
+            else:
+                admin.command("SET", fence, "0" * 20)
+            # Install a fresh PG epoch before allowing the old held request to
+            # reach Redis. Closing a TCP socket alone is not the safety proof.
+            assert wait("b", ticket) == "applied"
+            assert wait("b", held) == "applied"
+            relay.release.set()
+            assert relay.executed.wait(5)
+            assert not q(
+                "SELECT EXISTS(SELECT FROM demo.review_pool_errors WHERE code='pool_checkout_timeout')"
             )
-            == 0
-        )
-        admin.command("ACL", "SETUSER", "default", "resetpass", ">" + password)
-        assert wait("b", ticket) == "applied"
-        eventually(
-            lambda: q(
-                "SELECT (limits#>>'{metrics,pool_connections_total}')::int FROM redis_async.stats('b')"
-            )
-            == 0,
-            seconds=75,
-        )
-        admin.command("DEL", fence)
-        ticket = enqueue(c, "b", "one")
-        eventually(
-            lambda: q(
-                "SELECT EXISTS(SELECT FROM demo.review_pool_errors WHERE code='fenced')"
-            )
-        )
-        admin.command("SET", fence, "0" * 20)
-        assert wait("b", ticket) == "applied"
-        assert not q(
-            "SELECT EXISTS(SELECT FROM demo.review_pool_errors WHERE code='pool_checkout_timeout')"
-        )
     finally:
+        relay.release.set()
         admin.command("ACL", "SETUSER", "default", "resetpass", ">" + password)
         admin.close()
         c.execute(
             "DROP TRIGGER review_pool_error ON redis_async.runtime;DROP FUNCTION demo.review_pool_error();DROP TABLE demo.review_pool_errors"
         )
         c.execute("SELECT redis_async.set_target_pool('b',2,2)")
+        c.execute(
+            "SELECT redis_async.set_target_options('b','{\"max_inflight_batches\":1,\"batch_keys\":32}')"
+        )
     assert quiescent(control("b", False)) == "quiescent"
     control("b", True)

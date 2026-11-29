@@ -182,6 +182,8 @@ invalidates on connection failure, and never reuses another endpoint's addresses
 Spare connections validate the existing session fence and
 never install an older epoch. Checkout does not add a fence RTT; every actual
 write checks the fence atomically. Capabilities are cached per connection.
+Background connection failures wake waiting borrowers with the underlying error
+(including authentication/fencing), rather than silently becoming checkout timeouts.
 
 Default concurrency is one in-flight batch per target. `max_inflight_batches`
 may rise to max pool size; the sender excludes overlapping logical identities
@@ -374,23 +376,29 @@ wire budget; 128 plan operations/512 expanded commands/512 arguments per command
 1,024-byte logical key; up to 1,024 input keys/wait receipts. Target options expose
 `batch_rows`, `batch_keys`, `connect_timeout_ms` (2,000), `command_timeout_ms`
 (2,000), `projection_timeout_ms` (100), `max_event_attempts` (10). A projection
-batch also has a 500 ms dispatch budget; remaining identities are deferred.
+batch also has a 500 ms soft dispatch budget, checked before starting each
+identity; an already running identity remains bounded by its configured timeout.
+Remaining identities are deferred without incrementing event attempts.
 Deterministic event errors retry to dead; infrastructure/ACL/unknown proxy errors
 back off the target without poisoning healthy work.
 
 ## Capacity, retention and operations
 
 Admission uses shared atomic reservations. New scopes initialize during target
-configuration. Restart reconstruction uses a short barrier released before
+configuration; top-level/savepoint rollback reclaims provisional scopes.
+Restart reconstruction uses a short barrier released before
 business DML continues, holding no queue write lock to commit. Initialize in
 READ COMMITTED before a fixed-snapshot transaction's first use. Rollback/savepoint
 abort undoes reservations; a failed target reservation immediately undoes its DB
 reservation. Deletion/ACK credits become reusable by other transactions only on
-commit. CAS admission and limit decreases recheck one another; the policy row
-serializes administrators. Defaults are 65,536 active rows/target, 262,144/DB,
+commit. CAS revalidation uses this reservation's own post-CAS values, so another
+transaction's private credits cannot invalidate an admitted reservation.
+Administrators serialize before reading and merging partial limit updates;
+decreases and CAS admission recheck one another. Defaults are 65,536 active rows/target, 262,144/DB,
 1,536 estimated bytes/row and four times the active-row cap for terminal capacity.
 Receipted capacity must cover rate × retention; dirty mode has no per-write
-terminal growth. Dropped databases/extensions release obsolete shared scopes.
+terminal growth. `terminal_bytes` must be at least 256, the estimate for one
+terminal row. Dropped databases/extensions release obsolete shared scopes.
 
 ```sql
 SELECT redis_async.configure_limits(
@@ -402,7 +410,11 @@ SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute'
 
 Omit target (or pass NULL) for database capacity/overflow. Policies are explicit:
 `backpressure` raises `53000`; `evict_oldest_applied` may discard old successful
-proofs past the configured minimum floor; `fail_open_resync` persists
+proofs past the configured minimum floor. Admission first trims its own target;
+if database capacity is still exhausted and database eviction is explicitly
+enabled, it may reclaim other targets' eligible proofs. Local and cross-target
+trimming share a bounded 64–1,000-row budget and respect both the database and
+each target's retention floor. `fail_open_resync` persists
 a bounded per-target resync request (exposed as `resync_required`) and omits new work instead of aborting the business transaction.
 Under fail-open, receipted batch enqueue returns an **empty array**, scalar enqueue
 returns NULL, and dirty mode may omit newly distinct keys. Existing obligations
@@ -417,6 +429,11 @@ and ATTACH. Whole expired partitions use per-day counts and a separate NOWAIT
 maintenance transaction; active receipt readers/writers defer that DDL while
 bounded row cleanup continues. ACK captures one timestamp for partition routing
 and insertion. Terminal ledgers aggregate statement transition tables.
+ACKs and evictions update separate insertion/deletion streams; deletion entries
+reuse fixed PostgreSQL process slots, and the net-count view serves reconstruction
+and partition removal. An open eviction transaction does not lock the ledger row
+used by same-target ACKs. Both streams are discarded with their expired partition
+and excluded from logical configuration dumps.
 Pending/retry/dead work never ages out. `pg_redis_async.clean_batch_size` and
 `clean_budget_ms` are reloadable. Logical budgets do not bound WAL, indexes,
 bloat, temporary files or filesystem use.

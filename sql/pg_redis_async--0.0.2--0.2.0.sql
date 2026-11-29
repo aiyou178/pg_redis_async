@@ -45,16 +45,24 @@ CREATE TABLE redis_async.quota_policy (
   active_rows bigint NOT NULL CHECK(active_rows>0),
   active_bytes bigint NOT NULL CHECK(active_bytes>0),
   terminal_rows bigint NOT NULL CHECK(terminal_rows>0),
-  terminal_bytes bigint NOT NULL CHECK(terminal_bytes>0),
+  terminal_bytes bigint NOT NULL CHECK(terminal_bytes>=256),
   overflow text NOT NULL DEFAULT 'backpressure' CHECK(overflow IN ('backpressure','evict_oldest_applied','fail_open_resync')),
   minimum_retention interval NOT NULL DEFAULT interval '1 minute' CHECK(isfinite(minimum_retention) AND minimum_retention>=interval '0')
 );
-CREATE TABLE redis_async.terminal_partition_counts (
+CREATE TABLE redis_async.terminal_partition_inserts (
  day date NOT NULL,
  target text NOT NULL,
  applied bigint NOT NULL DEFAULT 0 CHECK(applied>=0),
  retired bigint NOT NULL DEFAULT 0 CHECK(retired>=0),
  PRIMARY KEY(day,target)
+) WITH(fillfactor=50);
+CREATE TABLE redis_async.terminal_partition_deletes (
+ day date NOT NULL,
+ target text NOT NULL,
+ writer integer NOT NULL CHECK(writer>0),
+ applied bigint NOT NULL DEFAULT 0 CHECK(applied>=0),
+ retired bigint NOT NULL DEFAULT 0 CHECK(retired>=0),
+ PRIMARY KEY(day,target,writer)
 ) WITH(fillfactor=50);
 CREATE TABLE redis_async.resync_state (
  target text PRIMARY KEY REFERENCES redis_async.target(name),
@@ -86,6 +94,18 @@ CREATE TABLE redis_async.dirty_set (
  PRIMARY KEY(target,projector,logical_key),
  FOREIGN KEY(projector,version) REFERENCES redis_async.projector_version(name,version)
 ) WITH(fillfactor=70,autovacuum_vacuum_scale_factor=0.02);
+CREATE VIEW redis_async.terminal_partition_counts AS
+ SELECT i.day,i.target,i.applied-coalesce(d.applied,0)::bigint applied,i.retired-coalesce(d.retired,0)::bigint retired
+ FROM redis_async.terminal_partition_inserts i
+ LEFT JOIN(SELECT day,target,sum(applied) applied,sum(retired) retired FROM redis_async.terminal_partition_deletes GROUP BY day,target)d USING(day,target);
+DO $$
+BEGIN
+ IF EXISTS(SELECT FROM redis_async.budget GROUP BY scope HAVING sum(max_terminal_bytes)<256) THEN
+  RAISE EXCEPTION 'terminal_bytes must be at least 256 before upgrade'
+   USING HINT='Increase each affected scope with configure_limits under the previous SQL version, then retry ALTER EXTENSION UPDATE.';
+ END IF;
+END
+$$;
 INSERT INTO redis_async.quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes) SELECT scope,sum(max_rows),sum(max_bytes),sum(max_terminal),sum(max_terminal_bytes) FROM redis_async.budget GROUP BY scope;
 ALTER TABLE redis_async.receipt_terminal RENAME TO receipt_terminal_legacy;
 ALTER INDEX redis_async.receipt_terminal_pkey RENAME TO receipt_terminal_legacy_pkey;
@@ -114,7 +134,7 @@ BEGIN
 END
 $$;
 INSERT INTO redis_async.receipt_terminal SELECT * FROM redis_async.receipt_terminal_legacy;
-INSERT INTO redis_async.terminal_partition_counts SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM redis_async.receipt_terminal GROUP BY 1,2;
+INSERT INTO redis_async.terminal_partition_inserts SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM redis_async.receipt_terminal GROUP BY 1,2;
 DROP TABLE redis_async.receipt_terminal_legacy;
 DROP TABLE redis_async.budget;
 CREATE OR REPLACE FUNCTION redis_async._track(text,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','track_wrapper';
@@ -137,6 +157,8 @@ CREATE OR REPLACE FUNCTION redis_async._quota_seed_states(text,bigint,bigint,big
 CREATE OR REPLACE FUNCTION redis_async._quota_clean(text,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_clean_wrapper';
 CREATE OR REPLACE FUNCTION redis_async._quota_publish(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_publish_wrapper';
 CREATE OR REPLACE FUNCTION redis_async._quota_unreserve(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_unreserve_wrapper';
+CREATE OR REPLACE FUNCTION redis_async._quota_scope_created(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_scope_created_wrapper';
+CREATE OR REPLACE FUNCTION redis_async._ledger_slot() RETURNS integer LANGUAGE C STABLE PARALLEL UNSAFE AS 'MODULE_PATHNAME','ledger_slot_wrapper';
 CREATE OR REPLACE FUNCTION redis_async._shared_capacity() RETURNS jsonb LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','shared_capacity_wrapper';
 CREATE INDEX dirty_ready ON redis_async.dirty_set(target,next_attempt_at) WHERE state IN ('pending','retry');
 CREATE VIEW redis_async.dead_letter_detail AS
@@ -205,21 +227,31 @@ END
 $$;
 CREATE OR REPLACE FUNCTION redis_async._admit(t text,n bigint,b bigint,r bigint) RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE db_ok boolean; target_ok boolean; q quota_policy;
+DECLARE db_ok boolean; target_ok boolean; q quota_policy; dbq quota_policy; trimmed integer; trim_budget integer;
 BEGIN
- SELECT * INTO q FROM _limits(t);
+ SELECT * INTO q FROM _limits(t);SELECT * INTO dbq FROM _limits('');
  db_ok:=_quota_reserve('',n,b,r);
  IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
  IF db_ok AND target_ok THEN RETURN true;END IF;
  IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
- IF r>0 AND (q.overflow='evict_oldest_applied' OR EXISTS(SELECT FROM _limits('') WHERE overflow='evict_oldest_applied')) THEN
-  PERFORM _trim_applied(t,least(greatest(r,64),1000)::integer);
+ IF r>0 AND (q.overflow='evict_oldest_applied' OR dbq.overflow='evict_oldest_applied') THEN
+  trim_budget:=least(greatest(r,64),1000)::integer;
+  trimmed:=_trim_applied(t,trim_budget);
   db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
   IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
   IF db_ok AND target_ok THEN RETURN true;END IF;
   IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
+  -- Only explicit database eviction authorizes cross-target reclamation.
+  -- Keep the combined local/fallback work under one bounded admission budget.
+  IF NOT db_ok AND dbq.overflow='evict_oldest_applied' AND trimmed<trim_budget THEN
+   PERFORM _trim_applied(NULL,trim_budget-trimmed);
+   db_ok:=_quota_reserve('',n,b,r);target_ok:=false;
+   IF db_ok THEN target_ok:=_quota_reserve(t,n,b,r);END IF;
+   IF db_ok AND target_ok THEN RETURN true;END IF;
+   IF db_ok THEN PERFORM _quota_unreserve('',n,b,r);END IF;
+  END IF;
  END IF;
- IF q.overflow='fail_open_resync' OR EXISTS(SELECT FROM _limits('') WHERE overflow='fail_open_resync') THEN
+ IF q.overflow='fail_open_resync' OR dbq.overflow='fail_open_resync' THEN
   INSERT INTO resync_state(target) SELECT t WHERE NOT EXISTS(SELECT FROM runtime WHERE target=t AND resync_required) AND NOT EXISTS(SELECT FROM resync_state WHERE target=t) ON CONFLICT DO NOTHING;
   PERFORM _track('@control',0); RETURN false;
  END IF;
@@ -264,8 +296,9 @@ CREATE OR REPLACE FUNCTION redis_async.set_overflow_policy(target text,policy te
 DECLARE q quota_policy;
 BEGIN
  IF $2 IS NULL OR $2 NOT IN ('backpressure','evict_oldest_applied','fail_open_resync') OR $3 IS NULL OR NOT isfinite($3) OR $3<interval '0' OR extract(year FROM $3)<>0 OR extract(month FROM $3)<>0 THEN RAISE EXCEPTION 'invalid overflow policy';END IF;
+ PERFORM FROM database_control FOR UPDATE;
  IF $1 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target WHERE name=$1 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
- PERFORM FROM database_control FOR UPDATE;SELECT * INTO q FROM _limits(coalesce($1,''));
+ SELECT * INTO q FROM _limits(coalesce($1,''));
  INSERT INTO quota_policy VALUES(q.scope,q.active_rows,q.active_bytes,q.terminal_rows,q.terminal_bytes,$2,make_interval(secs=>extract(epoch FROM $3)::double precision)) ON CONFLICT(scope) DO UPDATE SET overflow=excluded.overflow,minimum_retention=excluded.minimum_retention;
  PERFORM _track('@control',0);
 END
@@ -299,6 +332,8 @@ $$;
 -- Statement transition tables aggregate actual changes, including partitioned
 -- parent writes. One ledger update and two atomic state deltas per target/day,
 -- never one ledger UPDATE for every receipt in a 10,000-row cleanup statement.
+-- Insert and deletion streams have independent rows: an open business eviction
+-- transaction cannot hold the ledger row used by the sender's same-target ACK.
 CREATE OR REPLACE FUNCTION redis_async._account_insert() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
 DECLARE a record;
@@ -308,9 +343,9 @@ BEGIN
   PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
  END LOOP;
  IF TG_TABLE_NAME='receipt_terminal' THEN
-  INSERT INTO terminal_partition_counts(day,target,applied,retired)
+  INSERT INTO terminal_partition_inserts(day,target,applied,retired)
   SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM new_rows GROUP BY 1,2 ORDER BY 1,2
-  ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+  ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_inserts.applied+excluded.applied,retired=terminal_partition_inserts.retired+excluded.retired;
  END IF;RETURN NULL;
 END
 $$;
@@ -323,10 +358,9 @@ BEGIN
   PERFORM _quota_state(a.target,-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
  END LOOP;
  IF TG_TABLE_NAME='receipt_terminal' THEN
-  FOR a IN SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,count(*) FILTER(WHERE state='applied')::bigint a,count(*) FILTER(WHERE state='retired')::bigint r FROM old_rows GROUP BY 1,2 ORDER BY 1,2 LOOP
-   UPDATE terminal_partition_counts SET applied=applied-a.a,retired=retired-a.r WHERE day=a.day AND target=a.target;
-   IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
-  END LOOP;
+  INSERT INTO terminal_partition_deletes(day,target,writer,applied,retired)
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,_ledger_slot(),count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM old_rows GROUP BY 1,2 ORDER BY 1,2
+  ON CONFLICT(day,target,writer) DO UPDATE SET applied=terminal_partition_deletes.applied+excluded.applied,retired=terminal_partition_deletes.retired+excluded.retired;
  END IF;RETURN NULL;
 END
 $$;
@@ -341,11 +375,11 @@ BEGIN
  IF TG_TABLE_NAME='receipt_terminal' THEN
   FOR a IN WITH changes AS(SELECT terminal_at,target,state,1::bigint n FROM new_rows UNION ALL SELECT terminal_at,target,state,-1::bigint n FROM old_rows)
   SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint r FROM changes GROUP BY 1,2 ORDER BY 1,2 LOOP
+   IF a.a>0 OR a.r>0 THEN
+    INSERT INTO terminal_partition_inserts(day,target,applied,retired) VALUES(a.day,a.target,greatest(a.a,0),greatest(a.r,0)) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_inserts.applied+excluded.applied,retired=terminal_partition_inserts.retired+excluded.retired;
+   END IF;
    IF a.a<0 OR a.r<0 THEN
-    UPDATE terminal_partition_counts SET applied=applied+a.a,retired=retired+a.r WHERE day=a.day AND target=a.target;
-    IF NOT FOUND THEN RAISE EXCEPTION 'missing terminal partition accounting';END IF;
-   ELSE
-    INSERT INTO terminal_partition_counts(day,target,applied,retired) VALUES(a.day,a.target,a.a,a.r) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_counts.applied+excluded.applied,retired=terminal_partition_counts.retired+excluded.retired;
+    INSERT INTO terminal_partition_deletes(day,target,writer,applied,retired) VALUES(a.day,a.target,_ledger_slot(),greatest(-a.a,0),greatest(-a.r,0)) ON CONFLICT(day,target,writer) DO UPDATE SET applied=terminal_partition_deletes.applied+excluded.applied,retired=terminal_partition_deletes.retired+excluded.retired;
    END IF;
   END LOOP;
  END IF;RETURN NULL;
@@ -408,6 +442,7 @@ BEGIN
   PERFORM _quota_init();
   INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
     VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
+  PERFORM _quota_scope_created($1);
   PERFORM _quota_init($1);
 END
 $$;
@@ -743,9 +778,12 @@ CREATE OR REPLACE FUNCTION redis_async.configure_limits(limits jsonb,target text
 DECLARE q quota_policy;
 BEGIN
  IF $1 IS NULL OR jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
+ IF $1 ? 'terminal_bytes' AND ($1->>'terminal_bytes')::bigint<256 THEN RAISE EXCEPTION 'terminal_bytes must be at least 256';END IF;
+ -- Serialize before reading/merging, including a previously absent policy.
+ -- An UPSERT alone can overwrite a concurrent update to another field using
+ -- the stale _limits snapshot. Ordinary admission never takes this row lock.
+ PERFORM FROM database_control FOR UPDATE;
  IF $2 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target t WHERE t.name=$2 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
- -- The quota-policy row serializes administrators. CAS admission rechecks
- -- decreases without upgrading any queue table lock.
  PERFORM _quota_init(coalesce($2,''));
  SELECT * INTO q FROM _limits(coalesce($2,''));
  INSERT INTO quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes,overflow,minimum_retention)
@@ -1147,7 +1185,7 @@ CREATE OR REPLACE FUNCTION redis_async._trim_applied(t text,n integer) RETURNS i
 #variable_conflict use_column
 DECLARE a record;total int:=0;
 BEGIN
- FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<clock_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND target=t ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+ FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<statement_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND (t IS NULL OR target=t) ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);total:=total+a.n;
  END LOOP;RETURN total;
 END
@@ -1200,7 +1238,8 @@ BEGIN
   END LOOP;
   EXECUTE format('ALTER EXTENSION pg_redis_async DROP TABLE redis_async.%I',p.relname);
   EXECUTE format('DROP TABLE redis_async.%I',p.relname);
-  DELETE FROM terminal_partition_counts WHERE day=d;
+  DELETE FROM terminal_partition_inserts WHERE day=d;
+  DELETE FROM terminal_partition_deletes WHERE day=d;
   EXIT WHEN clock_timestamp()-started>interval '50 milliseconds';
  END LOOP;
  IF n>0 THEN PERFORM _track('@ack',0);END IF;RETURN n;

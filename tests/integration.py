@@ -485,6 +485,7 @@ def run(
                 enqueue,
                 wait,
                 healthy_link=healthy_link,
+                pg=pg,
                 **(benchmark_options or {}),
             )
             c.close()

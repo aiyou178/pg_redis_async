@@ -262,7 +262,7 @@ def managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds):
     assert wait("b", enqueue(c, "b", "one")) == "applied"
     eventually(
         lambda: q(
-            "SELECT (limits#>>'{metrics,cache_cold_events}')::int FROM redis_async.stats('b')"
+            "SELECT coalesce((limits#>>'{metrics,cache_cold_events}')::int,0) FROM redis_async.stats('b')"
         )
         >= 1
     )
@@ -508,7 +508,7 @@ def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls):
         redis(0, "CONFIG", "SET", "tls-auth-clients", "yes")
         document = json.loads(original)
         document["credentials"]["a"]["client_certificate"] = (
-            tls / "server.crt"
+            tls / "client.crt"
         ).read_text()
         document["credentials"]["a"]["client_key"] = (tls / "client.key").read_text()
         creds.write_text(json.dumps(document))

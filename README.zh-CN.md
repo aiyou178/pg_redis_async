@@ -115,6 +115,8 @@ SELECT redis_async.set_target_options('cache',
 
 池默认 min/max 为 1/1，范围 `0 <= min <= max <= 32` 且 max 至少 1。min 是尽力维持的空闲数，max 包括借出连接；超出 min 的空闲连接 60 秒后回收，每 5 秒检查。每库每目标独立池。补建连接只校验当前 fence，不安装旧 epoch；借用时不增加一次 fence RTT，实际写入 Lua 原子校验。命令能力按连接缓存。
 
+后台补连失败会用认证、fencing 等底层错误码唤醒等待借用的任务，不把这些失败静默改报成池等待超时。
+
 默认每目标一个在途 batch；`max_inflight_batches` 最多提高到 max pool size，不同 batch 的逻辑身份和已编译物理键必须无交集。每批使用一个连接 pipeline 多个独立身份的 Lua 调用，逐条处理回复。TLS、DNS、网络和池维护由独立原生 I/O 线程持续驱动；SPI 只在 sender 的 PG 主线程运行。
 
 ### Fencing 与托管 Redis
@@ -225,11 +227,11 @@ expiry 为 `{"kind":"none"}`、`{"kind":"relative","ms":...}` 或 `{"kind":"abso
 
 脚本只允许受限模板，不运行任意 Lua：SET、DEL、UNLINK、PERSIST、PEXPIREAT、PEXPIRE、HSET、HDEL，KEYS/ARGV 下标 1–99，最多 64 行。用 `register_script` 注册，在投影中放行 name@version。编译结果使用扁平 RESP 参数和去重 KEYS。pipeline 减少 RTT，各身份仍是独立的 Lua 原子组；**原子执行不等于出错回滚**，部分写入必须能由幂等重试修复。
 
-默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、每命令 512 参数、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 调度预算，余下身份延后。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
+默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、每命令 512 参数、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 软调度预算，每个身份开始前检查；已开始的身份仍以配置的单次 timeout 为界，余下身份延后且不增加事件尝试次数。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
 
 ## 容量、retention 与运维
 
-共享原子计数器负责预留容量，首次使用作用域或重启后，在短暂初始化屏障内从已提交活跃行和事务性终态计数重建，函数返回前释放屏障；新目标配置时初始化，不把队列表写锁持有到业务提交。固定快照事务首次使用前需在 READ COMMITTED 初始化。普通写入不持有 budget 行锁到 COMMIT；事务/savepoint 回滚归还预留，删除/ACK 释放的容量提交后才供其他事务复用。限额降低与 CAS 准入双向复核；配置行仅串行管理员，不阻塞普通入队表锁。目标预留失败立即撤销库级预留。默认每目标 65,536、全库 262,144 活跃行，每行估算字节预算 1,536，终态预留数为活跃限额的四倍。逐票模式按写入率×保留期规划容量；dirty 模式没有逐次终态增长。
+共享原子计数器负责预留容量，首次使用作用域或重启后，在短暂初始化屏障内从已提交活跃行和事务性终态计数重建，函数返回前释放屏障；新目标配置时初始化，顶层或 savepoint 回滚会回收其临时 scope，不把队列表写锁持有到业务提交。固定快照事务首次使用前需在 READ COMMITTED 初始化。普通写入不持有 budget 行锁到 COMMIT；事务/savepoint 回滚归还预留，删除/ACK 释放的容量提交后才供其他事务复用。准入复核使用本次 CAS 成功时的值，不让其他事务的私有 credits 误拒已有预留。管理员先串行读取再合并部分限额，避免并发配置互相覆盖；限额降低与 CAS 准入双向复核，普通入队不取配置行锁。目标预留失败立即撤销库级预留。默认每目标 65,536、全库 262,144 活跃行，每行估算字节预算 1,536，终态预留数为活跃限额的四倍；`terminal_bytes` 至少 256，对应一条终态的估算空间。逐票模式按写入率×保留期规划容量；dirty 模式没有逐次终态增长。
 
 ```sql
 SELECT redis_async.configure_limits(
@@ -239,9 +241,9 @@ SELECT redis_async.set_retention('2 hours','7 days');
 SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 按目标有界清理 64–1,000 条已过最短保留的成功证明，并在容量高水位时主动后台清理；fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
+target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 优先清理当前目标的成功证明，若库级容量仍不足且库级显式开启淘汰，再跨目标回收；两步共用 64–1,000 行有界预算，每行遵守库级与所属目标的最短保留 floor。容量高水位也会主动后台清理。fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
 
-applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP，无需扫描整区；读写忙时推迟 DDL，行级有界清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
+applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP，无需扫描整区；读写忙时推迟 DDL，行级有界清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。插入与删除分别记账，删除项复用 PostgreSQL 固定进程槽，汇总净计数用于重建和整区回收；未提交的业务淘汰不锁住同目标 ACK 使用的插入计数行。两份账本随过期分区移除，不参与逻辑配置 dump。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
 
 - 暂停：set_enabled(target,false) 或 set_database_delivery(false)，提交后 wait_quiescent(token)。旧 writer 不可联系时可能无法完成屏障；已安全暂停的目标在调整池/凭据后仍保持 sealed。没有未隔离 writer 时，离线 stop 可在 SQL 内封印，无需运行 worker。
 - 停启：request_worker_stop / wait_worker_stopped，然后按需移出 allowlist；显式 request_worker_start 才恢复 stopped 投递。超额库调度为实际 dirty/探测工作平滑排空并轮转，不每 5 秒强杀。

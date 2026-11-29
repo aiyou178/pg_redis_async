@@ -229,18 +229,32 @@ CREATE TABLE redis_async.quota_policy (
   active_rows bigint NOT NULL CHECK(active_rows>0),
   active_bytes bigint NOT NULL CHECK(active_bytes>0),
   terminal_rows bigint NOT NULL CHECK(terminal_rows>0),
-  terminal_bytes bigint NOT NULL CHECK(terminal_bytes>0),
+  terminal_bytes bigint NOT NULL CHECK(terminal_bytes>=256),
   overflow text NOT NULL DEFAULT 'backpressure' CHECK(overflow IN ('backpressure','evict_oldest_applied','fail_open_resync')),
   minimum_retention interval NOT NULL DEFAULT interval '1 minute' CHECK(isfinite(minimum_retention) AND minimum_retention>=interval '0')
 );
 -- Internal runtime accounting, excluded from logical configuration dumps.
-CREATE TABLE redis_async.terminal_partition_counts (
+-- ACKs update inserts; deletion transactions update only their fixed PGPROC
+-- slot. The latter is bounded by PostgreSQL's process capacity, not tx/PID count.
+CREATE TABLE redis_async.terminal_partition_inserts (
  day date NOT NULL,
  target text NOT NULL,
  applied bigint NOT NULL DEFAULT 0 CHECK(applied>=0),
  retired bigint NOT NULL DEFAULT 0 CHECK(retired>=0),
  PRIMARY KEY(day,target)
 ) WITH(fillfactor=50);
+CREATE TABLE redis_async.terminal_partition_deletes (
+ day date NOT NULL,
+ target text NOT NULL,
+ writer integer NOT NULL CHECK(writer>0),
+ applied bigint NOT NULL DEFAULT 0 CHECK(applied>=0),
+ retired bigint NOT NULL DEFAULT 0 CHECK(retired>=0),
+ PRIMARY KEY(day,target,writer)
+) WITH(fillfactor=50);
+CREATE VIEW redis_async.terminal_partition_counts AS
+ SELECT i.day,i.target,i.applied-coalesce(d.applied,0)::bigint applied,i.retired-coalesce(d.retired,0)::bigint retired
+ FROM redis_async.terminal_partition_inserts i
+ LEFT JOIN(SELECT day,target,sum(applied) applied,sum(retired) retired FROM redis_async.terminal_partition_deletes GROUP BY day,target)d USING(day,target);
 CREATE TABLE redis_async.resync_state (
  target text PRIMARY KEY REFERENCES redis_async.target(name),
  since timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -370,4 +384,6 @@ CREATE FUNCTION redis_async._quota_clean(text,bigint) RETURNS void LANGUAGE C ST
 
 CREATE FUNCTION redis_async._quota_publish(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_publish_wrapper';
 CREATE FUNCTION redis_async._quota_unreserve(text,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_unreserve_wrapper';
+CREATE FUNCTION redis_async._quota_scope_created(text) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_scope_created_wrapper';
+CREATE FUNCTION redis_async._ledger_slot() RETURNS integer LANGUAGE C STABLE PARALLEL UNSAFE AS 'MODULE_PATHNAME','ledger_slot_wrapper';
 CREATE FUNCTION redis_async._shared_capacity() RETURNS jsonb LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','shared_capacity_wrapper';

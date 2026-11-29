@@ -56,15 +56,20 @@ def quantiles(values):
 
 
 @contextlib.contextmanager
-def unextended_cluster():
+def unextended_cluster(pg):
     """A second private postmaster with no preload/extension, never a user DSN."""
     import psycopg
 
+    pg = Path(pg).resolve()
     root = Path(tempfile.mkdtemp(prefix="pgra-baseline-"))
     data = root / "pg"
     sock = root / "socket"
     sock.mkdir()
     started = False
+    environment = os.environ.copy()
+    # Exercise absolute binary paths even though integration.py prepends its
+    # private PG directory to PATH for the other fixtures.
+    environment["PATH"] = os.defpath
 
     def command(*args):
         subprocess.run(
@@ -72,6 +77,7 @@ def unextended_cluster():
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=environment,
         )
 
     def dial(database="postgres", auto=True):
@@ -86,7 +92,7 @@ def unextended_cluster():
 
     try:
         command(
-            "initdb",
+            pg / "initdb",
             "-D",
             data,
             "-U",
@@ -101,7 +107,7 @@ def unextended_cluster():
             f.write(
                 f"\nlisten_addresses=''\nport=5434\nunix_socket_directories='{sock}'\nshared_preload_libraries=''\nmax_connections=220\n"
             )
-        command("pg_ctl", "-D", data, "-l", root / "postgres.log", "-w", "start")
+        command(pg / "pg_ctl", "-D", data, "-l", root / "postgres.log", "-w", "start")
         started = True
         with dial() as admin:
             assert admin.execute("SHOW shared_preload_libraries").fetchone()[0] == ""
@@ -112,10 +118,11 @@ def unextended_cluster():
     finally:
         if started:
             subprocess.run(
-                ["pg_ctl", "-D", str(data), "-m", "immediate", "-w", "stop"],
+                [str(pg / "pg_ctl"), "-D", str(data), "-m", "immediate", "-w", "stop"],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=environment,
             )
         shutil.rmtree(root)
 
@@ -140,6 +147,7 @@ def benchmark(
     healthy_rtt_ms=1.0,
     execution_mode="unspecified",
     wait_mode="compare",
+    pg=None,
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
@@ -559,7 +567,11 @@ def benchmark(
     baseline_result = None
     try:
         if baseline:
-            with unextended_cluster() as (dial, admin):
+            if pg is None:
+                raise ValueError(
+                    "benchmark baseline needs the resolved PostgreSQL bin directory"
+                )
+            with unextended_cluster(pg) as (dial, admin):
                 setup("postgres", dial)
                 baseline_result = phase("postgres", False, admin=admin, dial=dial)
         setup("queue")

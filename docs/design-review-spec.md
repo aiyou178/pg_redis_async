@@ -1,10 +1,10 @@
 # pg_redis_async Design, Performance, and Flaw Review Specification
 
-Status: **Architecture & Code Review Specification** (initial baseline reviewed against `0.0.2` HEAD `71d7553` on 2026-11-28; post-implementation audit of `0.2.0` HEAD `c91b100` added in [Section 7](#7-020-implementation-audit--remediation-addendum) on 2026-11-29).  
+Status: **Architecture & Code Review Specification** (initial baseline reviewed against `0.0.2` HEAD `71d7553` on 2026-11-28; round-1 audit of `0.2.0` HEAD `c91b100` in [Section 7](#7-020-implementation-audit--remediation-addendum) and round-2 audit of `0.2.0` HEAD `affa437` in [Section 9](#9-second-round-020-affa437-audit--remaining-defects) on 2026-11-29).  
 Date: 2026-11-29.  
 Scope: Complete audit of the current `pg_redis_async` design ([docs/design/pg_redis_async.md](design/pg_redis_async.md)), SQL schema and state machine ([sql/](../sql)), native PostgreSQL background worker and Redis runtime ([src/](../src)), packaging ([scripts/](../scripts)), and acceptance requirements ([docs/acceptance.md](acceptance.md)), followed by concrete remediation specifications.
 
-> **Note on Baseline vs. Current Code**: Sections 1–6 preserve the original `0.0.2` (`71d7553`) review baseline and phased remediation plan verbatim. Source line references in Sections 1–6 refer to `71d7553`. For the current `0.2.0` (`c91b100`) remediation status, new defects (`F-15`–`F-24`), and updated regression requirements (`R12`–`R18`), see [Section 7](#7-020-implementation-audit--remediation-addendum). `0.2.0` has not yet been compiled or executed against the test/benchmark matrix.
+> **Note on Baseline vs. Current Code**: Sections 1–6 preserve the original `0.0.2` (`71d7553`) review baseline and phased remediation plan verbatim. Source line references in Sections 1–6 refer to `71d7553`. [Section 7](#7-020-implementation-audit--remediation-addendum) records the round-1 audit of `0.2.0` (`c91b100`, `F-15`–`F-24`, `R12`–`R18`), [Section 8](#8-source-remediation-map-implementation-not-verification) records the round-2 implementation map, and [Section 9](#9-second-round-020-affa437-audit--remaining-defects) records the round-2 audit of `0.2.0` (`affa437`), including newly discovered and remaining defects (`F-25`–`F-31`) and regression requirements (`R19`–`R21`). [Section 10](#10-second-round-remediation-map-source-and-test-requirements) maps the subsequent source changes and test requirements. None of these implementation maps is compilation, execution or benchmark evidence.
 
 ---
 
@@ -26,7 +26,7 @@ However, a line-by-line review of the `0.0.2` implementation reveals **critical 
 | **P1** | [F-06](#f-06-error-misclassification-dead-letters-healthy-queues) | Fault Isolation | `delivery::classify()` maps any unrecognized RESP error code (including Redis 6.x Lua-wrapped `OOM`/`READONLY`/`NOPERM`/`MISCONF` under `ERR`, `ERR max number of clients`, proxy errors, and `CROSSSLOT`) to `Failure::Event`, keeping the broken pool open and dead-lettering healthy tickets. |
 | **P1** | [F-07](#f-07-single-thread-tokio-starvation-and-bb8-pooling-defects) | Performance / Reliability | `current_thread` Tokio is frozen during SPI calls and `wait_latch(250ms)`, giving idle `bb8` refills a 0.4% duty cycle that times out on >10ms RTT networks; `bb8` provides zero concurrency (1 in-flight task/target) while adding a redundant `EVAL check_fence` RTT per key and failing hostname refills with `dns_pending`. |
 | **P1** | [F-08](#f-08-control-plane-un-sealing-and-upgrade-deadlocks) | Operations | `set_target_pool`, `rotate_target_security`, `_secret`, and repeated stop/pause increment `generation` on already-paused targets, un-sealing them; removing a DB from allowlist before `request_worker_stop` deadlocks sealing; `utility.rs` blocks `ALTER EXTENSION` if even one `dead` row remains. |
-| **P1** | [F-09](#f-09-projection-sandbox-timeout-leak-and-opaque-diagnostics) | Security / Safety | `projection()` never sets `READ ONLY`; `enable_timeout_after(STATEMENT_TIMEOUT, 100)` lacks a `Drop` guard; all 7 failure modes collapse into `projection_invalid`; `pg_get_functiondef` SHA-256 breaks across PG major upgrades and `pg_dump`/`pg_restore`. |
+| **P1** | [F-09](#f-09-projection-sandbox-statement_timeout-leak-and-opaque-diagnostics) | Security / Safety | `projection()` never sets `READ ONLY`; `enable_timeout_after(STATEMENT_TIMEOUT, 100)` lacks a `Drop` guard; all 7 failure modes collapse into `projection_invalid`; `pg_get_functiondef` SHA-256 breaks across PG major upgrades and `pg_dump`/`pg_restore`. |
 | **P1** | [F-10](#f-10-cache-redis-and-cloud-deployment-blockers) | Usability / Architecture | Unconditional `CONFIG GET maxmemory-policy` breaks managed/hardened Redis; rejecting `allkeys-lru`/`allkeys-lfu` and halting on ephemeral Redis restart conflicts with dirty-cache Redis deployments; `credentials_file` rejects `0400` and symlinks (breaking Kubernetes Secrets); no mTLS or 1-arg `AUTH`. |
 | **P2** | [F-11](#f-11-oversubscribed-5s-rotation-thrashing) – [F-14](#f-14-specification-vs-implementation-drift) | Operations / Security / Spec | 5s `SIGTERM` worker thrashing; `receipt_status` existence oracle and `SESSION_USER` wrapper breakage; sparse observability and hardcoded limits; multiple spec-vs-code divergences. |
 
@@ -341,7 +341,7 @@ To resolve every P0–P2 defect without compromising `pg_redis_async`'s core tra
    - In `src/install.lua` and `src/apply.lua`, inspect `type(current) == 'table' and current.err` after `redis.pcall('GET', KEYS[1])` and propagate `redis.error_reply(current.err)` instead of collapsing `NOPERM` into `-1` (`fenced`).
    - In `delivery::classify()`, inspect **both** `e.code()` and the error message body for embedded target-level prefixes/conditions (`OOM`, `READONLY`, `NOPERM`, `NOAUTH`, `LOADING`, `BUSY`, `MASTERDOWN`, `MISCONF`, `CLUSTERDOWN`, `MOVED`, `ASK`, `TRYAGAIN`, `max number of clients`, `EXECABORT`) so Redis 6.x Lua-wrapped errors and proxy errors always trigger `Failure::Target` (closing the pool + target backoff) instead of dead-lettering tickets.
    - Restrict `Failure::Event` strictly to known deterministic command/data errors (e.g., `WRONGTYPE`, `ERR unknown command`, `ERR value is not an integer`, `ERR syntax error`, JSONPath errors, `missing_capability`, `plan_too_large`), defaulting unknown/ambiguous errors fail-safely to `Failure::Target` or bounded-retry with explicit classification.
-5. **Harden Projection Execution & Error Granularity ([F-09](#f-09-projection-sandbox-timeout-leak-and-opaque-diagnostics))**:
+5. **Harden Projection Execution & Error Granularity ([F-09](#f-09-projection-sandbox-statement_timeout-leak-and-opaque-diagnostics))**:
    - Execute `SET TRANSACTION READ ONLY` inside `projection()`.
    - Replace raw `enable_timeout_after`/`disable_timeout` with an RAII `TimeoutGuard` (disabling `STATEMENT_TIMEOUT` in `Drop`) or `SET LOCAL statement_timeout`.
    - Pin `_evaluate()` to `SET search_path = pg_catalog` before `EXECUTE`, and require registered projectors to declare an explicit `proconfig` `search_path` (or document/enforce in `register_projector`).
@@ -687,3 +687,146 @@ qualify the 1h/24h equilibrium cases or the native/emulated Linux matrix. DNS
 failover needs the private Linux `libnss-wrapper` fixture; absence is reported as
 unexecuted. The acceptance document remains the release gate, with no automatic
 performance-pass inference.
+
+---
+
+## 9. Second-Round `0.2.0` (`affa437`) Audit & Remaining Defects
+
+Static code audit of `0.2.0` HEAD `affa437` (`fix: complete design review lifecycle, quota and delivery contracts [skip ci]`), cross-checked against `pgrx-pg-sys 0.20.1` bindings for PostgreSQL 15–19. No compilation, unit tests, integration tests, or benchmarks were executed during this review; findings below are statically verified from source, SQL, and test scripts.
+
+### 9.1 Remediation Status of Round-1 Findings (`F-15`–`F-24`)
+
+| ID | Round-2 Status in `affa437` | Summary of Verification & Residual Gaps |
+| --- | --- | --- |
+| **F-15** | **Regressed (PG15–17)** | Launcher no longer connects to `template1` or any database, unblocking `CREATE DATABASE`. However, `database_catalog()` calls `pg_sys::GETSTRUCT(tuple)` as a function, which only exists in PG18–19 bindings and fails to compile on PG15–17 ([F-25](#f-25-pg1517-compilation-failure-in-database-free-launcher-pg_sysgetstruct)). |
+| **F-16** | **Resolved** | `scripts/generate_upgrade.py` regenerates `sql/pg_redis_async--0.0.2--0.2.0.sql` excluding `terminal_partition_counts` and `resync_state` from `pg_extension_config_dump`; `tests/upgrade.py` and `tests/upgrade.sql` cover `extconfig` parity and upgraded `pg_dump`/`pg_restore`. |
+| **F-17** | **Resolved** | `_finish` samples one timestamp and passes it to `_finish_at`; `_ensure_terminal_partition` creates a standalone table with `LIKE ... INCLUDING ALL` plus `CHECK` and runs `ATTACH PARTITION`; `_maintain_partitions` runs in a separate `NOWAIT` transaction. Statement-level transition-table triggers (`sql/config.sql:215-217`) are valid on partitioned tables in PG15–19. |
+| **F-18** | **Partially Resolved** | Rebuild lock scope, deferred release accounting, and per-target trim isolation were reworked, but two severe issues remain: false admission rejections in `quota_reserve()` under concurrent uncommitted delete credits ([F-26](#f-26-false-admission-rejections-in-quota_reserve-under-concurrent-uncommitted-credits)), and same-target today-partition ledger lock contention plus missing DB-wide fallback in `evict_oldest_applied` ([F-29](#f-29-evict_oldest_applied-same-target-ledger-lock-contention-and-missing-db-wide-fallback)). Also note pre-commit scope leak and `terminal_bytes < 256` truncation ([F-31](#f-31-pre-commit-quota-scope-leak-truncating-terminal_bytes-and-deferred-target-poll-delay)). |
+| **F-19** | **Resolved** | `src/install.lua` writes `{fence}:cold` alongside bootstrap, `_connected()` deduplicates via `runtime.cache_bootstrap`, and `strict_persistent` -> `auto_bootstrap_cache` accepts sealed 20-digit decimal tokens without false cold alerts. |
+| **F-20** | **Partially Resolved** | Seal/stop latch wakeups and `wait_quiescent`/`wait_worker_stopped` registration are wired, but a concurrent `request_worker_start()` racing with a stopping sender can be overwritten by `s.stopped = true` ([F-28](#f-28-lost-request_worker_start-race-on-concurrent-sender-stop)). |
+| **F-21** | **Resolved** | `src/apply.lua` normalizes leading zeros on `old` and enforces `0 <= n <= 512`; `src/plan.rs` checks `tail.len() > 512`, emits `SET` + `PEXPIREAT` for `Expiry::Absolute`, supports `Expiry::Keep`/`Expiry::Persist`, and preserves sub-path TTL for `JsonSet` with `Expiry::None`. |
+| **F-22** | **Resolved** | `error_token()` enforces ASCII word boundaries; `apply_batch` preserves `bb8::RunError::User(e)`; per-slot persistent DNS resolvers with `Resolver::invalidate()` handle failover; `material()` rejects mTLS with `tls == "disabled"` and length-prefixes digest fields; `Target::valid()` validates sender metadata. |
+| **F-23** | **Resolved** | Upgrade projector preflight, stale `in_flight` reset, transient outer SPI abort retry, batched local ACKs, `_has_work()` drain probe, DB/extension shared-slot reclamation (`quota.rs`/`shared.rs`), and async result channel with `rx.close()` before join (`src/io.rs`) are in place. Minor deferred-target poll delay remains ([F-31](#f-31-pre-commit-quota-scope-leak-truncating-terminal_bytes-and-deferred-target-poll-delay)). |
+| **F-24** | **Partially Resolved** | `boundaries.py`, full-duplex delay proxy, and sharded hot-key workload were updated, but `tests/review.py` has a guaranteed mTLS cert/key mismatch failure ([F-27](#f-27-guaranteed-mtls-test-failure-from-certkey-mismatch-in-testsreviewpy)), plus polling/path/coverage defects remain across `tests/review.py`, `tests/benchmarks.py`, and `tests/review_followup.py` ([F-30](#f-30-test-and-benchmark-harness-races-and-coverage-gaps)). |
+
+### 9.2 Newly Identified & Remaining Defects (`F-25`–`F-31`)
+
+#### F-25: PG15–17 Compilation Failure in Database-Free Launcher (`pg_sys::GETSTRUCT`)
+
+- **Severity**: **P0 (Build Blocker for PG15–17)**
+- **Location**: `src/worker.rs:397`
+- **Problem**: `database_catalog()` reads `pg_database` tuples via `pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>()`. PostgreSQL 18 converted `GETSTRUCT` from a `#define` macro to a `static inline` function, so `pgrx-pg-sys 0.20.1` emits `pub fn GETSTRUCT` only in `pg18.rs` and `pg19.rs`. On PG15, PG16, and PG17, only the macro `pg_sys::GETSTRUCT!` exists, breaking compilation across three of the five declared PostgreSQL major versions. All other `pg_sys::*` calls in `src/` exist across PG15–19.
+- **Required Fix**: Replace `pg_sys::GETSTRUCT(tuple)` with the portable macro `pg_sys::GETSTRUCT!(tuple).get()` (matching `pgrx`'s own wrapper usage) or portable tuple-header offset arithmetic (`((*tuple).t_data.cast::<u8>()).add((*(*tuple).t_data).t_hoff as usize)`), and keep PG15–17 compilation covered in CI.
+
+#### F-26: False Admission Rejections in `quota_reserve` Under Concurrent Uncommitted Credits
+
+- **Severity**: **P0 (Critical Concurrency Correctness)**
+- **Location**: `src/quota.rs:191-223`
+- **Problem**: After each dimension passes its CAS against `limits[n].saturating_add(credits[n])`, lines `209-223` unconditionally reload `current_limits` and check `c.used[n].load(SeqCst) > current_limits[n].saturating_add(credits[n])` (line `218`), even when `current_limits[n] == limits[n]`. Whenever another session concurrently holds uncommitted delete credits (`evict_oldest_applied` or `retire_receipts`) or a transaction-local limit increase (`LOCAL.limits`), global `c.used[n]` can legitimately exceed shared `c.limits[n]` until that session commits. If that happens between an unrelated writer's CAS (line `192`) and its re-check (line `218`), the unrelated writer (`credits[n] == 0`) sees `c.used[n] > current_limits[n]`, rolls back its valid reservation, and falsely returns `false` (raising `53000` or triggering `fail_open_resync`).
+- **Required Fix**: Record each dimension's post-CAS value `after[n] = prev + values[n]` returned by `fetch_update`, and revalidate only against `after[n] > current_limits[n].saturating_add(credits[n])` (or skip rollback when `current_limits == limits` so no limit decrease occurred).
+
+#### F-27: Guaranteed mTLS Test Failure from Cert/Key Mismatch in `tests/review.py`
+
+- **Severity**: **P0 (Verification Blocker)**
+- **Location**: `tests/review.py:510-513`
+- **Problem**: `mutual_tls()` assigns `(tls / "server.crt").read_text()` to `client_certificate` while pairing it with `(tls / "client.key").read_text()` for `client_key` instead of `tls / "client.crt"` (generated in `tests/integration.py:254-271`). `rustls::ClientConfig::with_client_auth_cert` (`src/delivery.rs:254`) rejects the mismatched key pair, failing line `518` unconditionally before any negative mTLS subcase runs.
+- **Required Fix**: Load `(tls / "client.crt").read_text()` at `tests/review.py:511`.
+
+#### F-28: Lost `request_worker_start()` Race on Concurrent Sender Stop
+
+- **Severity**: **P1 (Liveness / Control-Plane Wedge)**
+- **Location**: `src/worker.rs:690-693, 1147-1152`; `src/lib.rs:193-203`
+- **Problem**: The sender snapshots `cfg` (`desired == "stopped"`) at `src/worker.rs:693`. If an operator commits `request_worker_start()` before the sender exits at line `1148`, `at_xact()` (`src/lib.rs:193-203`) increments `hot.start` and sets `s.stopped = false`, which the exiting sender then unconditionally overwrites back to `s.stopped = true` at line `1149`. The database remains `desired = 'active'` in PostgreSQL while the launcher skips it at `src/worker.rs:243` indefinitely until another `request_worker_start()`.
+- **Required Fix**: Capture `start_gen = hot.start.load(Ordering::Acquire)` before reading `_settings()` at line `690`. Inside `REG.exclusive()` at line `1148`, set `s.stopped = true` and `break` only if `hot.start.load(Ordering::Acquire) == start_gen`; otherwise keep running and `continue` to the next sweep.
+
+#### F-29: `evict_oldest_applied` Same-Target Ledger Lock Contention and Missing DB-Wide Fallback
+
+- **Severity**: **P1 (Concurrency / Overflow Contract Gap)**
+- **Location**: `sql/config.sql:70-76, 165-185`; `sql/sender.sql:157-165`
+- **Problem**:
+  1. `_trim_applied(t, ...)` deletes from `receipt_terminal` inside the business transaction. The `AFTER DELETE` trigger (`_account_delete`, `sql/config.sql:180-185`) executes `UPDATE terminal_partition_counts ... WHERE day = a.day AND target = a.target` and holds the row lock until business `COMMIT`. When evicted rows belong to today's UTC partition and the business transaction stays open for >1s, same-target sender `_result_batch()` -> `_account_insert` (`ON CONFLICT (day, target) DO UPDATE` on `(today, t)`, `sql/config.sql:166-168`) fails with `55P03` under `lock_timeout = '1s'`.
+  2. `_trim_applied` hard-filters `AND target = t` (`sql/sender.sql:161`). When the DB-wide terminal quota is exhausted under DB-wide `evict_oldest_applied`, a healthy target with zero applied rows of its own cannot evict another target's eligible applied rows and still fails with `53000`.
+- **Required Fix**:
+  1. Decouple hot `(today, target)` partition-count inserts from deletes (for example, append-only or bucketed delta rows compacted in `_clean` / `_maintain_partitions`, or separate positive/negative delta rows) so business-transaction evictions never block sender ACK inserts on the same `(day, target)`.
+  2. When DB-wide reservation fails under DB-wide `evict_oldest_applied` and target-local eviction frees insufficient capacity, allow a bounded DB-wide eviction fallback across eligible targets (respecting each target's `minimum_retention` floor and `FOR UPDATE SKIP LOCKED`).
+
+#### F-30: Test and Benchmark Harness Races and Coverage Gaps
+
+- **Severity**: **P1 (Verification Reliability)**
+- **Location**: `tests/review.py:263-268`; `tests/boundaries.py:18-22`; `tests/benchmarks.py:89, 104, 115`; `tests/review_followup.py:249-256, 644-675`
+- **Problem**:
+  1. `tests/review.py:263-268` evaluates `q("SELECT (limits#>>'{metrics,cache_cold_events}')::int ...") >= 1` inside `eventually()`. Because `eventually()` (`tests/boundaries.py:18-22`) does not catch `TypeError`, a `None` result before the 1s metered flush populates `metrics.cache_cold_events` aborts the test with `TypeError: '>=' not supported between instances of 'NoneType' and 'int'`.
+  2. `tests/benchmarks.py:89, 104, 115` (`unextended_cluster()`) invokes bare `"initdb"` and `"pg_ctl"` instead of the resolved PostgreSQL `bin` directory used by `tests/integration.py`, breaking runs when `pg_config`'s bin dir is not on `PATH`.
+  3. `tests/review_followup.py:249-256` only triggers eviction on disabled target `'review_trim'` while observing `'b'`, leaving same-target today-partition contention ([F-29](#f-29-evict_oldest_applied-same-target-ledger-lock-contention-and-missing-db-wide-fallback)) untested. Additionally, `on_demand_pool` (`tests/review_followup.py:644-675`) waits through two sequential 60–65s idle-reap windows (~130s per leg).
+- **Required Fix**: Guard `None` (e.g., `coalesce(..., 0)`) in `tests/review.py:264-267`; pass the resolved PG binary path into `unextended_cluster()`; add same-target today-partition eviction and DB-wide fallback assertions ([R20](#93-additional-mandatory-regression-tests-r19r21)).
+
+#### F-31: Pre-Commit Quota Scope Leak, Truncating `terminal_bytes`, and Deferred-Target Poll Delay
+
+- **Severity**: **P2 (Operational Hygiene & Edge Cases)**
+- **Location**: `sql/api.sql:45-48, 391`; `src/worker.rs:832-835`
+- **Problem**:
+  1. `configure_target()` calls `_quota_init($1)` -> `_quota_publish($1)` before `COMMIT` (`sql/api.sql:45-48`). If the transaction rolls back, the newly published shared scope stays occupied in `quota::INDEX` (cluster cap 4,096) until the extension or database is dropped.
+  2. `quota_policy` permits positive `terminal_bytes` values in `1..255`, but `sql/api.sql:391` passes `least(q.terminal_rows, q.terminal_bytes / 256)` to `_quota_limits()`, silently truncating the effective terminal row limit to `0` and blocking all subsequent enqueues.
+  3. `src/worker.rs:832-835` skips deferred (`p.defer`) targets without marking `due_work = true`, so a target whose short backoff expires can wait up to the 250ms idle wait instead of the 50ms active-work interval.
+- **Required Fix**: Defer shared scope publication on `configure_target()` until commit or clean up uncommitted scopes on abort; reject `terminal_bytes < 256` in `quota_policy` / `configure_limits` (or compute `greatest(1, terminal_bytes / 256)`); set `due_work = true` (or bound `wait_io` to the earliest `p.defer` deadline) when skipping deferred targets.
+
+### 9.3 Additional Mandatory Regression Tests (`R19`–`R21`)
+
+| ID | Scenario | Must Pass |
+| --- | --- | --- |
+| **R19** | Compile and load on PG15, PG16, and PG17 (as well as PG18–19); run `mutual_tls()` with valid `client.crt`/`client.key` plus negative cert cases; run `managed_cache()` before first 1s metered flush and `unextended_cluster()` without `pg_ctl` on `PATH` | Clean PG15–19 build without `pg_sys::GETSTRUCT` errors; `mutual_tls()` passes positive and all negative mTLS assertions; zero `TypeError` on `cache_cold_events`; baseline cluster resolves PG binaries cleanly (covers `F-25`, `F-27`, `F-30`). |
+| **R20** | Hold uncommitted delete credits or a transaction-local limit raise in session A while concurrent session B enqueues under tight quota; run `evict_oldest_applied` inside a >1.5s open business transaction evicting today's UTC partition rows on the *same* active target receiving sender ACKs; fill DB-wide terminal quota on target A and enqueue on target B (0 applied rows) under DB-wide `evict_oldest_applied` | Zero false `53000`/`fail_open_resync` rejections for session B; zero sender `55P03` ACK aborts on same-target today-partition eviction; target B reclaims eligible applied rows across targets and succeeds (covers `F-26`, `F-29`). |
+| **R21** | Race `request_worker_start()` between sender `_settings()` (`desired = 'stopped'`) and sender exit; roll back repeated `configure_target()` calls; test `configure_limits` with `terminal_bytes < 256`; trigger short `p.defer` backoff on a single target | Sender stays active or restarts immediately without wedging `s.stopped = true`; rolled-back targets do not leak `quota::INDEX` slots; `terminal_bytes < 256` never silently sets terminal row cap to `0`; deferred target resumes at backoff expiry without waiting 250ms (covers `F-28`, `F-31`). |
+
+---
+
+## 10. Second-Round Remediation Map: Source and Test Requirements
+
+This section maps changes after the `affa437` audit. It is **implementation
+documentation, not an acceptance record**. At the user's request, no build,
+lint, native/pgTAP/service execution, upgrade execution or benchmark was run.
+Sections 1–9 retain the audited baselines, including their original findings.
+
+| Finding | Source changes | Required execution |
+| --- | --- | --- |
+| F-25 | `worker.rs::database_catalog` uses pgrx's portable `GETSTRUCT!(tuple).get()` rather than the PG18+ function binding. | R19: existing PG15–19 × amd64/arm64 build/load matrix and launcher-startup service case. |
+| F-26 | Production CAS admission is factored into `admission.rs`. It records the post-CAS value for each reserved dimension and revalidates those values after a possible limit decrease. A zero increment needs no capacity. Another transaction's subsequent private credit/limit raise does not retroactively reject this admission. | Native cases force the exact CAS/recheck interleaving, real decreases, partial undo, private credits and overflow. R20 `review_second_round.py::private_credits` exercises actual SQL deletes/replacements, private raises and rollback across sessions. |
+| F-27 | `review.py::mutual_tls` pairs `client.crt` with `client.key`; missing, expired and untrusted cases remain separate. | R19: actual positive and negative mTLS connections. |
+| F-28 | Sender captures `Hot.start` before reading `_settings`; under REG's exclusive lock it publishes stopped only if the captured start generation is still current. Otherwise it reads configuration again. | R21 `stop_start` replaces only the disposable fixture's settings function with an advisory-gated wrapper, commits start after the final stopped snapshot, releases the gate and requires delivery without another corrective start. |
+| F-29 | ACKs update `terminal_partition_inserts`; deletions aggregate separately by `(day,target,fixed PGPROC slot)` in `terminal_partition_deletes`. `terminal_partition_counts` is their net-count view. Reconstruction and partition DROP consume net counts; partition cleanup removes both ledgers. Admission prioritizes local trim and, only for explicit DB eviction with continued DB pressure, uses the remaining shared 64–1,000-row budget across eligible targets with `SKIP LOCKED` and both retention floors. | R20 same-target today's-UTC ledger test holds business eviction >1.5s while an actual Redis reply produces an ACK; a separate DB-full/empty-target test protects other histories with floors. pgTAP checks bulk/state/delete/savepoint accounting; upgrade/restore checks both runtime streams remain excluded from config dumps. |
+| F-30 | Cold-event polling coalesces absent metrics to zero. The benchmark baseline receives the resolved PG bin directory for initdb/start/stop and uses an independent subprocess PATH. On-demand pool cases hold the initial connection and force a second physical connection, avoiding two idle-reap windows. The proxy exposes actual held-request execution so a new fault cannot erase the previous release gate prematurely. | R19 and the R17 real on-demand connection cases. Baseline startup/shutdown must also work with no PostgreSQL binaries on PATH. |
+| F-31 | New target scopes register transaction/subtransaction ownership before publication; abort releases reservations then reclaims only the matching generation. SQL API and storage reject terminal byte capacity below 256. Deferred peers stay due and bound their next wait by both the active 50ms interval and earliest defer deadline. | R21 top-level and repeated savepoint rollback/reuse; byte boundary and privileges in `009_second_round.sql`; lone-target outer-SPI abort case observes sweep gaps and unchanged event attempts. |
+
+Two additional gaps were found while following these paths:
+
+- `configure_limits` previously read `_limits` before an UPSERT could serialize
+  concurrent administrators, allowing partial updates to overwrite another
+  field. It now locks `database_control` before reading/merging, as the other
+  admin setters do. Ordinary admission takes no such lock.
+  `configuration_serialization` holds the first admin transaction, blocks the
+  second, then requires both distinct field updates to survive.
+- Matching `bb8::RunError::User` alone does not cover bb8's background connection
+  creation path. The manager now latches the first sanitized physical-connect
+  error and notifies waiting checkouts; the checkout races that notification
+  with pool acquisition. Pool close also wakes borrowers. The error remains
+  tied to this fenced pool generation. Native notification tests and real
+  auth/fence failures exercise this path without changing Redis's reply rules.
+
+The deletion ledger is bounded by retained UTC partitions × target names ×
+PostgreSQL fixed process slots, rather than an append-only transaction/PID log.
+Tuple reuse occurs after the old backend exits and its transaction ends. A
+partition's count view is read while maintenance owns the parent/child locks
+before releasing quota and deleting ledger rows. Busy parents still postpone
+whole-partition DDL; this round does not change the NOWAIT tradeoff.
+
+The 500ms projection batch budget is explicitly a **soft dispatch budget**:
+checked before each identity, while a started identity retains its configured
+per-identity timeout. Deferred tails are not poison attempts. This clarification
+preserves the configurable per-identity timeout up to 5s; it is not a hard
+500ms cap on total SPI wall time.
+
+The additive migration generator includes the split runtime ledgers and view,
+new internal C entry points, minimum-byte preflight and authoritative API/trigger
+definitions. It preserves the exact portable configuration dump set. Execution
+of that migration, callback concurrency, every declared PG major/architecture
+and all performance targets remains required by `acceptance.md`.

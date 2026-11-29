@@ -90,6 +90,11 @@ def verify(pg, socket, connect, pgtap_sql):
             ).fetchone()[0]
             == 0
         )
+        for ledger in ("terminal_partition_inserts", "terminal_partition_deletes"):
+            assert (
+                c.execute("SELECT count(*) FROM redis_async." + ledger).fetchone()[0]
+                == 0
+            )
         assert (
             c.execute("SELECT count(*) FROM redis_async.resync_state").fetchone()[0]
             == 0

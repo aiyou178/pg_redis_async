@@ -55,6 +55,7 @@ struct Local {
     limits: Vec<(u32, usize, [i64; 3], [i64; 3])>,
     states: Vec<(u32, usize, [i64; 6])>,
     retired: Vec<(u32, u32)>,
+    created: Vec<(u32, usize, u64)>,
 }
 thread_local! { static CACHE:RefCell<HashMap<(u32,u32),HashMap<String,(usize,u64)>>>=RefCell::default(); static LOCAL:RefCell<Local>=RefCell::default(); }
 pub fn init() {
@@ -154,6 +155,24 @@ pub fn quota_seed(
 pub fn quota_publish(scope: &str) {
     COUNTERS.get()[index(scope)].ready.store(true, Release);
 }
+/// configure_target registers an uncommitted name before initializing it. No
+/// other transaction can admit work for that invisible target. Abort must
+/// reclaim its slot after undoing all reservations, including on savepoint abort.
+#[pg_extern(sql = false)]
+pub fn quota_scope_created(scope: &str) {
+    crate::track("@quota", 0);
+    let i = index(scope);
+    let generation = COUNTERS.get()[i].generation.load(Acquire);
+    LOCAL.with_borrow_mut(|l| {
+        if !l
+            .created
+            .iter()
+            .any(|(_, slot, g)| *slot == i && *g == generation)
+        {
+            l.created.push((sub(), i, generation));
+        }
+    });
+}
 #[pg_extern(sql = false)]
 pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool {
     crate::track("@quota", 0);
@@ -188,37 +207,20 @@ pub fn quota_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> bool 
                 .map(|(_, _, _, v)| *v)
         })
         .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)));
-    for n in 0..3 {
-        let ok = c.used[n]
-            .fetch_update(SeqCst, SeqCst, |v| {
-                v.checked_add(values[n])
-                    .filter(|x| *x <= limits[n].saturating_add(credits[n]))
-            })
-            .is_ok();
-        if !ok {
-            for (a, b) in c.used.iter().zip(values).take(n) {
-                a.fetch_sub(b, AcqRel);
-            }
-            return false;
-        }
-    }
     // A concurrent administrator may have lowered a limit after the CAS read.
-    // Revalidate before exposing admission. The setter publishes decreases
-    // before its own usage check, so either this reservation rolls back or the
-    // decrease rejects an already admitted reservation. No writer takes a lock.
-    let current_limits = LOCAL
-        .with_borrow(|l| {
-            l.limits
-                .iter()
-                .rev()
-                .find(|(_, s, _, _)| *s == i)
-                .map(|(_, _, _, v)| *v)
-        })
-        .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)));
-    if (0..3).any(|n| c.used[n].load(SeqCst) > current_limits[n].saturating_add(credits[n])) {
-        for (a, v) in c.used.iter().zip(values) {
-            a.fetch_sub(v, AcqRel);
-        }
+    // Use our post-CAS values: later totals may include another transaction's
+    // private limit increase or uncommitted deletion/replacement credits.
+    if !crate::admission::reserve(&c.used, values, credits, limits, || {
+        LOCAL
+            .with_borrow(|l| {
+                l.limits
+                    .iter()
+                    .rev()
+                    .find(|(_, s, _, _)| *s == i)
+                    .map(|(_, _, _, v)| *v)
+            })
+            .unwrap_or_else(|| std::array::from_fn(|n| c.limits[n].load(SeqCst)))
+    }) {
         return false;
     }
     LOCAL.with_borrow_mut(|l| {
@@ -267,8 +269,8 @@ pub fn quota_limits(scope: &str, rows: i64, bytes: i64, terminal: i64) {
     let c = &COUNTERS.get()[i];
     let v = [rows, bytes, terminal];
     let old = std::array::from_fn(|n| c.limits[n].load(SeqCst));
-    // The SQL policy row serializes administrators. Publish decreases before
-    // checking usage; reservations recheck these values after their CAS.
+    // The SQL control row serializes administrators before read/merge. Publish
+    // decreases before checking usage; reservations recheck after their CAS.
     // Increases are private until commit and abort restores the old bounds.
     for n in 0..3 {
         c.limits[n].store(old[n].min(v[n]), SeqCst);
@@ -332,6 +334,10 @@ pub fn subevent(abort: bool, child: u32, parent: u32) {
             l.limits.retain(|(s, _, _, _)| *s != child);
             l.states.retain(|(s, _, _)| *s != child);
             l.retired.retain(|(s, _)| *s != child);
+            for (_, i, generation) in l.created.iter().filter(|(s, _, _)| *s == child) {
+                reclaim_created(*i, *generation);
+            }
+            l.created.retain(|(s, _, _)| *s != child);
         } else {
             for d in &mut l.deltas {
                 if d.sub == child {
@@ -349,6 +355,11 @@ pub fn subevent(abort: bool, child: u32, parent: u32) {
                 }
             }
             for (s, _) in &mut l.retired {
+                if *s == child {
+                    *s = parent;
+                }
+            }
+            for (s, _, _) in &mut l.created {
                 if *s == child {
                     *s = parent;
                 }
@@ -391,24 +402,37 @@ pub fn end(commit: bool) {
                     a.store(*v, SeqCst);
                 }
             }
+            for (_, i, generation) in &l.created {
+                reclaim_created(*i, *generation);
+            }
         }
         *l = Local::default();
     });
+}
+fn clear(entry: &mut Entry, c: &Counter) {
+    c.generation.store(0, Release);
+    c.ready.store(false, Release);
+    for a in c.used.iter().chain(c.states.iter()) {
+        a.store(0, Release);
+    }
+    for a in &c.limits {
+        a.store(i64::MAX, Release);
+    }
+    *entry = Entry::default();
+}
+fn reclaim_created(slot: usize, generation: u64) {
+    let mut g = INDEX.exclusive();
+    let c = &COUNTERS.get()[slot];
+    if c.generation.load(Acquire) == generation {
+        clear(&mut g.keys[slot], c);
+    }
 }
 fn reclaim(obsolete: impl Fn(&Entry) -> bool) {
     let mut g = INDEX.exclusive();
     for (i, entry) in g.keys.iter_mut().enumerate() {
         if entry.db != 0 && obsolete(entry) {
             let c = &COUNTERS.get()[i];
-            c.generation.store(0, Release);
-            c.ready.store(false, Release);
-            for a in c.used.iter().chain(c.states.iter()) {
-                a.store(0, Release);
-            }
-            for a in &c.limits {
-                a.store(i64::MAX, Release);
-            }
-            *entry = Entry::default();
+            clear(entry, c);
         }
     }
 }
