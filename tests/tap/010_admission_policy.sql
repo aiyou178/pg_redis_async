@@ -177,7 +177,9 @@ SELECT redis_async.set_overflow_policy(NULL,'evict_oldest_applied','0 seconds') 
 SELECT redis_async.configure_limits('{"terminal_rows":4,"terminal_bytes":1024}') \gset
 SELECT ok(redis_async.enqueue('admit_other','admit','cross_target') IS NOT NULL,'actual DB terminal pressure authorizes cross-target fallback');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='admit'),0::bigint,'DB eviction reclaims eligible history from another target');
-SELECT is((SELECT active_rows FROM redis_async.stats('admit_other')),1::bigint,'successful retry retains exactly one reservation');
+SELECT is((redis_async._quota_usage('admit_other')->>'active_rows')::bigint,1::bigint,'successful retry retains exactly one active-row reservation');
+SELECT is((SELECT pending FROM redis_async.stats('admit_other')),1::bigint,'public stats expose the successfully admitted pending work');
+SELECT is((SELECT (limits->'quota'->>'active_rows')::bigint FROM redis_async.stats('admit_other')),1::bigint,'public nested quota reports actual active usage');
 ROLLBACK TO global_eviction;
 
 SAVEPOINT limit_savepoints;

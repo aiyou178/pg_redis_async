@@ -1,6 +1,6 @@
 # pg_redis_async 设计契约
 
-本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。下一目标版本为 **0.0.2**，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)维护 0.0.2 的统一评审基线及 `F-01`–`F-36` 源码与用例映射；静态映射不构成已编译或已执行验证。
+本文描述通用插件的目标契约与实现边界；**early beta，不适合生产使用**。下一目标版本为 **0.0.2**，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md)及[English README](../../README.md)。验收与性能目标集中维护在[acceptance.md](../acceptance.md)，不在这里记录通过结果。[设计评审](../design-review-spec.md)维护 0.0.2 的统一评审基线及 `F-01`–`F-37` 源码与用例映射；静态映射不构成已编译或已执行验证。
 
 ## 1. 责任边界与拓扑
 
@@ -122,7 +122,7 @@ retire_receipts、retire_dirty 需确认目标暂停；理由为短审计码。r
 
 共享容量包含 active rows/bytes、已预留终态数（active receipt + retained terminal）。状态统计也在共享原子中，以实际 statement transition tables 聚合记账，避免 UPDATE 的 EvalPlanQual 重算造成重复计数；整分区 DROP 单独聚合。按 DB OID/extension OID/作用域索引，不依赖 16 桶，普通写事务无 budget 行锁。backend 缓存槽位置，热路径不反复取全局 LWLock。共享 scope 固定上限 4,096、数据库 hint/wait 槽 64；耗尽需运维容量处理，不能承诺无界。
 
-新目标在 configure_target 内初始化，并登记 scope 的事务/subxid 所有权；顶层或 savepoint 回滚在撤销预留后按代次回收，提交后保留。重启或逻辑恢复后，所有准入/确认/清理入口在修改行前通过短暂的库级 session advisory 重建屏障：从 READ COMMITTED 的活跃行和事务性日计数重建未就绪 scope，先发布各目标、最后发布库 ready；函数正常返回及异常均释放屏障，不持有队列表写锁到业务提交，也不执行行锁升级。固定快照事务首次使用前应先在 READ COMMITTED 完成初始化。正向容量以 CAS 立即预留，失败返回各维度位掩码（active_rows=1、active_bytes=2、terminal=4），并撤销本次所有成功维度；库和目标独立尝试后，只要一个失败，就立即撤销另一个成功作用域的预留。abort/savepoint 撤销正向预留，删除的负向 credits 提交后才供其他事务复用。管理员先锁 database_control 再读/合并部分限额，避免旧快照覆盖其他字段；降低限额先发布再检查用量，准入复核各维度本次 CAS 的 after 值，不读取随后混入其他事务私有 credits 的全局总数；零增量维度不占新容量。增加仅提交后对其他事务生效，同一事务多次修改只发布各 scope 最后存活的配置，不能短暂公布已被覆盖的中间提额；savepoint/top-level 回滚恢复原限额。普通写入无 budget/队列表串行锁。terminal_bytes 至少 256，不截断为零条终态容量。状态增量按 subxid/scope 合并。scope/cache 有代次，DROP EXTENSION 提交后回收旧 extension OID，launcher 回收已删除数据库的 scope 与 hot/REG 槽；过期 backend cache 不可指向重新分配的计数器。stats.ready=false 不证明无积压。
+新目标在 configure_target 内初始化，并登记 scope 的事务/subxid 所有权；顶层或 savepoint 回滚在撤销预留后按代次回收，提交后保留。重启或逻辑恢复后，所有准入/确认/清理入口在修改行前通过短暂的库级 session advisory 重建屏障：从 READ COMMITTED 的活跃行和事务性日计数重建未就绪 scope，先发布各目标、最后发布库 ready；函数正常返回及异常均释放屏障，不持有队列表写锁到业务提交，也不执行行锁升级。固定快照事务首次使用前应先在 READ COMMITTED 完成初始化。正向容量以 CAS 立即预留，失败返回各维度位掩码（active_rows=1、active_bytes=2、terminal=4），并撤销本次所有成功维度；库和目标独立尝试后，只要一个失败，就立即撤销另一个成功作用域的预留。abort/savepoint 撤销正向预留，删除的负向 credits 提交后才供其他事务复用。管理员先锁 database_control 再读/合并部分限额，避免旧快照覆盖其他字段；降低限额先发布再检查用量，准入复核各维度本次 CAS 的 after 值，不读取随后混入其他事务私有 credits 的全局总数；零增量维度不占新容量。增加仅提交后对其他事务生效，同一事务多次修改只发布各 scope 最后存活的配置，不能短暂公布已被覆盖的中间提额；savepoint/top-level 回滚恢复原限额。普通写入无 budget/队列表串行锁。terminal_bytes 至少 256，不截断为零条终态容量。状态增量按 subxid/scope 合并。scope/cache 有代次，DROP EXTENSION 提交后回收旧 extension OID，launcher 回收已删除数据库的 scope 与 hot/REG 槽；过期 backend cache 不可指向重新分配的计数器。公开的配额就绪标志位于 stats 返回的 `limits->'quota'->>'ready'`；其为 false 不证明无积压。
 
 默认目标 65,536 / DB 262,144 活跃行、每行估算字节 1,536、终态预留 4 倍；硬配额不能替代实际磁盘/WAL/bloat 预算。逐票严格保留需要按写入率×保留期规划；dirty 模式更适合无逐次屏障的热点。
 
@@ -137,6 +137,8 @@ applied 默认 24h、retired 168h，可按库配置正、有限、无年月的�
 wait 先注册共享 waiter latch、再检查 change generation，避免 lookup 与 sleep 间丢唤醒。ACK、`_seal`/`_db_seal` 控制提交以及 sender 释放 advisory lock 退出时都必须更新 generation 并唤醒 waiter，使 `wait_quiescent` / `wait_worker_stopped` 不依赖 1 秒 fallback；最长 1 秒 fallback、检查取消/退出。64 个事务 advisory waiter 槽用显式 FOR 争取，不用带副作用 WHERE LIMIT。热 sweep/flying/change/dirty 字段为 atomic，普通 commit 不取 REG exclusive。
 
 stats 计数从原子共享读；最老 pending/retained 用索引定位（SQL min 仍受 planner 选择影响）。total_applied 统计完成的逐票义务及成功清除的 dirty 行；total_coalesced 包含合并票和被成功清除的额外 dirty generation，不等于精确网络包节省数。显示配置池与约每秒采样 live 总/闲/借出数、最近投影/Redis 延迟、apply/coalesced/batches/reconnects/clean/config_errors/SPI abort、互斥的 enqueue-to-ACK 桶。后者包括事务打开时间，不能冒称精确 commit-to-ACK p95；基准从客户端另采提交到确认。cleanup/SPI abort 累计计数在 postmaster 生命周期内有效，其他持久计数跨重启；池 cold/eviction 警告计数随池重建重置，durable resync_required 不自动清除。pg_monitor 不读取原始逻辑键或集群 allowlist；详细 dead 视图仅管理员。
+
+公开监控的 `limits->>'active_rows'` 是配置上限，`limits->'quota'->>'active_rows'` 是实际预留用量，包含开放事务；stats 没有顶层 active_rows 列。pending/retry/dead 列分别描述工作状态，不将配置上限用作当前用量。R22 对实际预留、公开 pending 和嵌套 quota 分别断言，避免验收脚本与接口形状漂移。
 
 ## 11. 升级、恢复与发布边界
 
