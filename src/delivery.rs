@@ -494,7 +494,10 @@ impl bb8::ManageConnection for Manager {
         let initial = self.initial.lock().unwrap().take();
         let result = match initial {
             Some(s) => Ok(s),
-            None => open(self, false).await,
+            // Dropping a retired pool must cancel pre-driver TCP/TLS waits too,
+            // rather than keeping old-generation sockets until connect_timeout.
+            // Resolver retains its one blocking getaddrinfo job per slot.
+            None => until_pool_failure(&self.live, open(self, false)).await,
         };
         if result.is_err() {
             self.resolver.invalidate();
@@ -517,13 +520,13 @@ impl bb8::ManageConnection for Manager {
         s.broken || s.driver.is_finished() || self.live.closed.load(Ordering::Acquire)
     }
 }
-async fn checkout<C>(
+async fn until_pool_failure<C>(
     live: &Live,
-    get: impl std::future::Future<Output = Result<C, bb8::RunError<Failure>>>,
+    operation: impl std::future::Future<Output = Result<C, Failure>>,
 ) -> Result<C, Failure> {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
-    let mut get = std::pin::pin!(get);
+    let mut operation = std::pin::pin!(operation);
     // Register before checking the durable first error, so a notification
     // between either poll cannot disappear. The failure stays latched until
     // the whole fenced pool generation is replaced.
@@ -542,12 +545,7 @@ async fn checkout<C>(
         if let Poll::Ready(error) = Future::poll(error.as_mut(), cx) {
             return Poll::Ready(Err(error));
         }
-        Future::poll(get.as_mut(), cx).map(|result| {
-            result.map_err(|error| match error {
-                bb8::RunError::User(error) => error,
-                bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
-            })
-        })
+        Future::poll(operation.as_mut(), cx)
     })
     .await
 }
@@ -804,7 +802,13 @@ pub async fn apply_batch(
             .inner
             .as_ref()
             .ok_or(Failure::Target("pool_closed"))?;
-        let mut s = checkout(&pool.owner.live, inner.get()).await?;
+        let mut s = until_pool_failure(&pool.owner.live, async {
+            inner.get().await.map_err(|error| match error {
+                bb8::RunError::User(error) => error,
+                bb8::RunError::TimedOut => Failure::Target("pool_checkout_timeout"),
+            })
+        })
+        .await?;
         s.broken = true;
         let result = pipeline(&mut s, t, units).await;
         // A NOSCRIPT response is uncertain at batch scope; rebuilding reloads the
@@ -882,20 +886,48 @@ mod tests {
                 reporter.failed(Failure::Target("auth"));
             });
             assert_eq!(
-                checkout(
-                    &live,
-                    std::future::pending::<Result<(), bb8::RunError<Failure>>>()
-                )
-                .await,
+                until_pool_failure(&live, std::future::pending::<Result<(), Failure>>()).await,
                 Err(Failure::Target("auth"))
             );
             // Failure is retained for later/concurrent borrowers of this epoch.
             assert_eq!(
-                checkout(&live, std::future::ready(Ok(()))).await,
+                until_pool_failure(&live, std::future::ready(Ok(()))).await,
                 Err(Failure::Target("auth"))
             );
             live.failed(Failure::Target("connect"));
             assert_eq!(*live.failure.lock().unwrap(), Some(Failure::Target("auth")));
+        });
+    }
+    #[test]
+    fn pool_close_drops_a_pending_physical_connection_attempt() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let live = Arc::new(Live::default());
+            let closer = live.clone();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = dropped.clone();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                closer.close();
+            });
+            let pending_connection = async move {
+                let _guard = Dropped(flag);
+                std::future::pending::<Result<(), Failure>>().await
+            };
+            assert_eq!(
+                until_pool_failure(&live, pending_connection).await,
+                Err(Failure::Target("pool_closed"))
+            );
+            assert!(dropped.load(Ordering::Acquire));
         });
     }
 }

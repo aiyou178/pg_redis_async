@@ -9,6 +9,7 @@
 - Separate insertion/process-slot deletion ledgers and bounded database-wide
   overflow fallback, preserving target retention floors.
 - Background pool creation errors wake checkouts with their original codes;
+  pool close cancels pending physical handshakes as well as established drivers;
   regression fixtures use valid client certificates and resolved PG binaries.
 - R19–R21 native/pgTAP/service requirements and deterministic race fixtures;
   these changes remain unbuilt and untested.

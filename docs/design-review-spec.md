@@ -808,9 +808,11 @@ Two additional gaps were found while following these paths:
 - Matching `bb8::RunError::User` alone does not cover bb8's background connection
   creation path. The manager now latches the first sanitized physical-connect
   error and notifies waiting checkouts; the checkout races that notification
-  with pool acquisition. Pool close also wakes borrowers. The error remains
-  tied to this fenced pool generation. Native notification tests and real
-  auth/fence failures exercise this path without changing Redis's reply rules.
+  with pool acquisition. Pending physical connects also race this notification:
+  pool close drops old-generation TCP/TLS waits before a driver exists, while
+  DNS keeps its one per-slot blocking job. The error remains tied to this fenced
+  pool generation. Native notification/cancellation tests and real auth/fence
+  failures exercise this path without changing Redis's reply rules.
 
 The deletion ledger is bounded by retained UTC partitions × target names ×
 PostgreSQL fixed process slots, rather than an append-only transaction/PID log.
