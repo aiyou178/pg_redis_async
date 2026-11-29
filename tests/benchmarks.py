@@ -154,6 +154,33 @@ def benchmark(
     writers = writers or {"B04": 100, "B06": 64}.get(case, 32)
     if not 1 <= writers <= (32 if case == "B01" else 100):
         raise ValueError("writer count outside the case limit")
+    source_paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "pg_redis_async.control",
+        ".cargo",
+        ".github",
+        ".gitattributes",
+        ".gitignore",
+        "src",
+        "sql",
+        "tests",
+        "scripts",
+        "docs",
+        "README.md",
+        "README.zh-CN.md",
+        "CHANGELOG.md",
+        "LICENSE",
+    ]
+    # Record the build/workload sources before measurement. Unrelated clean
+    # filters must not make results depend on a writable checkout or extra tools.
+    source_commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True
+    ).strip()
+    working_tree = subprocess.check_output(
+        ["git", "status", "--porcelain", "--", *source_paths], text=True
+    )
     old_delay = relay.delay
     old_healthy_delay = healthy_link.delay if healthy_link else None
     lock = threading.Lock()
@@ -583,11 +610,14 @@ def benchmark(
         )
         output_data = {
             "case": case,
-            "source_commit": subprocess.check_output(
+            "source_commit": source_commit,
+            "working_tree": working_tree,
+            "working_tree_scope": source_paths,
+            "source_commit_after": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], text=True
             ).strip(),
-            "working_tree": subprocess.check_output(
-                ["git", "status", "--porcelain"], text=True
+            "working_tree_after": subprocess.check_output(
+                ["git", "status", "--porcelain", "--", *source_paths], text=True
             ),
             "postgres": c.execute("SHOW server_version").fetchone()[0],
             "redis_a": redis(0, "INFO", "server"),

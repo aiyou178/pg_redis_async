@@ -23,13 +23,27 @@ def pooling(c, q, enqueue, wait, redis):
     for _ in range(3):
         assert wait("a", enqueue(c, "a", "one")) == "applied"
         assert wait("b", enqueue(c, "b", "one")) == "applied"
+
+    def filled():
+        # Borrowing one of two idle sockets can refill a third socket up to
+        # max=3. Sample stable IDs only after that valid min-idle refill ends.
+        assert wait("a", enqueue(c, "a", "one")) == "applied"
+        return len(clients(0)) == 3
+
+    eventually(filled)
     a = clients(0)
     b = clients(1)
     epoch = q("SELECT epoch FROM redis_async.stats('a')")
     for _ in range(8):
         assert wait("a", enqueue(c, "a", "one")) == "applied"
         assert wait("b", enqueue(c, "b", "one")) == "applied"
-        assert clients(0) == a and clients(1) == b
+        current_a, current_b = clients(0), clients(1)
+        assert current_a == a and current_b == b, {
+            "a_before": a,
+            "a_after": current_a,
+            "b_before": b,
+            "b_after": current_b,
+        }
     # A B-only resize must retire all old B sockets without changing A's epoch.
     c.execute("SELECT redis_async.set_target_pool('b',0,1)")
     assert wait("b", enqueue(c, "b", "one")) == "applied"

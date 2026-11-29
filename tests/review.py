@@ -237,6 +237,14 @@ def managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds):
         creds.chmod(0o600)
         secret.unlink(missing_ok=True)
         c.execute("SELECT redis_async.reload_credentials()")
+        # Reload observes the file asynchronously and may supersede a control
+        # token while committing its digest/generation. Finish restoration
+        # before issuing the next pause whose generation this case will await.
+        eventually(
+            lambda: q("SELECT secret_digest FROM redis_async.runtime WHERE target='b'")
+            == old_digest
+        )
+        assert wait("b", enqueue(c, "b", "one")) == "applied"
 
     assert quiescent(control("b", False)) == "quiescent"
     c.execute(
