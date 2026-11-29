@@ -1050,10 +1050,11 @@ BEGIN
   w:=u->'work';e:=u->>'error';
   IF e IS NULL THEN
    n:=_finish(j->>'t',ARRAY(SELECT jsonb_array_elements_text(w->'ids')::bigint),'applied',CASE WHEN (u->>'noop')::boolean THEN 'noop' END);
-   FOR dt IN DELETE FROM dirty_set WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint RETURNING cost,state LOOP PERFORM _quota_release('',1,dt.cost,0);PERFORM _quota_release(j->>'t',1,dt.cost,0);END LOOP;
+   WITH removed AS(DELETE FROM dirty_set WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint RETURNING cost,dirty_gen) SELECT count(*) n,coalesce(sum(cost),0)::bigint bytes,coalesce(sum(greatest(dirty_gen-1,0)),0)::bigint coalesced INTO dt FROM removed;
+   IF dt.n>0 THEN PERFORM _quota_release('',dt.n,dt.bytes,0);PERFORM _quota_release(j->>'t',dt.n,dt.bytes,0);END IF;
    lat:=greatest(0,extract(epoch FROM (clock_timestamp()-(w->>'created_at')::timestamptz))*1000);
    bucket:=CASE WHEN lat<=1 THEN 'le_1ms' WHEN lat<=5 THEN 'le_5ms' WHEN lat<=20 THEN 'le_20ms' WHEN lat<=100 THEN 'le_100ms' WHEN lat<=1000 THEN 'le_1s' ELSE 'gt_1s' END;
-   UPDATE runtime SET total_applied=total_applied+n,total_coalesced=total_coalesced+greatest(n-1,0),last_ack=clock_timestamp(),metrics=jsonb_set(metrics,ARRAY['ack_'||bucket],to_jsonb(coalesce((metrics->>('ack_'||bucket))::bigint,0)+1)) WHERE target=j->>'t';
+   UPDATE runtime SET total_applied=total_applied+n+dt.n,total_coalesced=total_coalesced+greatest(n-1,0)+dt.coalesced,last_ack=clock_timestamp(),metrics=jsonb_set(metrics,ARRAY['ack_'||bucket],to_jsonb(coalesce((metrics->>('ack_'||bucket))::bigint,0)+1)) WHERE target=j->>'t';
   ELSE
    UPDATE outbox_active SET total_attempts=total_attempts+1,event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND seq IN(SELECT jsonb_array_elements_text(w->'ids')::bigint) AND state IN('pending','retry');
    UPDATE dirty_set SET event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint;

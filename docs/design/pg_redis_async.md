@@ -135,7 +135,7 @@ applied 默认 24h、retired 168h，可按库配置正、有限、无年月的�
 
 wait 先注册共享 waiter latch、再检查 change generation，避免 lookup 与 sleep 间丢唤醒。ACK/seal 控制提交更新 generation 并唤醒；最长 1 秒 fallback、检查取消/退出。64 个事务 advisory waiter 槽用显式 FOR 争取，不用带副作用 WHERE LIMIT。热 sweep/flying/change/dirty 字段为 atomic，普通 commit 不取 REG exclusive。
 
-stats 计数从原子共享读；最老 pending/retained 用索引定位（SQL min 仍受 planner 选择影响）。显示配置池与约每秒采样 live 总/闲/借出数、最近投影/Redis 延迟、apply/coalesced/batches/reconnects/clean/config_errors/SPI abort、互斥的 enqueue-to-ACK 桶。后者包括事务打开时间，不能冒称精确 commit-to-ACK p95；基准从客户端另采提交到确认。cleanup/SPI abort 累计计数在 postmaster 生命周期内有效，其他持久计数跨重启；池 cold/eviction 警告计数随池重建重置，durable resync_required 不自动清除。pg_monitor 不读取原始逻辑键或集群 allowlist；详细 dead 视图仅管理员。
+stats 计数从原子共享读；最老 pending/retained 用索引定位（SQL min 仍受 planner 选择影响）。total_applied 统计完成的逐票义务及成功清除的 dirty 行；total_coalesced 包含合并票和被成功清除的额外 dirty generation，不等于精确网络包节省数。显示配置池与约每秒采样 live 总/闲/借出数、最近投影/Redis 延迟、apply/coalesced/batches/reconnects/clean/config_errors/SPI abort、互斥的 enqueue-to-ACK 桶。后者包括事务打开时间，不能冒称精确 commit-to-ACK p95；基准从客户端另采提交到确认。cleanup/SPI abort 累计计数在 postmaster 生命周期内有效，其他持久计数跨重启；池 cold/eviction 警告计数随池重建重置，durable resync_required 不自动清除。pg_monitor 不读取原始逻辑键或集群 allowlist；详细 dead 视图仅管理员。
 
 ## 11. 升级、恢复与发布边界
 
