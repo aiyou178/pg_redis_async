@@ -56,7 +56,11 @@ unsafe extern "C-unwind" fn utility(
             if ours
                 && pg_sys::get_extension_oid(c"pg_redis_async".as_ptr(), true) != pg_sys::InvalidOid
             {
-                let db = CStr::from_ptr(pg_sys::get_database_name(pg_sys::MyDatabaseId));
+                let name = pg_sys::get_database_name(pg_sys::MyDatabaseId);
+                if name.is_null() {
+                    error!("cannot resolve current database");
+                }
+                let db = CStr::from_ptr(name);
                 if super::worker::listed(db.to_str().unwrap_or("")) {
                     error!(
                         "stop the sender, remove this database from the allowlist and reload first"
@@ -65,7 +69,34 @@ unsafe extern "C-unwind" fn utility(
                 // Lock admission through the end of the DDL transaction, including concurrent enqueue.
                 Spi::run("LOCK TABLE redis_async.outbox_active IN ACCESS EXCLUSIVE MODE")
                     .expect("lock queue");
-                let ok=Spi::get_one::<bool>("SELECT NOT EXISTS(SELECT FROM redis_async.outbox_active) AND NOT EXISTS(SELECT FROM redis_async.runtime WHERE epoch>0 AND sealed<>generation) AND (NOT EXISTS(SELECT FROM redis_async.runtime WHERE epoch>0) OR (desired='stopped' AND sealed=generation)) AND pg_try_advisory_xact_lock(1970651250,0) FROM redis_async.database_control").unwrap();
+                let upgrading = (*n).type_ == pg_sys::NodeTag::T_AlterExtensionStmt;
+                let work_guard = if upgrading {
+                    "true"
+                } else {
+                    "NOT EXISTS(SELECT FROM redis_async.outbox_active)"
+                };
+                let state_guard = if upgrading {
+                    "desired IN ('paused','stopped')"
+                } else {
+                    "desired='stopped'"
+                };
+                let sql = format!(
+                    "SELECT {work_guard} AND NOT EXISTS(SELECT FROM redis_async.runtime WHERE epoch>0 AND sealed<>generation) AND (NOT EXISTS(SELECT FROM redis_async.runtime WHERE epoch>0) OR ({state_guard} AND sealed=generation)) AND pg_try_advisory_xact_lock(1970651250,0) FROM redis_async.database_control"
+                );
+                let ok = Spi::get_one::<bool>(&sql).unwrap();
+                if ok == Some(true)
+                    && !upgrading
+                    && Spi::get_one::<bool>(
+                        "SELECT to_regclass('redis_async.dirty_set') IS NOT NULL",
+                    )
+                    .unwrap()
+                        == Some(true)
+                    && Spi::get_one::<bool>("SELECT EXISTS(SELECT FROM redis_async.dirty_set)")
+                        .unwrap()
+                        == Some(true)
+                {
+                    error!("cannot drop extension with outstanding dirty keys");
+                }
                 if ok != Some(true) {
                     error!(
                         "cannot change extension with outstanding receipts, a sender, or an unsealed session"

@@ -20,3 +20,15 @@ SELECT redis_async.activate_projector('item','v1');
 GRANT USAGE ON SCHEMA redis_async TO app,stranger;
 GRANT EXECUTE ON FUNCTION redis_async.receipt_status(redis_async.receipt[]),redis_async.wait_synced(redis_async.receipt[],int) TO app,stranger;
 GRANT EXECUTE ON FUNCTION redis_async.enqueue(text,text,text),redis_async.enqueue_batch(text,text,text[]),redis_async.transaction_receipts(text[]) TO app;
+
+CREATE FUNCTION demo.backdate_receipts(age interval,ids bigint[]) RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE d date:=((statement_timestamp()-age) AT TIME ZONE 'UTC')::date;n text:='receipt_'||to_char(d,'YYYYMMDD');
+BEGIN
+ PERFORM pg_advisory_xact_lock(1970651255,0);
+ IF to_regclass('redis_async.'||n) IS NULL THEN
+  EXECUTE format('CREATE TABLE redis_async.%I PARTITION OF redis_async.receipt_terminal FOR VALUES FROM (%L) TO (%L)',n,d::text||' 00:00:00+00',(d+1)::text||' 00:00:00+00');
+  EXECUTE format('ALTER EXTENSION pg_redis_async ADD TABLE redis_async.%I',n);
+ END IF;
+ UPDATE redis_async.receipt_terminal SET terminal_at=statement_timestamp()-age WHERE seq=ANY(ids);
+END
+$$;

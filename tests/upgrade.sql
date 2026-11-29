@@ -1,6 +1,6 @@
 BEGIN;
-SELECT plan(10);
-SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.0.2','SQL version is upgraded');
+SELECT plan(14);
+SELECT is((SELECT extversion FROM pg_extension WHERE extname='pg_redis_async'),'0.2.0','SQL version is upgraded');
 SELECT is((SELECT desired FROM redis_async.database_control),'stopped','upgrade does not reactivate delivery');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE state='retired' AND reason='upgrade_fixture'),1::bigint,'terminal receipt survives upgrade');
 SELECT is((SELECT retired FROM redis_async.stats('a')),1::bigint,'existing quota counts survive');
@@ -10,5 +10,9 @@ SELECT lives_ok($$SELECT redis_async.set_target_pool('a',2,4)$$,'new pool API wo
 SELECT lives_ok($$SELECT redis_async.set_retention('2 days','8 days')$$,'new retention API works after upgrade');
 SELECT ok(NOT has_function_privilege('app','redis_async.set_target_pool(text,integer,integer)','EXECUTE'),'new pool API is not public');
 SELECT ok(NOT has_function_privilege('app','redis_async.set_retention(interval,interval)','EXECUTE'),'new retention API is not public');
+SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'schema ABI is explicit');
+SELECT is((SELECT count(*) FROM redis_async.outbox_active WHERE logical_key IN ('upgrade_pending','upgrade_dead')),2::bigint,'queued and dead obligations survive additive upgrade');
+SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass),'p','terminal history is partitioned');
+SELECT is((SELECT pg_typeof(roles)::text FROM redis_async.policy LIMIT 1),'text[]','policies store portable role names');
 SELECT * FROM finish();
 ROLLBACK;

@@ -1,11 +1,22 @@
 # Changelog
 
-## 0.0.2 — Unreleased
+## 0.2.0 — Unreleased
 
-- Per-target bb8 connection pools with transactional min/max configuration and shared-epoch fencing.
-- Configurable database-wide applied/retired retention, bounded cleanup and logical configuration restore.
-- Offline 0.0.1 SQL upgrade, preserving existing targets, receipts and quotas.
-- Clarify current-business-database installation and client/server Redis compatibility checks.
+- Dedicated continuously driven Redis I/O thread, bounded channels, self-pipe wakeups,
+  multi-identity pipelines and disjoint-key target concurrency.
+- Coalesced transactional dirty keys alongside exact receipted enqueue.
+- Atomic transaction/savepoint quota reservations, explicit overflow modes,
+  configurable retention and adaptive cleanup of partitioned terminal receipts.
+- Read-only projection execution, distinct diagnostics, explicit canonical guards,
+  target-level handling of wrapped infrastructure/ACL errors and SPI-abort backoff.
+- Configurable pools/timeouts, managed-Redis policy checks, opt-in cache bootstrapping,
+  password-only AUTH, mTLS and private symlinked credentials.
+- Latch-driven receipt/control waits, portable role policies, receipt privacy,
+  configurable sender role and expanded monitoring/command vocabulary.
+- ABI-based stopped/paused additive upgrades preserving queued/dead work,
+  work-aware graceful scheduling and standby qualification guards.
+- Review regression cases and disposable-topology benchmark entry points;
+  current changes have not been built or tested.
 
 ## 0.0.1 — 2026-11-28
 

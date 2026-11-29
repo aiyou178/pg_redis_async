@@ -50,244 +50,219 @@ SQL 访问和消息投递能解决其中一部分问题；针对 dirty cache，�
 
 | 组件 | 要求 |
 | --- | --- |
-| PostgreSQL | **15.10+、16.6+、17.2+、18.7+ 或 19.x**；构建和运行的 major 必须匹配 |
+| PostgreSQL | **15.10+ / 16.6+ / 17.2+ / 18.7+ / 19.x**，构建与运行 major 一致 |
 | Rust / pgrx | 源码构建使用 **1.99.1 / 0.20.1** |
-| Redis | 版本范围随 redis-rs 客户端；配置独立可写 endpoint |
-| 其他 PG 扩展 | 无 |
+| Redis | redis-rs 支持的版本/协议，显式指定独立可写 endpoint |
+| 其他 PostgreSQL 扩展 | 无 |
 
-扩展不硬编码 Redis 最低版本，版本兼容范围随 [redis-rs](https://docs.rs/redis/1.8.0/redis/)。使用者须自行核对实际目标支持所需命令、模块和 ACL；`JSON.SET` 仅在使用它的计划中必需。**8.12.0** 是测试镜像示例，不是版本下限；当前不做 Cluster/Sentinel 拓扑发现。PostgreSQL 最低小版本同时约束构建和实际运行的服务。
+没有硬编码 Redis 最低版本，客户端兼容范围见 [redis-rs](https://docs.rs/redis/1.8.0/redis/)。需要自行核对实际服务器的命令、模块与 ACL；例如 JSON 操作需要 `JSON.SET` / `JSON.DEL` 能力。Redis 8.12.0 只是测试夹具，不是最低要求。不实现 Cluster/Sentinel 拓扑发现。
 
-### 服务端软件包
-
-[发布流程](.github/workflows/release-packages.yml) 在 Ubuntu 24.04 上分别构建 **PostgreSQL 15–19 × Linux amd64/arm64** 的 DEB 和二进制压缩包，要求 glibc 2.39+。可在 [GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 下载匹配 PostgreSQL major 和 CPU 架构的包。下面以已下载的 PG18/amd64 包为例。
+[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) 提供 Ubuntu 24.04（glibc 2.39+）、Linux amd64/arm64 的各 PG major 独立 DEB 和归档，选择匹配的包安装：
 
 ```sh
-PGRA_PACKAGE_VERSION='<已下载包的版本号>'
-sha256sum -c "pg_redis_async-${PGRA_PACKAGE_VERSION}-pg18-linux-amd64.SHA256SUMS"
-sudo apt install "./postgresql-18-pg-redis-async_${PGRA_PACKAGE_VERSION}_amd64.deb"
+sudo dpkg -i postgresql-18-pg-redis-async_<version>_amd64.deb
+# 或解压匹配的归档，运行其中的 install.sh。
 ```
 
-也可解压二进制包，在其目录执行 `sudo ./install.sh /path/to/pg_config`。安装器需要 Python 3，核对目标 PostgreSQL major、minor 基线和 CPU 架构后，再复制库和 SQL 文件。包附构建信息与校验和。其他兼容环境可从源码构建。
-
-### 在 PostgreSQL 中启用
-
-保留现有配置，把 `pg_redis_async` 加入 `shared_preload_libraries` 并重启。每集群先创建一次受限 sender 角色，然后连接**现有业务数据库**直接创建扩展。无需单独建投递库；outbox 与业务表必须同库，才能随业务 DML 原子提交：
+在现有 `shared_preload_libraries` 中加入 `pg_redis_async`，保留其他条目并重启 PG。集群管理员创建受限角色，再在**当前业务数据库**安装：
 
 ```sql
-CREATE ROLE redis_async_sender NOLOGIN;
-SELECT current_database(); -- 当前业务数据库
+CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
+SELECT current_database();
 CREATE EXTENSION pg_redis_async;
-SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
 ```
 
-扩展名是 `pg_redis_async`，它在**当前业务数据库内**使用的专用 schema 名是 `redis_async`。以已有业务库 `appdb` 为例：
+不为 sender 授予高权限角色成员资格。可在启动前用 `pg_redis_async.sender_role` 指定其他已配置的 NOLOGIN 角色，安装与 worker 使用同一名称。扩展不创建或修改集群角色。launcher 额外占一个 worker 槽，`pg_redis_async.max_workers` 默认允许 4 个 sender；应在 `max_worker_processes` 留足预算。
 
-| 层级 / 对象 | 示例 | 用途 |
-| --- | --- | --- |
-| 当前业务数据库 | `appdb` | 同时保存消费者源表与本库的扩展状态 |
-| 消费者业务表 | `demo.product` | 保留在消费者自己的 schema 中 |
-| 扩展 schema | `redis_async` | `appdb` 内用于扩展管理表和 SQL 函数的命名空间 |
-| logged outbox 表 | `redis_async.outbox_active` | 保存 pending、retry、dead 投递工作 |
-| 终态回执表 | `redis_async.receipt_terminal` | 保存 applied、retired 回执，按 retention 清理 |
+### 当前业务库、redis_async schema 与 outbox 的关系
 
-业务 DML 与 `redis_async.enqueue()` 在同一事务中执行，业务变更和 outbox 插入一起提交或回滚；表位于不同 schema 不影响事务原子性。提交后，sender 连接这个业务库读取 outbox，成功投递的确认在后续 worker 事务中提交。应用通过扩展函数操作，不直接读写内部表。每个安装扩展的数据库各自拥有 `redis_async` schema 和 outbox；即使换池连接等待回执，也必须连接原业务库。
+**不需要单独建立投递数据库。** 假设现有业务库名为 `appdb`：
 
-launcher 仅使用现有维护库 `postgres` 发现目标库，不在那里存储投递工作；只向 allowlist 中的非模板业务库派生 sender。新库默认 paused，新目标默认 disabled。
+```text
+appdb
+├── demo.product                  消费者业务源表
+└── redis_async                   固定扩展 schema
+    ├── outbox_active             logged 的逐票 pending/retry/dead 工作
+    ├── dirty_set                 logged 的合并脏逻辑键
+    ├── receipt_terminal          分区的 applied/retired 回执
+    └── target / runtime / ...    扩展配置与运行状态
+```
 
-| 设置 | 默认值与含义 |
-| --- | --- |
-| `pg_redis_async.databases` | 空；显式数据库名用逗号分隔，最多 64 个 |
-| `pg_redis_async.max_workers` | 4 个数据库 sender，launcher 另占一个 PG worker slot |
-| `pg_redis_async.credentials_file` | 受保护 JSON 凭据/CA 文件的绝对路径 |
+业务 DML 与 enqueue/mark-dirty 在**同一个数据库、同一事务**中跨 schema 执行，一起提交或回滚，savepoint 也一致。sender 连接 `appdb` 读取工作和消费者投影。消费者通过 SQL API 操作，直接修改 outbox 会绕过授权和记账。不同 PG 数据库各自维护队列、回执和 worker。
 
-这些设置支持 reload；首次加载库需要重启。sender 角色只授予数据库 CONNECT、业务 schema USAGE、投影 EXECUTE 和所需表 SELECT。保持 NOLOGIN，不授予超级用户、RLS bypass 或继承特权角色。
+`pg_redis_async.databases` 显式列出可启动投递的业务库。`pg_redis_async.maintenance_database` 只用于 launcher 发现：未设置时选 allowlist 的首个有效库名，空列表时使用 `template1`；需要时在启动前指定现有可连接数据库。工作不会被搬到维护库。无效/超额条目逐个告警跳过，不清空有效条目。备库恢复期间不启动 sender；资格失败按 1–60 秒退避。
 
-## 使用
+## 配置目标
 
-### 配置明确的 Redis 目标
-
-由扩展管理员创建绑定固定 endpoint 的目标，每库最多 16 个未退休目标：
+新安装默认暂停，目标默认禁用。名称绑定 endpoint 身份，替换 endpoint 使用新名称。Redis DB 0 可直接使用，无需专门新建逻辑 DB，但业务前缀与 fence 必须隔离。
 
 ```sql
-SELECT redis_async.configure_target(
-  name => 'cache', redis_host => 'redis.example.invalid',
-  tls_mode => 'verify_full', ca_ref => 'internal_ca',
-  credentials_ref => 'cache_writer');
-SELECT redis_async.set_target_pool('cache', min_pool_size => 1, max_pool_size => 4);
+SELECT redis_async.configure_target('cache','redis.example.internal',
+  redis_port => 6379, redis_db => 0, tls_mode => 'verify_full',
+  credentials_ref => 'cache_auth');
+SELECT redis_async.set_target_pool('cache',1,4);
+SELECT redis_async.set_target_options('cache',
+  '{"max_inflight_batches":4,"batch_keys":32,"batch_rows":128}');
+```
+
+设置绝对路径 `pg_redis_async.credentials_file` 后 reload。打开后的文件必须是 PG OS 用户拥有的普通文件，权限 **0400 或 0600**，不超过 1 MiB。允许 Kubernetes 等挂载的 secret 符号链接，以实际打开的 inode 做检查。只读取目标引用的材料：
+
+```json
+{"credentials":{"cache_auth":{"username":"cache_writer","password":"secret"}},"cas":{"private_ca":"-----BEGIN CERTIFICATE-----\n..."}}
+```
+
+省略 username 使用单参数 AUTH；凭据项可提供 PEM `client_certificate` / `client_key` 用于 mTLS，纯证书 endpoint 可省略 password。TLS 校验目标服务名和 CA（`ca_ref` 或 WebPKI 根）；明文必须显式选择 `tls_mode => 'disabled'`，不暗中降级或回退。
+
+池默认 min/max 为 1/1，范围 `0 <= min <= max <= 32` 且 max 至少 1。min 是尽力维持的空闲数，max 包括借出连接；超出 min 的空闲连接 60 秒后回收，每 5 秒检查。每库每目标独立池。补建连接只校验当前 fence，不安装旧 epoch；借用时不增加一次 fence RTT，实际写入 Lua 原子校验。命令能力按连接缓存。
+
+默认每目标一个在途 batch；`max_inflight_batches` 最多提高到 max pool size，不同 batch 的逻辑身份和已编译物理键必须无交集。每批使用一个连接 pipeline 多个独立身份的 Lua 调用，逐条处理回复。TLS、DNS、网络和池维护由独立原生 I/O 线程持续驱动；SPI 只在 sender 的 PG 主线程运行。
+
+### Fencing 与托管 Redis
+
+默认 `strict_persistent` 模式要求预建不带过期时间的 fence：
+
+```sql
 SELECT fence_key FROM redis_async.stats('cache');
 ```
 
-凭据文件必须由 PostgreSQL OS 用户拥有，为权限 `0600` 的普通文件，不跟随末级符号链接。事件里只有引用名：
+首次启用前，用 Redis 管理连接执行 `SET <fence_key> 00000000000000000000 NX`。维护、重启和恢复时保留此键；旧 writer 仍可能执行时禁止重置。sender 安装 PG 中单调递增的 epoch，并在每个写入 Lua 内校验。连接或 pipeline 响应不确定时作废整池，下一次写入前先提交并安装新 epoch。PG 提升前必须隔离旧主；关闭 TCP 或得到 applied 不是主机隔离。
 
-```json
-{
-  "credentials": {"cache_writer": {"username": "writer", "password": "replace-me"}},
-  "cas": {"internal_ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
-}
-```
+`set_target_options` 支持以下显式选择：
 
-省略 `ca_ref` 时使用公共根证书。`credentials_ref => NULL` 明确表示无 AUTH；明文 TCP 必须显式设为 `tls_mode => 'disabled'`。连接失败不会回退到匿名认证、关闭 TLS 校验或其他目标。
+| 选项 | 语义 |
+| --- | --- |
+| `eviction_check: "strict"` | 默认；CONFIG GET 必须成功，持久 fence 模式要求 noeviction 或 volatile-* |
+| `eviction_check: "best_effort"` | CONFIG 被 ACL 禁止/命令不可用时记录警告；已知不安全的策略在持久 fence 模式仍失败 |
+| `eviction_check: "disabled"` | 跳过 CONFIG，操作者负责 fence 持久性 |
+| `fence_mode: "auto_bootstrap_cache"` | 显式允许在 fence 缺失时用持久的时间戳/UUID/epoch token 初始化，可用于临时或 allkeys 缓存 |
 
-**仅在全新、已隔离的键空间初始化返回的 fence key。** 在指定 Redis DB 用 `SET <key> 00000000000000000000 NX` 写入 20 个零，不设 TTL。使用 `noeviction` 或 `volatile-*`，保护 `__pg_redis_async:*` 不被其他写入者修改，sender ACL 只覆盖自己的保留键和业务前缀。键丢失或 Redis 回档时，先隔离旧会话，再用新目标身份重建，不直接将旧 fence 重置为零。按连接、fence 和计划的实际需要授予命令：配置认证时的 `AUTH`、`SELECT`、读取逐出策略的 `CONFIG GET`、检查能力的 `COMMAND INFO`、`SCRIPT LOAD`、`EVAL` / `EVALSHA`，以及脚本内部调用的命令（fence 包含 `GET` / `PTTL`）。键权限只覆盖返回的 fence 和业务前缀，应用写入者不能修改 fence；使用模块时还需核对该服务器上的模块命令及其 ACL。
+缓存模式在**整个键空间丢失后对迟到写入的保证较弱**，也无法证明所有旧缓存已重建。此模式每次重连均保守地持久标记 `resync_required`，观察到 bootstrap 还记录冷缓存指标。消费者应重建/核对完整投影空间，暂停并确认 quiescent，再调用 `acknowledge_resync(target)`；它只确认处理完成，不代替重建。切换 fence 模式或重设不兼容 token 前，必须暂停并隔离 writer。
 
-`set_target_pool(target, min_pool_size, max_pool_size)` 为每库 sender 的每个目标配置真实连接池，默认 **1/1**，范围 `0 <= min <= max <= 32` 且 `max >= 1`。min 是尽力维持的空闲连接数，max 包含借出连接。即使 min=0，活跃目标仍先做一次 fenced 握手。超出 min 的空闲连接 60 秒后可回收，每 5 秒检查；借用、校验及执行共用 2 秒截止时间。目标不可达时无法保证 min。池大小不改变每目标最多一个在途 batch，增大 max 不承诺吞吐提升。
+Redis ACL 随模式和计划变化：按需 AUTH/SELECT、EVAL/EVALSHA/SCRIPT LOAD、fence GET/SET/PTTL、能力检查及展开后的业务命令都要在目标验证。扩展不会自动换服务器或 Redis DB。
 
-不同配置提交后关闭旧池并建立新 epoch；未确认工作重新投影重试，相同配置不轮换。凭据/安全轮换或响应不确定会丢弃受影响的整池。补建连接共用当前 epoch，只校验已有 fence，不能重新安装旧屏障。`stats(target).limits->'pool'` 可查配置。不跨目标或 Redis DB 共享连接。Redis 也可直接使用 DB 0，无需单独建逻辑 DB，但仍须隔离业务前缀和 fence。
+## 注册消费者投影
 
-### 注册读取当前状态的投影
-
-示例将当前管理员登录身份加入入队策略；应用应单独配置策略和最小 SQL 授权。
+消费者负责业务表、触发器、依赖展开、缓存键和 TTL。投影签名为 `(text,jsonb) -> jsonb`，必须是 **STABLE SECURITY INVOKER**，固定不含 `$user` / `pg_temp` 的 search_path。sender 需要显式表/函数权限和 RLS 策略；每批投影使用新的 **READ ONLY READ COMMITTED** 事务。
 
 ```sql
 CREATE SCHEMA demo;
-CREATE TABLE demo.product (id bigint PRIMARY KEY, name text NOT NULL);
+CREATE TABLE demo.product(id bigint PRIMARY KEY,name text NOT NULL);
 GRANT USAGE ON SCHEMA demo TO redis_async_sender;
 GRANT SELECT ON demo.product TO redis_async_sender;
-
-CREATE FUNCTION demo.product_v1(logical_key text, context jsonb)
-RETURNS jsonb LANGUAGE sql STABLE
-SET search_path = pg_catalog
-AS $$
-  SELECT jsonb_build_object('operations', jsonb_build_array(COALESCE(
-    (SELECT jsonb_build_object(
-       'kind', 'set', 'key', 'demo:product:' || p.id,
-       'value', jsonb_build_object('name', p.name)::text,
-       'expiry', jsonb_build_object('kind', 'none'))
-     FROM demo.product p WHERE p.id = logical_key::bigint),
-    jsonb_build_object('kind', 'delete',
-      'keys', jsonb_build_array('demo:product:' || logical_key))
-  )));
+CREATE FUNCTION demo.product_v1(k text,ctx jsonb) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT CASE WHEN p.id IS NULL THEN
+   jsonb_build_object('operations',jsonb_build_array(
+     jsonb_build_object('kind','delete','keys',ARRAY['demo:product:'||k])))
+ ELSE jsonb_build_object('operations',jsonb_build_array(
+   jsonb_build_object('kind','set','key','demo:product:'||k,'value',p.name,
+     'expiry',jsonb_build_object('kind','none')))) END
+ FROM (SELECT 1) seed LEFT JOIN demo.product p ON p.id=k::bigint
 $$;
-
-SELECT redis_async.register_projector('product', 'v1',
-  'demo.product_v1(text,jsonb)'::regprocedure);
+SELECT redis_async.register_projector('product','v1','demo.product_v1(text,jsonb)');
 SELECT redis_async.configure_projector_policy('product',
-  ARRAY[session_user]::regrole[], ARRAY['cache'], ARRAY['demo:product:']);
-SELECT redis_async.activate_projector('product', 'v1');
-```
-
-sender 以受限身份执行投影，每次尝试读取新的已提交快照。注册的函数定义与版本固定；计划支持有界的 `set`、`json_set`、`delete` 和可重试脚本模板。具体 JSON、TTL 和限制见下方[计划格式与资源限制](#计划格式与资源限制)。应用登录只授予 `USAGE ON SCHEMA redis_async` 和所需 `enqueue`、`enqueue_batch`、`transaction_receipts`、`receipt_status`、`wait_synced` 的 EXECUTE，策略显式放行角色、目标和前缀；配置与管理仍限扩展所有者。跨登录读票可由管理员另建并授予 `redis_async_reader` 角色，普通应用只能查自己的票。
-
-fence 初始化后，启用目标、启动库投递，并更新 allowlist：
-
-```sql
-SELECT redis_async.set_enabled('cache', true);
+  ARRAY[session_user]::regrole[],ARRAY['cache'],ARRAY['demo:product:']);
+SELECT redis_async.activate_projector('product','v1');
+SELECT redis_async.set_enabled('cache',true);
 SELECT redis_async.request_worker_start();
--- 改为当前业务库名，并保留 allowlist 的其他库名。
--- appdb 只是示例，ALTER SYSTEM 要在事务外执行。
-ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
+-- 在事务外执行；改为当前业务库名并保留其他条目。
+ALTER SYSTEM SET pg_redis_async.databases='appdb';
 SELECT pg_reload_conf();
 ```
 
-### 入队与提交后等待
+策略以角色名称保存，准入时解析当前有效角色。`authorization_mode` 默认 session；`set_security_policy('effective','unknown')` 改用外层 SET ROLE 身份。definer wrapper 不会自动让其所有者成为准入主体。应用只授予所需 schema USAGE / API EXECUTE。跨主体读票用 `grant_receipt_reader(role_name)` 显式授权；默认未授权与不存在均返回 unknown，防止序号枚举。显式选择 `receipt_privacy => 'error'` 才返回授权错误。
 
-在 `psql` 中，最后一次相关 DML 后收集实际回执：
+注册版本应保持不可变。默认 `digest_mode=none` 仍检查函数契约和权限；`set_projector_guard(name,version,'canonical')` 可显式开启函数体、语言、签名/返回值和设置的 canonical 摘要，避免依赖反解析 SQL 的排版。应针对实际 dump/restore 与 PG major 升级路径验证摘要兼容性。
+
+## 选择入队模式
+
+触发器驱动的 dirty cache 收敛优先使用**合并脏键**：
 
 ```sql
 BEGIN;
-INSERT INTO demo.product VALUES (42, 'tea');
-SELECT redis_async.enqueue('cache', 'product', '42');
+UPDATE demo.product SET name='tea' WHERE id=42;
+SELECT redis_async.mark_dirty('cache','product','42');
+-- 或 mark_dirty_batch('cache','product',ARRAY['42','43'])。
+COMMIT;
+```
+
+重复修改只维护一行 `(target,projector,logical_key)`，增加 dirty_gen；完成时只删除取出时的那一代，网络执行期间的新提交会继续保留为 dirty。每次修改不产生回执或终态行，存储按不同待办键数量增长。
+
+需要精确屏障时使用**逐票入队**：
+
+```sql
+BEGIN;
+INSERT INTO demo.product VALUES(42,'tea');
+SELECT redis_async.enqueue('cache','product','42');
 SELECT redis_async.transaction_receipts(ARRAY['cache']) AS tickets
 \gset
 COMMIT;
-
-SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
+SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[],2000)).*;
 ```
 
-等待可换到同数据库、同 `session_user` 的池连接，或显式授予跨主体读票权限的连接。多目标需要传入全部精确回执。序号分配不是提交顺序，`max(seq)` 和序号范围不能作为屏障。
+在 DML 事务最后收集实际回执，savepoint 回滚会移除相应行和票。提交后可换同一业务库、同一授权主体的池连接等待，也可显式授权其他读票角色。多目标分别取得回执；seq 分配不是提交顺序，不能用 max(seq) 或范围当屏障。
 
-| 结果 | 含义 |
+applied 表示 PG 已确认某次 fenced Redis 操作成功，或投影明确返回了本地 noop；timeout 仍 pending，不撤销业务提交；terminal 包含 dead/retired/unknown，需要逐项检查。过期/未授权证明均是 unknown，不推断成功。等待使用共享 change generation 与后端 latch、有界超时回退；要求 READ COMMITTED，最大 30 秒，每库最多 64 个 waiter。每事务最多收集 65,536 项内部修改/票；有存活扩展修改时禁止 PREPARE。
+
+至少一次投递意味着丢回复或 PG 确认失败后重新读取最新已提交状态、退避并重试。Redis 成功不证明 AOF/副本持久化或当前缓存内容。旧 revision 的 dead 不再阻塞新 revision；`replay_dead_letter` 只重放当前激活 revision，过期版本死信保留供显式退休。
+
+## 计划格式与资源限制
+
+计划含 operations，唯一空计划是 `{"operations":[],"noop":true}`。键必须符合入队时捕获的前缀，不能触碰 `__pg_redis_async:`。noop 默认可本地完成，`noop_verify_fence: true` 改为要求 Redis 校验。
+
+| kind | 字段 |
 | --- | --- |
-| `applied` | 全部目标收到 Redis 成功回复，且 PG 已提交确认 |
-| `timeout` | 仍有 pending，已提交业务不会撤销 |
-| `terminal` | 至少一票为 dead、retired 或 unknown，逐项查看原因 |
+| set | key、字符串 value、明确 expiry |
+| json_set | key、JSON value、expiry，可选 path，默认 `$` |
+| json_del | key，可选 path，默认 `$` |
+| delete / unlink | 非空 keys 数组 |
+| hset / hdel | key、fields 对象 / 非空字段数组 |
+| sadd / srem / zrem | key、非空 members 数组 |
+| zadd | key、成员到有限 score 的 members 对象 |
+| script | 已注册 name、version、keys、args |
 
-`applied` 是历史证据，不证明 Redis 当前还持有值或 AOF/副本已经持久化。投影必须可幂等重试。Lua 执行可防穿插，但运行错误仍可能留下部分写入；丢回复时重新投影重试。
+expiry 为 `{"kind":"none"}`、`{"kind":"relative","ms":...}` 或 `{"kind":"absolute","unix_ms":...}`。SET 使用 PX/PXAT 单命令；JSON 操作另设 TTL。相对 TTL 在重试时重新计算。可选计划级 `min_version: {"key":"demo:version:42","value":"123"}` 原子比较非负十进制版本串，旧计划跳过；版本键也校验前缀并参与并发物理键隔离。消费者应独占版本键，并使版本真实反映源状态的新旧。
 
-### 计划格式与资源限制
+脚本只允许受限模板，不运行任意 Lua：SET、DEL、UNLINK、PERSIST、PEXPIREAT、PEXPIRE、HSET、HDEL，KEYS/ARGV 下标 1–99，最多 64 行。用 `register_script` 注册，在投影中放行 name@version。编译结果使用扁平 RESP 参数和去重 KEYS。pipeline 减少 RTT，各身份仍是独立的 Lua 原子组；**原子执行不等于出错回滚**，部分写入必须能由幂等重试修复。
 
-投影返回 `operations` 数组，键必须匹配入队时捕获的策略前缀；所需命令和脚本版本须在注册投影时声明。唯一合法空计划是 `{"operations":[],"noop":true}`。
+默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 调度预算，余下身份延后。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
 
-| 操作 | 必填字段 |
-| --- | --- |
-| `set` | `key`、字符串 `value`、`expiry` |
-| `json_set` | `key`、JSON `value`、`expiry`；替换 JSON 根，需要目标提供 `JSON.SET` |
-| `delete` | 非空 `keys` 数组 |
-| `script` | 已注册的 `name`、`version`、`keys`、`args`；投影放行 `name@version` |
+## 容量、retention 与运维
 
-`expiry` 必须明确为 `{"kind":"none"}`、`{"kind":"absolute","unix_ms":...}` 或 `{"kind":"relative","ms":...}`。绝对期限已过时删除键；相对 TTL 会在重试时重新计算、可能延长有效期，仅在业务允许时使用。
-
-```json
-{"operations":[{"kind":"set","key":"demo:42","value":"tea","expiry":{"kind":"none"}},{"kind":"delete","keys":["demo:obsolete"]}]}
-```
-
-`register_script` 仅接受受限模板，不执行任意上传的 Lua：最多 64 行 `redis.call('SET', KEYS[n], ARGV[n])`，或一个 `KEYS` 参数的 `DEL` / `PERSIST`，或一个 `KEYS`、一个 `ARGV` 参数的 `PEXPIREAT`；下标 1–99。例如：
+共享原子计数器负责预留容量，首次使用作用域或重启后，先在初始化屏障内从活跃行和事务性终态计数重建。普通写入不持有 budget 行锁到 COMMIT；事务/savepoint 回滚归还预留，删除/ACK 释放的容量提交后才供其他事务复用。少量限额配置变更与准入串行。默认每目标 65,536、全库 262,144 活跃行，每行估算字节预算 1,536，终态预留数为活跃限额的四倍。逐票模式按写入率×保留期规划容量；dirty 模式没有逐次终态增长。
 
 ```sql
-SELECT redis_async.register_script('replace', 'v1',
-  $script$redis.call('SET', KEYS[1], ARGV[1])$script$, ARRAY['demo:']);
+SELECT redis_async.configure_limits(
+  '{"active_rows":100000,"active_bytes":153600000,"terminal_rows":2000000,"terminal_bytes":512000000}',
+  'cache');
+SELECT redis_async.set_retention('2 hours','7 days');
+SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-注册投影版本时声明 `allowed_scripts => ARRAY['replace@v1']`，计划再返回引用 `replace` / `v1` 的 `script` 操作。`required_capabilities` 是执行前用 `COMMAND INFO` 检查的命令名。每张票的完整计划在一次检查 fence 的 Lua 调用内执行；运行错误可能留下前面的写入，重试必须可修复。SQL 投影、网络发送、PG 确认分阶段进行，网络 I/O 不占用 PG 事务。
+target 省略/NULL 表示数据库级策略。backpressure 抛 53000；evict_oldest_applied 可清理已超过最短保留下限的成功证明；fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
 
-| 资源 | 限制 / 默认值 |
-| --- | --- |
-| 同一身份每批吸收到期票 | 最多 128 张；目标、投影版本、激活代、策略和逻辑键须匹配 |
-| 每目标调度 | 最多一个在途 batch，其他身份和目标轮转 |
-| 每票计划 | 128 项、512 条展开命令、256 KiB 投影、1 MiB 编码请求 |
-| logical key | 1,024 字节 |
-| `enqueue_batch` / 单次等待 | 最多 1,024 张票 |
-| 投影 / 连接 / 借用至执行总截止 | 100 ms / 2 s / 2 s |
-| 等待时限 | 默认 200 ms，最大 30 s，使用单调时钟 |
-| 确定事件错误 | 10 次进入 dead；网络和响应不确定改为目标退避 |
+applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；完整过期分区利用事务性日计数直接 DROP，无需扫描整区。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
 
-同键不同版本不合并；旧版存在死信时，新版等待原票重放或明确退休。这些是工作量上限，不是吞吐或延迟承诺。
+- 暂停：set_enabled(target,false) 或 set_database_delivery(false)，提交后 wait_quiescent(token)。旧 writer 不可联系时可能无法完成屏障；已安全暂停的目标在调整池/凭据后仍保持 sealed。没有未隔离 writer 时，离线 stop 可在 SQL 内封印，无需运行 worker。
+- 停启：request_worker_stop / wait_worker_stopped，然后按需移出 allowlist；显式 request_worker_start 才恢复 stopped 投递。超额库调度为实际 dirty/探测工作平滑排空并轮转，不每 5 秒强杀。
+- 修复：stats、dead_letter、管理员专用 dead_letter_detail / dirty_dead_letter 提供诊断。修复后 replay_dead_letter；明确放弃用 retire_receipts(tickets,reason) 或 retire_dirty(target,reason)，必须先确认暂停。retire_target 要求没有未完成工作。
+- 观测：stats(target).limits 包含池配置、采样的实时连接数、投影/Redis 延迟、累计 applied/coalesced/batches/reconnects/clean/config_errors，以及互斥的入队到 ACK 延迟桶；不是精确提交时间延迟。database_stats 提供 worker 时间、SPI abort、容量和 retention。cleanup/SPI abort 计数针对当前 postmaster 生命周期，其他持久累计计数跨重启。quota.ready 标识是否已重建，usage 包括开放事务的容量预留。池指标约每秒采样；冷缓存/淘汰警告计数针对当前池。pg_monitor 只有脱敏聚合，不暴露集群 allowlist、凭据或原始逻辑键。
+- 恢复升级：逻辑 dump 只携带配置，不携带队列、dirty、回执、runtime、身份或启用意图；恢复后显式回填并启用。SQL 用 ABI 判断兼容性。增量 UPDATE 可在暂停、封印、停止/移除 sender 并取得独占所有权后保留 pending/dead 工作；替换已加载动态库仍需停止 PG。DROP 要求工作清空且 sender 已封印停止。提升前隔离旧主。
 
-## 运维
-
-- 暂停：`set_enabled(name,false)`，提交后等待 `wait_quiescent(token)`。旧会话需已被有效屏障隔离；无法联系目标时可能超时。
-- 观测：`stats()` 默认最多返回 16 个在用目标，传名称也可查退休目标；`database_stats()` 提供全库配额、worker 启动/最近 sweep 和发现延迟。监控最老 pending、下次重试、失败、dead 和容量。`pg_monitor` 只能查脱敏聚合，不能读原表或 logical key。
-- 重放与退休：修复事件错误后用 `replay_dead_letter(target,max_rows)` 重放该目标原票，默认 100、最多 1,000。明确放弃用 `retire_receipts(receipts,reason)`，须先完成暂停屏障；原因满足 `^[a-z][a-z0-9_]{0,63}$`。空的已暂停目标可用 `retire_target(target,reason)` 退休，名称不可复用。
-- 轮换：原子替换凭据文件并 `reload_credentials()`，只使材料变化的目标重连。更换服务身份必须创建新目标名。
-- 卸载/离线升级：先停止新入队，处理或明确退休积压；提交 stop 并等 stopped，再移出 allowlist、reload 后操作。
-- **提升新主前先隔离旧主的 Redis 写路径。** 逻辑恢复生成新安装身份，保持 paused，不带旧回执。
-
-队列有硬配额。入队同时预留未来终态回执空间；耗尽或并发预留冲突会报 `53000`，业务事务整体失败，不静默丢弃 pending/dead。容量使用 `configure_limits('{"active_rows":...,"active_bytes":...,"terminal_rows":...,"terminal_bytes":...}',target)` 配置，省略 target 为全库。容量分 16 个预留桶，竞争或碎片可能保守报 `53000`，需重试整个业务事务。默认 active 每目标 65,536 行、每库 262,144 行，估算字节预算为行预算 ×1,536；terminal 行预算为 active 的四倍，每票在入队时预留 256 字节。WAL、索引、autovacuum 和膨胀需另留磁盘空间。
-
-管理员可在当前数据库配置终态保留期：
-
-```sql
-SELECT redis_async.set_retention(applied => interval '48 hours', retired => interval '14 days');
-SELECT redis_async.database_stats()->'retention';
-```
-
-默认 applied **24 小时**、retired **7 天**，从 `terminal_at` 起算。要求正且有限的时长，不接受日历月/年；天换算为固定 24 小时。配置同事务提交，并随逻辑配置备份恢复。缩短窗口会在下一次有界清理时作用于已有终态时间，因此可能使原本保留中的证明过期；延长不能找回已删除证明。每轮每种终态最多删 100 行，暂停/停止 sender 可能延后清理，因此保留期不是精确删除期限。清理后为 unknown；pending、retry、dead 不按该配置过期。
-
-### 离线更新扩展
-
-停止新入队，处理或明确退休积压；提交 stop 并等 stopped，移出 allowlist 并 reload。停止 PostgreSQL，安装匹配 major/CPU 的库及 SQL 后重启，在每个使用此扩展的库通过包内迁移执行 `ALTER EXTENSION pg_redis_async UPDATE;`。核对配置后重新加入 allowlist 并显式启动投递。共享该库的所有数据库均升级后才恢复 sender。SQL 升级保留目标身份、回执、策略和配额；不要在线覆盖已加载的动态库。
-
-## 开发与发布
-
-源码构建使用 Rust **1.99.1**、`cargo-pgrx` **0.20.1**、匹配的 Clang/libclang 和所选 PostgreSQL major 的服务端头文件。Cargo feature 从 `pg15`、`pg16`、`pg17`、`pg18`、`pg19` 中选择一个，默认 `pg18`。下面以 `PATH` 中的 PG18 为例：
+## 开发
 
 ```sh
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
-cargo fmt --all --check
-cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
 cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
 uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
+uv run --script tests/integration.py --package target/package --benchmark-case B01 --benchmark-seconds 60 --benchmark-output /tmp/pgra-b01.json
 ```
 
-夹具先在独立数据库运行 [pgTAP SQL 契约用例](tests/tap)，覆盖注册、事务/savepoint、权限、精确回执、配额和控制 token；使用 Perl 标准 `prove` 与 `psql` 执行。pgTAP 仅用于测试，安装匹配的 `postgresql-<major>-pgtap` 包即可；从 pgTAP 源码构建时，也可通过 `--pgtap-sql /path/to/pgtap.sql` 指定生成的 SQL。`--upgrade-from /path/to/previous-payload` 可同时验证私有集群离线换库及 SQL 升级。`--sql-only` 仅运行数据库契约，不需要 Docker 或 Redis。
+pg15–pg19 只选择一个 Cargo feature。harness 复制 PG 到私有安装，以 prove/psql 运行 pgTAP，再启动两个真实独立的一次性 Redis 和故障代理；不接受外部连接串。Docker、OpenSSL、Perl、pgTAP、uv 只是测试依赖，pgTAP 不是运行依赖。--upgrade-from 增加离线旧包升级场景。[验收要求](docs/acceptance.md)和[设计评审](docs/design-review-spec.md)保存用例与测量目标，不是已通过记录；本次评审实现仍待执行矩阵。
 
-需要断网、丢回复、并发连接、worker 崩溃恢复和主备提升的用例仍使用两个 Redis 容器与受控代理。夹具复制私有 PostgreSQL 安装并创建一次性集群，不接收已有数据库连接串、不向宿主 PostgreSQL 安装文件。测试需要 Docker、OpenSSL、Perl、pgTAP 和 `uv`。[验收要求](docs/acceptance.md)按用例列出前置条件、步骤和预期结果，不记录执行结果。
-
-[CI](.github/workflows/ci.yml) 验证五种 PostgreSQL major 与两种架构的全部十个组合，并对解包后的 DEB 运行验收。`scripts/package.sh` 从 pgrx 暂存目录生成 DEB、二进制压缩包、构建清单和校验和；CI 同时上传完整 target bundle。标签必须匹配 Cargo 版本，版本标签流程在同样验收通过后才发布包。跨 PostgreSQL major 升级需要对应 major 的新包。
-
-Homebrew LLVM 构建可能需要 `CLANG_NO_DEFAULT_CONFIG=1`、`SDKROOT="$(xcrun --show-sdk-path)"` 和指向 LLVM `lib` 的 `LIBCLANG_PATH`。不同 PostgreSQL major/CPU 架构的动态库不可混用。
+[Actions](.github/workflows/ci.yml) 定义十个 PG/架构组合的构建测试。package.sh 生成 DEB、归档、manifest 与校验和；tag 发布使用同一包布局并要求版本与 Cargo 一致。不跨 PG major/CPU 架构复用动态库。Homebrew LLVM 构建可能需要 CLANG_NO_DEFAULT_CONFIG、SDKROOT、LIBCLANG_PATH。
 
 ## 许可证
 

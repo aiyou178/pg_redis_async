@@ -46,7 +46,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | A11 | 代理可在 Redis 执行后扣住回复；投影可重试 | Redis 已执行后丢回复；同时再提交新状态，重试并直读值/TTL | 未拿回复的票不提前 applied；重复替换/删除和脚本幂等，最新状态收敛；不出现重试计数器副作用 |
 | A12 | 代理可延迟写入与 epoch 安装；管理员已初始化持久 fence | 旧连接请求延迟至新连接更新后；另丢 fence 安装回复 | 旧会话写被 fence 拒绝，不能覆盖新状态；不明安装不发送业务写，迟到 token 不使旧业务会话复活；否则 O3 未通过 |
 | A13 | 两个独立票；其中一票多操作可部分执行后报错 | 在一票内先做可成功写入、再触发运行错误，另一票执行正常计划；检查完整 Lua 回复；若实现引入 pipeline/MULTI，再分别注入其逐命令/EXEC 内部错误 | 仅完整成功票 applied；不把外层回复当全部成功；部分执行可重试修复。原子组不被其他客户端穿插，但不假定运行错误会回滚 |
-| A14 | 可清脚本缓存、限制命令/模块；可修复 poison 投影 | 清 SCRIPT cache、禁用模块/命令、制造 WRONGTYPE/投影异常 | NOSCRIPT 受控重载；确定错误按身份到 dead，无错误 ack；健康身份/目标继续；修复并只重放指定目标票 |
+| A14 | 可清脚本缓存、限制命令/模块；可修复 poison 投影 | 清 SCRIPT cache、禁用模块/命令、制造 WRONGTYPE/投影异常 | NOSCRIPT 受控重建会话并重载；确定错误按身份到 dead，无错误 ack；健康身份/目标继续；修复并只重放指定目标票 |
 | A15 | 原入队连接和同库同登录的另一池连接 | 收集票后 COMMIT，将连接还池，用同数据库另一池连接等待 | 精确 A/B 票可查；无连接局部依赖。空数组/非法票参数报错；同事务等待、RR/Serializable 明确拒绝 |
 | A16 | 各回执状态可构造；有独立取消连接和可控唤醒 | 覆盖 pending、dead、retired、`unknown(reason=not_found)`（包括终态已被清理的票）；wait 超时/取消及丢唤醒 | 只有全 applied 成功；terminal 与 timeout 可区分；单快照联合查表可见后续 ack；取消不撤销业务，unknown 不伪装成功 |
 | A17 | B 曾获准写入；A 健康；B 可暂时断网 | 暂停 B 提交后立即检查，再等具体 generation quiescent；继续向 A/B 入队 | 暂停后不取新 B batch；返回 quiescent 前允许已有 in-flight，之后旧 B 会话无有效写；A 继续，B 行保留，resume 无新业务写即可恢复 |
@@ -56,7 +56,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | A21 | 多个允许库；worker slot 可受控耗尽；持久 stop 已提交 | launcher 重启/slots 满、数据库 stop 后全 PG 重启、数据库掉线 | allowlist 自主发现但尊重持久 stopped；不重复活动 sender；显式 start 后恢复，无永久 processing；发现失败可观测 |
 | A22 | 物理备库；可确认 WAL replay LSN；可隔离并停止旧主 | PG recovery/standby 启动；先隔离旧主再提升；对照不隔离旧主的禁止场景 | recovery 无 Redis 写；提升后仅新主发；运行手册要求隔离证据，不能宣称扩展自动防双主。异步复制缺失事务后触发重建流程 |
 | A23 | 独占 Redis 键空间及可恢复的 PG/Redis 测试备份 | Redis 重启/清空、PG 恢复旧备份，各有 applied 历史票 | 历史 applied 不冒充当前完整缓存；用新票回填并处理孤儿。旧备份客户端票作废；无全库 FLUSHDB |
-| A24 | 多并发 DML 连接；小行/字节配额；B 可长期离线 | 多并发入队（含 `enqueue_batch`）达到目标/DB 硬配额，含 savepoint rollback；B 长期离线 | 配额并发安全且无单行锁串行瓶颈；超限 DML 整体失败，双目标无半提交；不静默丢 pending/dead；健康目标共享容量风险可观测 |
+| A24 | 多并发 DML 连接；小行/字节配额；B 可长期离线 | 多并发入队（含 `enqueue_batch`）达到目标/DB 硬配额，含 savepoint rollback；B 长期离线 | 配额并发安全且无单行锁串行瓶颈；backpressure 下超限 DML 整体失败，双目标无半提交；另测 evict_oldest_applied 最短保留和 fail_open_resync 的空票/持久重建标志；不静默丢已有 pending/dead；健康目标共享容量风险可观测 |
 | A25 | 不同终态时间；pending/retry/dead 与长等待并存 | 人工推进清理期限，构造长等待、dead 和未到期票，持续触发 `receipt_terminal` 清理 | 保留窗口兑现；只清到期终态，dead/pending/retry 不清；清理后仅更新时间型观测边界，旧票统一返回 `unknown(reason=not_found)`；清理有界且无额外墓碑表膨胀 |
 | A26 | app、stranger、receipt-reader、monitor、sender 角色分离 | 普通角色尝试任意 enqueue/目标/脚本、原表 DML、跨主体票查询；`pg_monitor` 查 `stats` 与原表；RLS 与 definer 搜索路径攻击 | 最小授权生效；监控角色仅可查 `stats` 不可见 `logical_key`；无秘密泄漏；`SECURITY DEFINER` 触发器以 `session_user` 归属并允许跨池等待 |
 | A27 | 消费者自建触发器及版本化投影；可并发分页回填 | 消费者自管触发器/投影函数与 logical-key 生命周期，订阅或版本变更期间并发回填，计划超限 | 扩展不猜业务规则；消费者为每个显式目标和需要失效的 key 产生精确票；超限明确失败不截断；回填完成与已应用是两个判据 |
@@ -64,8 +64,8 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | A29 | 存在活跃 sender/未终结工作；可安全销毁一次性库 | 卸载/升级前检查存量与投影版本；销毁测试库并重新启动 launcher | 未终结工作/活跃连接时禁止危险卸载；停、隔离、移除发现后可安全 drop，不自动重连旧测试目标 |
 | A30 | 并发查票连接；密集 ack；可逻辑恢复到新库 | 高并发 ack 迁移 `outbox_active -> receipt_terminal` 时持续执行 `receipt_status`/`wait_synced`；另测 `pg_dump` 逻辑恢复到新库 | 单快照查票全程零假 `unknown`；逻辑恢复的新库默认 inert、不自动向旧目标发送，也不带入旧库有效回执 |
 | A31 | 独占 A/B；可用 CLIENT LIST/KILL；min=0 和多连接池 | min/max 配置、相同值、NULL/负值/越界、savepoint rollback、仅 B 缩容、杀死连接；用 CLIENT LIST 观察实际连接 ID；设置 min=0，停止所有 enqueue，等待 60 秒空闲窗口及 5 秒检查周期后再入队 | min/max 生效且有界、健康连接复用、B 旧连接关闭而 A epoch 不变；min=0 可按需连接；修复不突破上限；多连接下丢回复/迟到写入仍 fencing；无新写入时池仍回收超出 min 的空闲连接，重新入队可按需补连且不安装旧 epoch |
-| A32 | 管理员/普通角色；终态及活跃状态；可逻辑 dump/restore | 设置/回滚保留窗口，终态跨过独立窗口，缩短/延长、逻辑 dump/restore；覆盖零值、负值、NULL、无限值、日历月/年和清理 batch 边界 | applied/retired 独立过期，清理后 unknown，不删 pending/retry/dead；预算准确；配置恢复但 sender 惰性；无限/日历月及非正值拒绝；普通角色不可修改；回滚恢复旧配置；每种终态每轮最多清理 100 行；增长窗口不能恢复已删除证明 |
-| A33 | 匹配 major/CPU 的 0.0.1 与 0.0.2 包；allowlist 为空或已安全移除 | 私有安装先启动 0.0.1，明确退休积压并保留回执/配额，停止后换 0.0.2 库并执行 SQL 升级 | 版本匹配、目标/终态回执/授权/配额保留；旧目标默认池 1/1；新管理 API 非 PUBLIC；不自动恢复投递 |
+| A32 | 管理员/普通角色；终态及活跃状态；可逻辑 dump/restore | 设置/回滚保留窗口，终态跨过独立窗口，缩短/延长、逻辑 dump/restore；覆盖零值、负值、NULL、无限值、日历月/年和清理 batch 边界 | applied/retired 独立过期，清理后 unknown，不删 pending/retry/dead；预算准确；配置恢复但 sender 惰性；无限/日历月及非正值拒绝；普通角色不可修改；回滚恢复旧配置；清理从 1,000 行自适应至 10,000 行/轮，软时间预算可配置；完整过期日分区可 DROP；增长窗口不能恢复已删除证明 |
+| A33 | 匹配 major/CPU 的旧布局包与当前 ABI2 包；allowlist 为空或已安全移除 | 私有安装先启动旧布局，保留 pending/dead/终态与配额，暂停封印停止后换当前库并执行 SQL 升级 | 版本匹配、目标/终态回执/授权/配额保留；旧目标默认池 1/1；新管理 API 非 PUBLIC；不自动恢复投递 |
 
 ## 构建、打包与升级用例
 
@@ -75,7 +75,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | P02 | pgrx 暂存产物与打包脚本 | 生成 DEB、tar.gz、BUILD.json、SHA256SUMS；解包并核对路径和内容 | 文件名与清单版本一致；库/SQL/control 与暂存内容一致；包含适用升级 SQL |
 | P03 | 匹配与不匹配的 PG major/minor、CPU 测试环境 | 先校验 checksum，再执行归档安装器；分别使用过低 minor、错误 major 和错误 CPU | 匹配环境正确安装；不匹配环境在写文件前拒绝；不向宿主现有 PG 安装文件 |
 | P04 | Cargo.toml、Cargo.lock 与版本标签 | 校验一致标签；再尝试不匹配标签 | 一致时允许构建；不匹配时发布流程在构建/上传前失败 |
-| P05 | 0.0.1 私有安装，已安全停止且工作已处理或明确退休 | 停机替换动态库；重启；执行 0.0.1→0.0.2 SQL 升级；再检查权限和配置 | 目标身份、终态回执、策略、配额保留；池默认 1/1；新接口非 PUBLIC；不会自动恢复投递；新库与新 SQL 版本一致 |
+| P05 | 旧布局私有安装，已安全封印停止，保留 pending/dead 工作 | 停机替换动态库；重启；执行到当前 ABI 的 SQL 升级；再检查权限和配置 | 目标身份、终态回执、策略、配额保留；池默认 1/1；新接口非 PUBLIC；不会自动恢复投递；新库与 SQL schema ABI 兼容 |
 | P06 | CI 提取后的 DEB，真实 A/B 服务 | 以该 DEB payload 执行 SQL 与真实服务用例，再生成发布附件 | 验收加载的是待交付库；附件 checksum、构建清单和 payload 对应；不能用另一产物的结果替代 |
 
 ## 性能与容量要求
@@ -97,3 +97,44 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | 安装器兼容性 | [test_packaging.py](../tests/test_packaging.py) | 覆盖版本、major、CPU 拒绝行为 |
 
 执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A33 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
+
+## 设计评审回归用例 R01–R11
+
+以下要求对应 [design-review-spec.md](design-review-spec.md)，不是通过记录。SQL 状态机优先放入 pgTAP，网络/并发/主备必须用真实服务。测试程序中的单个场景不能替代同一行其他故障分支。
+
+| ID | 操作与前置条件 | 预期结果 | 自动化入口/需扩展分支 |
+| --- | --- | --- | --- |
+| R01 | broken v1 到 dead，激活 v2、同键新票，保留原 dead | v2 可取/应用；旧 dead 不阻塞；过期 revision 不可重放覆盖 v2 | 007_review_contracts.sql 的 SQL 取批断言；实际 Redis 的 v2 值须同时核对 |
+| R02 | 64 个 backend 入队并持有事务 300 ms，同时投递早先积压；部分回滚 | 无错误的 53000、无 ACK lock timeout/死锁，提交/回滚后计数准确 | review.py 的 64 方 barrier；再测 100/1,000 writers 容量配置 |
+| R03 | A/B replay、finish、clean、configure_limits 并行 | 无 AB-BA；共享容量、状态与 logged 表一致 | review.py 多连接；额外覆盖 retire/config 同批并发 |
+| R04 | ACK/net/secret SPI 更新注入 abort、锁超时；网络 task panic、坏 metadata | 未确认不假 ACK、50–250 ms 本地退避、凭据 cache 只在提交后更新、稳定错误与 SPI abort 指标 | review.py ACK/net/secret trigger 和坏 metadata 注入；io.rs 含 JoinError/self-pipe 用例，须分别执行 |
+| R05 | 物理 standby 含 allowlist；有效库加 >63 字节/超额兄弟条目；SIGHUP/start | standby 无 sender fork storm；有效库继续；资格退避有界且可重置 | topology.py / review.py；不同维护库存在性/权限故障需单独配置 |
+| R06 | 原生与 Lua ERR 包裹 OOM/READONLY/NOPERM、maxclients/CROSSSLOT/未知代理错误，包括 fence GET ACL | 目标退避，健康票不增长 event_attempts、不变 dead；ACL 与 fenced 区分 | delivery.rs 单元场景、review.py RESP/真实 Redis OOM/replica/ACL 故障；Redis 各版本仍逐项要求 |
+| R07 | hostname、min=4、20 ms RTT，停止新入队等待补连；重复投递 | 四个闲连接持续驱动；无 dns_pending；热连接单身份只有 EVALSHA，无 checkout EVAL/重复 COMMAND | review.py / pooling.py；pipeline 的包级 RTT 另测，不由命令计数推断 |
+| R08 | 已 quiescent 后调池/凭据/安全；先移 allowlist 再离线 stop；带 queued/dead 升级 | 已安全 seal 保持；无未隔离 writer 时无需 worker 也可 seal；升级不要求清空工作 | 007_review_contracts.sql、upgrade.py/sql；实际曾写入会话仍需网络 barrier |
+| R09 | STABLE 调 VOLATILE 写 helper；缺函数/摘要/权限/异常/超时/NULL/超大/非法计划 | READ ONLY 阻写、各稳定诊断码正确、timeout 不泄漏、配置错另计 config_errors | review.py 的真实诊断场景、007 SQL、plan.rs；所有诊断分支分别断言 |
+| R10 | CONFIG ACL 禁止、0400 symlink、password-only AUTH、mTLS；显式 allkeys/cache mode；丢 bootstrap 回复 | 配置模式生效、无降级；严格模式仍失败关闭；cache 模式持久 resync_required、弱保证可见 | review.py managed_cache / mutual_tls；过期/错误客户端证书和 bootstrap 丢回复仍须分别覆盖 |
+| R11 | 六个业务库、max_workers=2；先一忙五闲，再三忙 | 无固定 5 秒 SIGTERM；待派发库公平获得服务；已派发 batch 平滑结束；闲库周期探测 | review.py many_databases + topology.py；长 batch drain/slot 完全耗尽另测 |
+
+## 性能测量 B01–B06
+
+入口使用同一个私有 PG/双 Redis 生命周期，不允许外部连接：
+
+```sh
+uv run --script tests/integration.py --package target/package \
+  --benchmark-case B01 --benchmark-seconds 60 --benchmark-rtt-ms 0.5 \
+  --benchmark-writers 32 --benchmark-output /tmp/pgra-b01.json
+```
+
+输出只写任务产物，记录实际 SHA/PG/Redis/硬件、负载/RTT/持续时间、提交样本与容量峰值，不能把目标值写作实测值。基准 driver 提供无扩展业务库基线、负载、确认延迟样本、容量峰值、WAL、库大小和采样 CPU；不同 writers/RTT、1h/24h、黑洞/慢投影和长短事务可用参数选择。仍需按下述要求完整运行并结合流量/OS 观察，才能宣称某项通过。
+
+| ID | 负载 | 必须观察 / 目标 |
+| --- | --- | --- |
+| B01 | 独立键、1–32 writers、0.5 ms 与 10 ms RTT，对比无扩展 PG | sustained applied keys/s、commit-to-ack p50/p95/p99、CPU、RTT/batch；0.5 ms 下目标 ≥2,000 keys/s，目标不是能力承诺 |
+| B02 | 10k updates/s、100 hot keys、断网 30 秒后恢复 | dirty_set 基数≤100、零 53000、drain 时间；driver 以 10k/s 为目标节流，未达到实际速率时不能声称完成该分支 |
+| B03 | 500 tickets/s、applied retention 1h 与 24h、配置足够容量 | 至少覆盖完整窗口达到 equilibrium，清理吞吐≥2倍入队，磁盘/WAL/autovacuum 有界；短跑不能证明 retention 稳态 |
+| B04 | 100 writers，短事务与 500 ms 事务 | 零错误容量拒绝/死锁/ACK timeout；额外 enqueue p99 <1 ms 目标，分别测基线与扩展 |
+| B05 | A 1 ms 健康，B 黑洞与 B 100 ms 投影分别测试 | A p99 commit-to-ack 退化在预先声明预算内；网络线程持续前进；不以 A 只提交无 ACK 证明隔离 |
+| B06 | 64 waiters、200 tx/s | latch 带来的确认后 wake 额外延迟目标<5 ms，PG CPU 相对轮询下降；不能用入队时间代替真实提交时间 |
+
+基准维度参数：`--benchmark-rtt-ms`（B 代理双向应用延迟）、`--benchmark-writers`、`--benchmark-retention-hours 1|24`、`--benchmark-isolation blackhole|slow_projection`、`--benchmark-hold-ms 0|500`。默认执行无扩展业务库基线，可用 `--benchmark-no-baseline` 显式跳过并在报告保留缺失标记。B06 分别记录客户端提交返回至确认、PG terminal_at 至 waiter 返回，两者均有采样与时钟/传输边界，不是内核精确提交时间。

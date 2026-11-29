@@ -48,7 +48,17 @@ def rejected(match=None):
         raise AssertionError("expected PostgreSQL rejection")
 
 
-def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
+def run(
+    package,
+    image,
+    pgtap_sql=None,
+    sql_only=False,
+    upgrade_from=None,
+    benchmark_case=None,
+    benchmark_seconds=60,
+    benchmark_output="benchmark.json",
+    benchmark_options=None,
+):
     root = Path(tempfile.mkdtemp(prefix="pgra-"))
     sock = root / "s"
     sock.mkdir()
@@ -118,6 +128,7 @@ def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
                 "max_prepared_transactions": "8",
                 "max_worker_processes": "8",
                 "log_min_messages": "warning",
+                "max_connections": "220",
             }.items():
                 conf.write(f"\n{k} = {literal(v)}\n")
         pgctl("start")
@@ -303,7 +314,7 @@ def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
             [ports[0]],
         )
         c.execute(
-            "SELECT redis_async.configure_target('b','127.0.0.1',%s,3,'disabled',NULL,NULL,'b')",
+            "SELECT redis_async.configure_target('b','localhost',%s,3,'disabled',NULL,NULL,'b')",
             [relay.port],
         )
         c.execute(Path(__file__).with_name("consumer.sql").read_text())
@@ -365,9 +376,50 @@ def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
             "PASS inert installation, explicit targets, verified TLS/auth/select and exact wait",
             flush=True,
         )
+        if benchmark_case:
+            from benchmarks import benchmark
+
+            benchmark(
+                benchmark_case,
+                benchmark_seconds,
+                benchmark_output,
+                connect,
+                c,
+                redis,
+                relay,
+                enqueue,
+                wait,
+                **(benchmark_options or {}),
+            )
+            c.close()
+            return
         from pooling import pooling
 
         pooling(c, q, enqueue, wait, redis)
+        from review import (
+            review,
+            sql_faults_and_projection,
+            managed_cache,
+            many_databases,
+        )
+
+        from review import (
+            real_infrastructure_errors,
+            metadata_and_net_aborts,
+            projection_diagnostics,
+            mutual_tls,
+        )
+
+        review(c, connect, q, enqueue, wait, redis, relay, configure_allow)
+        real_infrastructure_errors(c, q, enqueue, wait, redis)
+        metadata_and_net_aborts(c, q, enqueue, wait, relay)
+        sql_faults_and_projection(
+            c, connect, q, enqueue, wait, redis, control, quiescent
+        )
+        managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds)
+        projection_diagnostics(c, q, enqueue, wait, control, quiescent)
+        mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls)
+        many_databases(c, connect, redis, relay)
         with connect(auto=False) as early:
             small = enqueue(early, "a", "one")
             big = enqueue(c, "a", "one")
@@ -472,7 +524,7 @@ def run(package, image, pgtap_sql=None, sql_only=False, upgrade_from=None):
         )
         assert status("b", hold) == "retired"
         c.execute(
-            "UPDATE redis_async.receipt_terminal SET terminal_at=now()-interval '8 days' WHERE seq=%s",
+            "SELECT demo.backdate_receipts(interval '8 days',ARRAY[%s]::bigint[])",
             [hold],
         )
         until(lambda: status("b", hold) == "unknown")
@@ -597,6 +649,21 @@ if __name__ == "__main__":
         type=Path,
         help="Previous 0.0.1 package for a private offline binary/SQL upgrade test",
     )
+    ap.add_argument(
+        "--benchmark-case", choices=["B01", "B02", "B03", "B04", "B05", "B06"]
+    )
+    ap.add_argument("--benchmark-seconds", type=int, default=60)
+    ap.add_argument("--benchmark-output", default="benchmark.json")
+    ap.add_argument("--benchmark-rtt-ms", type=float, default=0.5)
+    ap.add_argument("--benchmark-writers", type=int)
+    ap.add_argument("--benchmark-retention-hours", type=int, choices=[1, 24], default=1)
+    ap.add_argument(
+        "--benchmark-isolation",
+        choices=["blackhole", "slow_projection"],
+        default="blackhole",
+    )
+    ap.add_argument("--benchmark-no-baseline", action="store_true")
+    ap.add_argument("--benchmark-hold-ms", type=int, default=500)
     args = ap.parse_args()
     run(
         args.package.resolve(),
@@ -604,4 +671,15 @@ if __name__ == "__main__":
         args.pgtap_sql,
         args.sql_only,
         args.upgrade_from.resolve() if args.upgrade_from else None,
+        args.benchmark_case,
+        args.benchmark_seconds,
+        args.benchmark_output,
+        {
+            "rtt_ms": args.benchmark_rtt_ms,
+            "writers": args.benchmark_writers,
+            "retention_hours": args.benchmark_retention_hours,
+            "isolation": args.benchmark_isolation,
+            "baseline": not args.benchmark_no_baseline,
+            "hold_ms": args.benchmark_hold_ms,
+        },
     )

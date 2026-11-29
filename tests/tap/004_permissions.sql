@@ -7,7 +7,7 @@ SELECT throws_ok($$SELECT * FROM redis_async.outbox_active$$, '42501', NULL, 'ap
 SELECT throws_ok($$SELECT redis_async.request_worker_stop()$$, '42501', NULL, 'application cannot stop a worker');
 RESET SESSION AUTHORIZATION;
 SET SESSION AUTHORIZATION stranger;
-SELECT throws_ok(format('SELECT * FROM redis_async.receipt_status(ARRAY[(''a'',%s)::redis_async.receipt])',:owned), '42501', 'receipt belongs to another role', 'another login role cannot inspect the receipt');
+SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:owned)::redis_async.receipt])), 'unknown', 'unauthorized receipt has the same result as missing');
 SELECT throws_ok($$SELECT * FROM redis_async.outbox_active$$, '42501', NULL, 'unrelated roles cannot inspect payloads');
 SELECT throws_ok($$SELECT redis_async.enqueue('a','item','unauthorized')$$, '42501', NULL, 'enqueue execution is explicitly granted');
 RESET SESSION AUTHORIZATION;

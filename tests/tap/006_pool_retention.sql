@@ -44,7 +44,7 @@ SELECT redis_async._finish('a',ARRAY[:applied_seq]::bigint[],'applied',NULL) \gs
 SELECT (redis_async.enqueue('a','item','retention_retired')).seq AS retired_seq \gset
 SELECT redis_async._finish('a',ARRAY[:retired_seq]::bigint[],'retired','fixture') \gset
 SELECT (redis_async.enqueue('a','item','retention_pending')).seq AS pending_seq \gset
-UPDATE redis_async.receipt_terminal SET terminal_at=statement_timestamp()-interval '3 hours' WHERE seq IN (:applied_seq,:retired_seq);
+SELECT demo.backdate_receipts(interval '3 hours',ARRAY[:applied_seq,:retired_seq]::bigint[]) \gset
 SELECT is(redis_async._clean(),0,'longer configured windows keep both terminal states');
 SELECT redis_async.set_retention('1 hour','4 hours') \gset
 SELECT is(redis_async._clean(),1,'shorter applied window affects existing terminal timestamps only');
@@ -62,8 +62,8 @@ SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:retry_seq):
 SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:dead_seq)::redis_async.receipt])),'dead','old dead work never expires');
 SELECT redis_async.enqueue_batch('a','item',ARRAY(SELECT 'bounded_'||n FROM generate_series(1,105) n)) \gset
 SELECT redis_async._finish('a',array_agg(seq),'applied',NULL) FROM redis_async.outbox_active WHERE logical_key LIKE 'bounded_%' \gset
-UPDATE redis_async.receipt_terminal SET terminal_at=statement_timestamp()-interval '2 hours' WHERE target='a' AND state='applied';
-SELECT is(redis_async._clean(),100,'one cleanup bounds the applied deletions to 100');
-SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied'),5::bigint,'bounded cleanup retains remaining expired rows for another sweep');
+SELECT demo.backdate_receipts(interval '2 hours',array_agg(seq)) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied' \gset
+SELECT is(redis_async._clean(),105,'adaptive cleanup removes a small expired backlog');
+SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied'),0::bigint,'adaptive cleanup drains eligible rows');
 SELECT * FROM finish();
 ROLLBACK;

@@ -1,524 +1,168 @@
-SET LOCAL search_path = pg_catalog, redis_async, pg_temp;
-
-CREATE FUNCTION redis_async._settings ()
-  RETURNS jsonb
-  LANGUAGE sql
-  STABLE
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  SELECT
-    jsonb_build_object('desired', d.desired, 'generation', d.generation, 'sealed', d.sealed, 'reload', d.reload_generation, 'targets', coalesce((
-        SELECT
-          jsonb_agg(jsonb_build_object('name', t.name, 'host', t.host, 'port', t.port, 'db', t.db, 'tls', t.tls, 'server', t.server_name, 'cred', t.cred, 'ca', t.ca, 'min_pool_size', t.min_pool_size, 'max_pool_size', t.max_pool_size, 'slot', r.slot, 'gen', r.generation, 'epoch', r.epoch, 'may_write', r.writer_epoch > r.sealed_epoch, 'sealed', r.sealed, 'active', r.enabled
-              AND d.desired = 'active', 'ready', r.retry_at IS NULL
-              OR r.retry_at <= statement_timestamp(), 'fence', '__pg_redis_async:' || d.instance || ':' || _database_oid() || ':' || t.name)
-      ORDER BY r.slot)
-      FROM target t
-      JOIN runtime r ON t.name = r.target
-      WHERE
-        NOT t.retired), '[]'))
-  FROM
-    database_control d
+SET LOCAL search_path=pg_catalog,redis_async,pg_temp;
+CREATE FUNCTION redis_async._settings() RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ SELECT jsonb_build_object('desired',d.desired,'generation',d.generation,'sealed',d.sealed,'reload',d.reload_generation,'targets',coalesce((SELECT jsonb_agg(
+ (to_jsonb(t)-'retired'-'retirement_reason'-'name'-'server_name')||jsonb_build_object('name',t.name,'server',t.server_name,'slot',r.slot,'gen',r.generation,'epoch',r.epoch,'may_write',r.writer_epoch>r.sealed_epoch,'sealed',r.sealed,'active',r.enabled AND d.desired='active','ready',r.retry_at IS NULL OR r.retry_at<=statement_timestamp(),'fence','__pg_redis_async:'||d.instance||':'||_database_oid()||':'||t.name,'token_prefix',d.fence_started) ORDER BY r.slot)
+ FROM target t JOIN runtime r ON r.target=t.name WHERE NOT t.retired),'[]')) FROM database_control d
 $$;
-
-CREATE FUNCTION redis_async._epoch (j jsonb)
-  RETURNS bigint
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  SET synchronous_commit = ON
-  AS $$
-  UPDATE
-    runtime
-  SET
-    epoch = epoch + 1,
-    last_dispatch = clock_timestamp()
-  WHERE
-    target = $1 ->> 't'
-    AND generation = ($1 ->> 'g')::bigint
-    AND slot IS NOT NULL
-  RETURNING
-    epoch
+CREATE FUNCTION redis_async._epoch(j jsonb) RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp SET synchronous_commit=on AS $$
+ UPDATE runtime SET resync_required=resync_required OR EXISTS(SELECT FROM target t WHERE t.name=runtime.target AND t.fence_mode='auto_bootstrap_cache'),epoch=epoch+1,last_dispatch=clock_timestamp(),total_reconnects=total_reconnects+1 WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND slot IS NOT NULL RETURNING epoch
 $$;
-
-CREATE FUNCTION redis_async._secret (j jsonb)
-  RETURNS void
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  UPDATE
-    runtime
-  SET
-    secret_digest = j ->> 'digest',
-    generation = generation + 1,
-    retry_at = NULL
-  WHERE
-    target = j ->> 't'
-    AND generation = (j ->> 'g')::bigint
-    AND secret_digest IS DISTINCT FROM j ->> 'digest'
-$$;
-
--- An unanswered handshake never acquires permission to submit application writes.
-CREATE FUNCTION redis_async._grant_session (j jsonb)
-  RETURNS boolean
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  UPDATE
-    runtime
-  SET
-    writer_epoch = epoch
-  WHERE
-    target = j ->> 't'
-    AND enabled
-    AND generation = (j ->> 'g')::bigint
-    AND epoch = (j ->> 'epoch')::bigint
-    AND (
-      SELECT
-        desired = 'active'
-      FROM
-        database_control)
-  RETURNING
-    TRUE
-$$;
-
-CREATE FUNCTION redis_async._seal (j jsonb)
-  RETURNS void
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  UPDATE
-    runtime
-  SET
-    sealed = generation,
-    sealed_epoch = epoch,
-    net_failures = 0,
-    error_code = NULL,
-    retry_at = NULL
-  WHERE
-    target = j ->> 't'
-    AND generation = (j ->> 'g')::bigint
-    AND epoch = (j ->> 'epoch')::bigint
-    AND (NOT enabled
-      OR (
-        SELECT
-          desired != 'active'
-        FROM
-          database_control))
-$$;
-
-CREATE FUNCTION redis_async._db_seal (g bigint)
-  RETURNS boolean
-  LANGUAGE sql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  UPDATE
-    database_control
-  SET
-    sealed = g
-  WHERE
-    generation = g
-    AND desired != 'active'
-    AND NOT EXISTS (
-      SELECT
-      FROM
-        runtime
-      WHERE
-        slot IS NOT NULL
-        AND sealed != generation)
-  RETURNING
-    TRUE
-$$;
-
-CREATE FUNCTION redis_async._net (j jsonb)
-  RETURNS void
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  a outbox_active;
-  due timestamptz;
+CREATE FUNCTION redis_async._secret_update(j jsonb) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
 BEGIN
-  UPDATE
-    runtime
-  SET
-    net_failures = CASE WHEN j ->> 'err' IS NULL THEN
-      0
-    ELSE
-      least (net_failures + 1, 30)
-    END,
-    total_failures = total_failures + (j ->> 'err' IS NOT NULL)::int,
-    error_code = j ->> 'err',
-    retry_at = CASE WHEN j ->> 'err' IS NOT NULL THEN
-      clock_timestamp() + make_interval(secs => least (30, 0.1 * power(2, least (net_failures, 9))) * (0.8 + 0.4 * random()))
-    END,
-    last_dispatch = clock_timestamp()
-  WHERE
-    target = j ->> 't'
-    AND generation = (j ->> 'g')::bigint
-  RETURNING
-    retry_at
-  INTO
-    due;
-  IF NOT FOUND OR due IS NULL THEN
-    RETURN;
-  END IF;
-  FOR a IN
-  SELECT
-    *
-  FROM
-    outbox_active q
-  WHERE
-    q.target = j ->> 't'
-    AND q.seq IN (
-      SELECT
-        jsonb_array_elements_text(j -> 'ids')::bigint)
-    AND q.state IN ('pending', 'retry')
-  ORDER BY
-    q.seq
-  FOR UPDATE LOOP
-    UPDATE
-      outbox_active
-    SET
-      total_attempts = total_attempts + 1,
-      state = 'retry',
-      reason = j ->> 'err',
-      next_attempt_at = due
-    WHERE
-      target = a.target
-      AND seq = a.seq;
-    IF a.state = 'pending' THEN
-      UPDATE
-        budget
-      SET
-        retry = retry + 1
-      WHERE (scope = ''
-        AND bucket = a.db_bucket)
-        OR (scope = a.target
-          AND bucket = a.target_bucket);
-    END IF;
-  END LOOP;
+ UPDATE runtime SET secret_digest=j->>'digest',sealed=CASE WHEN NOT enabled AND sealed=generation AND writer_epoch=sealed_epoch THEN generation+1 ELSE sealed END,generation=generation+1,retry_at=NULL WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND secret_digest IS DISTINCT FROM j->>'digest';
+ IF FOUND THEN PERFORM _track('@control',0);RETURN true;END IF;
+ RETURN EXISTS(SELECT FROM runtime WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND secret_digest=j->>'digest');
 END
 $$;
-
-CREATE FUNCTION redis_async._take (j jsonb)
-  RETURNS jsonb
-  LANGUAGE sql
-  STABLE
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  WITH head AS MATERIALIZED (
-    SELECT
-      a.*
-    FROM
-      outbox_active a
-      JOIN runtime r ON r.target = a.target
-      CROSS JOIN database_control d
-    WHERE
-      a.target = j ->> 't'
-      AND r.enabled
-      AND r.generation = (
-        j ->> 'g'
-)::bigint
-      AND d.desired = 'active'
-      AND a.state IN (
-        'pending', 'retry'
-)
-      AND a.next_attempt_at <= statement_timestamp(
-)
-      AND NOT EXISTS (
-        SELECT
-        FROM
-          outbox_active older
-        WHERE (
-          older.target,
-          older.projector,
-          older.logical_key
-) = (
-          a.target,
-          a.projector,
-          a.logical_key
-)
-        AND older.revision < a.revision
-)
-    ORDER BY
-      a.next_attempt_at,
-      a.seq
-    LIMIT 128
-),
-first_item AS (
-  SELECT
-    *
-  FROM
-    head
-  ORDER BY
-    next_attempt_at,
-    seq
-  LIMIT 1
-)
-SELECT
-  jsonb_build_object('ids', (
-      SELECT
-        jsonb_agg(h.seq ORDER BY h.seq)
-      FROM head h
-    WHERE (h.projector, h.revision, h.policy, h.logical_key) = (a.projector, a.revision, a.policy, a.logical_key)), 'key', a.logical_key, 'sig', v.signature, 'digest', v.digest, 'ctx', jsonb_build_object('target', a.target, 'version', a.version, 'projection_time', statement_timestamp()), 'prefixes', p.prefixes, 'caps', v.capabilities, 'scripts', coalesce((
-  SELECT
-    jsonb_object_agg(s.name || '@' || s.version, jsonb_build_object('compiled', s.compiled, 'prefixes', s.prefixes))
-  FROM script s
-WHERE (s.name || '@' || s.version) = ANY (v.scripts)), '{}'))
-FROM
-  first_item a
-  JOIN projector_version v ON (v.name,
-    v.version) = (a.projector,
-    a.version)
-  JOIN POLICY p ON p.id = a.policy
-$$;
-
--- INVOKER: consumer SQL runs with the restricted sender's SELECT/EXECUTE and RLS.
-CREATE FUNCTION redis_async._evaluate (j jsonb)
-  RETURNS jsonb
-  LANGUAGE plpgsql
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  f regprocedure;
-  q text;
-  v jsonb;
+CREATE FUNCTION redis_async._secret(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 BEGIN
-  f := to_regprocedure(j ->> 'sig');
-  IF f IS NULL OR encode(sha256 (convert_to(pg_get_functiondef(f), 'UTF8')), 'hex') IS DISTINCT FROM j ->> 'digest' THEN
-    RETURN NULL;
-  END IF;
-  SELECT
-    format('SELECT %I.%I($1,$2)', n.nspname, p.proname)
-  INTO
-    q
-  FROM
-    pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-  WHERE
-    p.oid = f;
-  EXECUTE q INTO v
-  USING j ->> 'key', j -> 'ctx';
-  IF v IS NULL OR octet_length(v::text) > 262144 THEN
-    RETURN NULL;
-  END IF;
-  RETURN v;
-EXCEPTION
-  WHEN query_canceled
-    OR OTHERS THEN
-    RETURN NULL;
+ PERFORM _secret_update(j);
 END
 $$;
-
--- Move exactly the rows returned by DELETE. Bucket accounting and terminal writes commit together.
-CREATE FUNCTION redis_async._finish (t text, ids bigint[], st text, why text)
-  RETURNS int
-  LANGUAGE plpgsql
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  a record;
-  n int := 0;
+CREATE FUNCTION redis_async._grant_session(j jsonb) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ UPDATE runtime SET writer_epoch=epoch WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND enabled AND EXISTS(SELECT FROM database_control WHERE desired='active') RETURNING true
+$$;
+CREATE FUNCTION redis_async._seal(j jsonb) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ UPDATE runtime SET sealed=generation,sealed_epoch=epoch,retry_at=NULL,error_code=NULL WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint AND (NOT enabled OR EXISTS(SELECT FROM database_control WHERE desired<>'active')) RETURNING true
+$$;
+CREATE FUNCTION redis_async._db_seal(g bigint) RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ UPDATE database_control SET sealed=g WHERE generation=g AND desired<>'active' AND NOT EXISTS(SELECT FROM runtime WHERE slot IS NOT NULL AND sealed<>generation) RETURNING true
+$$;
+CREATE FUNCTION redis_async._net(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE due timestamptz;
 BEGIN
-  FOR a IN WITH moved AS (
-    DELETE FROM outbox_active q
-    WHERE q.target = t
-      AND q.seq = ANY (ids)
-      AND (st = 'retired'
-        OR q.state IN ('pending', 'retry'))
-    RETURNING
-      *
-),
-ins AS (
-INSERT INTO receipt_terminal (target, seq, owner_role, state, reason, db_bucket, target_bucket)
-  SELECT
-    target,
-    seq,
-    owner_role,
-    st,
-    why,
-    db_bucket,
-    target_bucket
-  FROM
-    moved
-)
-SELECT
-  *
-FROM
-  moved
-ORDER BY
-  seq LOOP
-    UPDATE
-      budget
-    SET
-      active = active - 1,
-      bytes = bytes - a.cost,
-      retry = retry - (a.state = 'retry')::int,
-      dead = dead - (a.state = 'dead')::int,
-      applied = applied + (st = 'applied')::int,
-      retired = retired + (st = 'retired')::int
-    WHERE (scope = ''
-      AND bucket = a.db_bucket)
-      OR (scope = t
-        AND bucket = a.target_bucket);
-    n := n + 1;
-  END LOOP;
-  RETURN n;
+ UPDATE runtime SET net_failures=CASE WHEN j->>'err' IS NULL THEN 0 ELSE least(net_failures+1,30) END,total_failures=total_failures+(j->>'err' IS NOT NULL)::int,error_code=j->>'err',retry_at=CASE WHEN j->>'err' IS NOT NULL THEN clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(net_failures,9)))*(0.8+0.4*random())) END,last_dispatch=clock_timestamp() WHERE target=j->>'t' AND generation=(j->>'g')::bigint RETURNING retry_at INTO due;
+ IF NOT FOUND THEN RETURN;END IF;
+ UPDATE outbox_active SET state='retry',total_attempts=total_attempts+1,reason=j->>'err',next_attempt_at=due WHERE target=j->>'t' AND seq IN(SELECT jsonb_array_elements_text(coalesce(j->'ids','[]'))::bigint) AND state IN ('pending','retry') AND due IS NOT NULL;
+ PERFORM _track('@ack',0);
 END
 $$;
-
-CREATE FUNCTION redis_async._result (j jsonb)
-  RETURNS void
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  t text := j ->> 't';
-  ids bigint[] := ARRAY (
-    SELECT
-      jsonb_array_elements_text(j -> 'ids')::bigint);
-  a outbox_active;
-  st text;
+CREATE FUNCTION redis_async._take_batch(j jsonb,max_rows integer DEFAULT 128,max_keys integer DEFAULT 32) RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ WITH receipt_head AS MATERIALIZED(
+ SELECT a.target,a.seq,a.projector,a.version,a.revision,a.policy,a.logical_key,0::bigint dirty_gen,a.next_attempt_at,a.created_at FROM outbox_active a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
+ AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
+ AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
+ AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY next_attempt_at,seq LIMIT 256),
+ dirty_head AS MATERIALIZED(
+ SELECT a.target,NULL::bigint seq,a.projector,a.version,a.revision,a.policy,a.logical_key,a.dirty_gen,a.next_attempt_at,a.created_at FROM dirty_set a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
+ AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
+ AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
+ AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY next_attempt_at LIMIT 256),
+ candidates AS(SELECT * FROM receipt_head UNION ALL SELECT * FROM dirty_head),
+ head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active'
+ AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
+ AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
+ AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
+ ORDER BY next_attempt_at,created_at,seq NULLS LAST LIMIT 512),
+ identities AS(SELECT projector,logical_key,min(next_attempt_at) due,min(created_at) age FROM head GROUP BY projector,logical_key ORDER BY due,age LIMIT least(greatest(max_keys,1),128)),
+ selected AS(SELECT h.* FROM head h JOIN identities i USING(projector,logical_key) WHERE (h.revision,h.policy)=(SELECT z.revision,z.policy FROM head z WHERE (z.projector,z.logical_key)=(h.projector,h.logical_key) ORDER BY z.revision,z.created_at,z.seq NULLS LAST LIMIT 1) ORDER BY h.next_attempt_at,h.created_at,h.seq NULLS LAST LIMIT least(greatest(max_rows,1),1024)),
+ grouped AS(SELECT target,projector,version,revision,policy,logical_key,coalesce(jsonb_agg(seq ORDER BY seq) FILTER(WHERE seq IS NOT NULL),'[]') ids,max(dirty_gen) dirty_gen,min(created_at) created_at FROM selected GROUP BY target,projector,version,revision,policy,logical_key)
+ SELECT coalesce(jsonb_agg(jsonb_build_object('ids',a.ids,'identity',jsonb_build_array(a.projector,a.logical_key)::text,'projector',a.projector,'key',a.logical_key,'dirty_gen',a.dirty_gen,'revision',a.revision,'created_at',a.created_at,'sig',v.signature,'digest',v.digest,'digest_mode',v.digest_mode,'ctx',jsonb_build_object('target',a.target,'version',a.version),'prefixes',p.prefixes,'caps',v.capabilities,'scripts',coalesce((SELECT jsonb_object_agg(s.name||'@'||s.version,jsonb_build_object('compiled',s.compiled,'prefixes',s.prefixes)) FROM script s WHERE s.name||'@'||s.version=ANY(v.scripts)),'{}')) ORDER BY a.created_at),'[]') FROM grouped a JOIN projector_version v ON (v.name,v.version)=(a.projector,a.version) JOIN policy p ON p.id=a.policy
+$$;
+CREATE FUNCTION redis_async._take(j jsonb) RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _take_batch($1,128,1)->0 $$;
+-- INVOKER, READ ONLY transaction is established by the native sender. Each call
+-- has its own PL/pgSQL exception subtransaction and structured diagnostics.
+CREATE FUNCTION redis_async._evaluate(j jsonb) RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+#variable_conflict use_column
+DECLARE f record; v jsonb; sig regprocedure;
 BEGIN
-  PERFORM
-  FROM
-    runtime
-  WHERE
-    target = t
-    AND generation = (j ->> 'g')::bigint
-    AND epoch = (j ->> 'epoch')::bigint
-  FOR NO KEY UPDATE;
-  IF NOT FOUND THEN
-    RETURN;
-  END IF;
-  IF j ->> 'err' IS NULL THEN
-    PERFORM
-      _finish (t, ids, 'applied', j ->> 'reason');
-    UPDATE
-      runtime
-    SET
-      last_ack = clock_timestamp(),
-      last_dispatch = clock_timestamp()
-    WHERE
-      target = t;
-    RETURN;
-  END IF;
-  FOR a IN
-  SELECT
-    *
-  FROM
-    outbox_active
-  WHERE
-    target = t
-    AND seq = ANY (ids)
-    AND state != 'dead'
-  ORDER BY
-    seq
-  FOR UPDATE LOOP
-    st := CASE WHEN a.event_attempts >= 9 THEN
-      'dead'
-    ELSE
-      'retry'
-    END;
-    UPDATE
-      outbox_active
-    SET
-      state = st,
-      reason = j ->> 'err',
-      event_attempts = event_attempts + 1,
-      total_attempts = total_attempts + 1,
-      next_attempt_at = clock_timestamp() + make_interval(secs => least (30, 0.1 * power(2, a.event_attempts)))
-    WHERE
-      target = t
-      AND seq = a.seq;
-    UPDATE
-      budget
-    SET
-      dead = dead + (st = 'dead')::int,
-      retry = retry + (st = 'retry')::int - (a.state = 'retry')::int
-    WHERE (scope = ''
-      AND bucket = a.db_bucket)
-      OR (scope = t
-        AND bucket = a.target_bucket);
-  END LOOP;
-  UPDATE
-    runtime
-  SET
-    event_errors = event_errors + 1,
-    last_dispatch = clock_timestamp()
-  WHERE
-    target = t;
+ sig:=to_regprocedure(j->>'sig');IF sig IS NULL THEN RETURN jsonb_build_object('error','projector_missing');END IF;
+ SELECT p.*,n.nspname INTO f FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid=sig;
+ IF NOT has_schema_privilege(current_user,f.nspname,'USAGE') OR NOT has_function_privilege(current_user,sig,'EXECUTE') THEN RETURN jsonb_build_object('error','projector_permission_denied');END IF;
+ IF f.provolatile<>'s' OR f.prosecdef OR f.proargtypes<>'25 3802'::oidvector OR f.prorettype<>'jsonb'::regtype OR NOT EXISTS(SELECT FROM unnest(f.proconfig) c WHERE c LIKE 'search_path=%' AND c !~ '(\$user|pg_temp)') THEN RETURN jsonb_build_object('error','projector_sql_error');END IF;
+ IF j->>'digest_mode'='canonical' AND redis_async._projector_digest(sig) IS DISTINCT FROM j->>'digest' THEN RETURN jsonb_build_object('error','projector_digest_mismatch');END IF;
+ EXECUTE format('SELECT %I.%I($1,$2)',f.nspname,f.proname) INTO v USING j->>'key',coalesce(j->'ctx','{}')||jsonb_build_object('projection_time',statement_timestamp());
+ IF v IS NULL THEN RETURN jsonb_build_object('error','projector_null_output');END IF;
+ IF octet_length(v::text)>262144 THEN RETURN jsonb_build_object('error','projector_output_too_large');END IF;
+ RETURN jsonb_build_object('plan',v);
+EXCEPTION WHEN query_canceled THEN RETURN jsonb_build_object('error','projector_timeout');WHEN insufficient_privilege THEN RETURN jsonb_build_object('error','projector_permission_denied');WHEN OTHERS THEN RETURN jsonb_build_object('error','projector_sql_error');
 END
 $$;
-
-CREATE FUNCTION redis_async._clean ()
-  RETURNS integer
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  a receipt_terminal;
-  n int := 0;
-  applied_window interval := coalesce((SELECT applied FROM retention_policy), interval '24 hours');
-  retired_window interval := coalesce((SELECT retired FROM retention_policy), interval '168 hours');
+CREATE FUNCTION redis_async._ensure_terminal_partition() RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE d date:=(clock_timestamp() AT TIME ZONE 'UTC')::date; n text:='receipt_'||to_char(d,'YYYYMMDD');
 BEGIN
-  FOR a IN WITH due AS (
-    SELECT
-      target,
-      seq
-    FROM
-      receipt_terminal
-    WHERE
-      state = 'applied'
-      AND terminal_at <= statement_timestamp() - applied_window
-    LIMIT 100
-),
-audit AS (
-  SELECT
-    target,
-    seq
-  FROM
-    receipt_terminal
-  WHERE
-    state = 'retired'
-    AND terminal_at <= statement_timestamp() - retired_window
-  LIMIT 100)
-DELETE FROM receipt_terminal t USING (
-  SELECT
-    *
-  FROM
-    due
-  UNION ALL
-  SELECT
-    *
-  FROM
-    audit) x
-WHERE (t.target, t.seq) = (x.target, x.seq)
-RETURNING
-  t.* LOOP
-    UPDATE
-      budget
-    SET
-      reserved = reserved - 1,
-      applied = applied - (a.state = 'applied')::int,
-      retired = retired - (a.state = 'retired')::int
-    WHERE (scope = ''
-      AND bucket = a.db_bucket)
-      OR (scope = a.target
-        AND bucket = a.target_bucket);
-    n := n + 1;
+ IF to_regclass('redis_async.'||n) IS NOT NULL THEN RETURN;END IF;
+ PERFORM pg_advisory_xact_lock(1970651254,0);
+ IF to_regclass('redis_async.'||n) IS NULL THEN EXECUTE format('CREATE TABLE redis_async.%I PARTITION OF redis_async.receipt_terminal FOR VALUES FROM (%L) TO (%L)',n,d::text||' 00:00:00+00',(d+1)::text||' 00:00:00+00');EXECUTE format('REVOKE ALL ON redis_async.%I FROM PUBLIC',n); EXECUTE format('ALTER EXTENSION pg_redis_async ADD TABLE redis_async.%I',n);END IF;
+END
+$$;
+CREATE FUNCTION redis_async._finish(t text,ids bigint[],s text,why text) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE n bigint;b bigint;
+BEGIN
+ IF coalesce(cardinality(ids),0)=0 THEN RETURN 0;END IF;
+ PERFORM _quota_init(t);PERFORM pg_advisory_xact_lock(1970651255,0);PERFORM _ensure_terminal_partition();
+ WITH locked AS MATERIALIZED(SELECT target,seq FROM outbox_active WHERE target=t AND seq=ANY(ids) ORDER BY seq FOR UPDATE), removed AS(DELETE FROM outbox_active a USING locked l WHERE (a.target,a.seq)=(l.target,l.seq) RETURNING a.*), inserted AS(INSERT INTO receipt_terminal(target,seq,owner_role,state,reason) SELECT target,seq,owner_role,s,why FROM removed RETURNING seq)
+ SELECT count(*),coalesce(sum(cost),0) INTO n,b FROM removed;
+ IF n>0 THEN PERFORM _quota_release('',n,b,0);PERFORM _quota_release(t,n,b,0);END IF;
+ PERFORM _track('@ack',0);RETURN n::integer;
+END
+$$;
+CREATE FUNCTION redis_async._result_batch(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE u jsonb;w jsonb;e text;max_attempts int;n int;dt record;lat double precision; bucket text;
+BEGIN
+ PERFORM _quota_init(j->>'t');
+ PERFORM pg_advisory_xact_lock(1970651255,0);
+ PERFORM FROM runtime WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint FOR UPDATE;
+ IF NOT FOUND THEN RETURN;END IF;
+ SELECT t.max_event_attempts INTO max_attempts FROM target t WHERE name=j->>'t';
+ IF j->>'target_error' IS NOT NULL THEN PERFORM _net(j||jsonb_build_object('err',j->>'target_error','ids','[]'::jsonb));END IF;
+ FOR u IN SELECT value FROM jsonb_array_elements(coalesce(j->'units','[]')) LOOP
+  w:=u->'work';e:=u->>'error';
+  IF e IS NULL THEN
+   n:=_finish(j->>'t',ARRAY(SELECT jsonb_array_elements_text(w->'ids')::bigint),'applied',CASE WHEN (u->>'noop')::boolean THEN 'noop' END);
+   FOR dt IN DELETE FROM dirty_set WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint RETURNING cost,state LOOP PERFORM _quota_release('',1,dt.cost,0);PERFORM _quota_release(j->>'t',1,dt.cost,0);END LOOP;
+   lat:=greatest(0,extract(epoch FROM (clock_timestamp()-(w->>'created_at')::timestamptz))*1000);
+   bucket:=CASE WHEN lat<=1 THEN 'le_1ms' WHEN lat<=5 THEN 'le_5ms' WHEN lat<=20 THEN 'le_20ms' WHEN lat<=100 THEN 'le_100ms' WHEN lat<=1000 THEN 'le_1s' ELSE 'gt_1s' END;
+   UPDATE runtime SET total_applied=total_applied+n,total_coalesced=total_coalesced+greatest(n-1,0),last_ack=clock_timestamp(),metrics=jsonb_set(metrics,ARRAY['ack_'||bucket],to_jsonb(coalesce((metrics->>('ack_'||bucket))::bigint,0)+1)) WHERE target=j->>'t';
+  ELSE
+   UPDATE outbox_active SET total_attempts=total_attempts+1,event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND seq IN(SELECT jsonb_array_elements_text(w->'ids')::bigint) AND state IN('pending','retry');
+   UPDATE dirty_set SET event_attempts=event_attempts+(NOT coalesce((u->>'target_failure')::boolean,false))::int,state=CASE WHEN NOT coalesce((u->>'target_failure')::boolean,false) AND event_attempts+1>=max_attempts THEN 'dead' ELSE 'retry' END,reason=e,next_attempt_at=clock_timestamp()+make_interval(secs=>least(30,0.1*power(2,least(event_attempts,9)))) WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint;
+   UPDATE runtime SET event_errors=event_errors+(NOT coalesce((u->>'target_failure')::boolean,false))::int,config_errors=config_errors+(e IN('projector_missing','projector_digest_mismatch','projector_permission_denied','script_not_allowed','missing_capability'))::int,error_code=e WHERE target=j->>'t';
+  END IF;
+ END LOOP;
+ UPDATE runtime SET total_batches=total_batches+1,metrics=metrics||coalesce(j->'metrics','{}') WHERE target=j->>'t';PERFORM _track('@ack',0);
+END
+$$;
+CREATE FUNCTION redis_async._result(j jsonb) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _result_batch(j||jsonb_build_object('units',jsonb_build_array(jsonb_build_object('work',jsonb_build_object('ids',coalesce(j->'ids','[]'),'dirty_gen',0),'error',j->>'err','noop',false)))) $$;
+CREATE FUNCTION redis_async._trim_applied(t text,n integer) RETURNS integer LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE a record;total int:=0;retention_floor interval:=greatest((SELECT minimum_retention FROM _limits('')),(SELECT minimum_retention FROM _limits(t)));
+BEGIN
+ PERFORM pg_advisory_xact_lock(1970651255,0);
+ FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<clock_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),coalesce((SELECT minimum_retention FROM quota_policy WHERE scope=receipt_terminal.target),interval '1 minute')) AND (target=t OR EXISTS(SELECT FROM _limits('') WHERE overflow='evict_oldest_applied')) ORDER BY terminal_at,target,seq LIMIT n FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+  PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);total:=total+a.n;
+ END LOOP;RETURN total;
+END
+$$;
+CREATE FUNCTION redis_async._clean() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE a record;p record;d date;n int:=0;k int;batch int:=coalesce(nullif(current_setting('pg_redis_async.clean_batch_size',true),'')::int,1000);budget interval:=make_interval(secs=>coalesce(nullif(current_setting('pg_redis_async.clean_budget_ms',true),'')::int,50)/1000.0);started timestamptz:=clock_timestamp();aw interval:=coalesce((SELECT applied FROM retention_policy),interval '24 hours');rw interval:=coalesce((SELECT retired FROM retention_policy),interval '168 hours');
+BEGIN
+ PERFORM _quota_init();
+ PERFORM pg_advisory_xact_lock(1970651255,0);
+ -- Whole UTC-day partitions whose every possible state expired can be dropped.
+ -- Transactional per-day counters make quota release O(targets); heap/index removal is DROP.
+ FOR p IN SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='receipt_terminal'::regclass AND c.relname ~ '^receipt_[0-9]{8}$' ORDER BY c.relname LOOP
+  d:=to_date(substring(p.relname FROM 9),'YYYYMMDD');
+  IF ((d+1)::timestamp AT TIME ZONE 'UTC')>clock_timestamp()-greatest(aw,rw) THEN CONTINUE;END IF;
+  FOR a IN SELECT target,applied+retired n,applied,retired FROM terminal_partition_counts WHERE day=d ORDER BY target LOOP PERFORM _quota_state(a.target,0,0,-a.applied,-a.retired,0);PERFORM _quota_state('',0,0,-a.applied,-a.retired,0); PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);n:=n+a.n;PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);END LOOP;
+  EXECUTE format('ALTER EXTENSION pg_redis_async DROP TABLE redis_async.%I',p.relname);
+  EXECUTE format('DROP TABLE redis_async.%I',p.relname);
+  DELETE FROM terminal_partition_counts WHERE day=d;
+  IF clock_timestamp()-started>budget THEN RETURN n;END IF;
+ END LOOP;
+ LOOP
+  k:=0;
+  FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE (state='applied' AND terminal_at<=statement_timestamp()-aw) OR (state='retired' AND terminal_at<=statement_timestamp()-rw) ORDER BY terminal_at,target,seq LIMIT batch FOR UPDATE SKIP LOCKED),removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);n:=n+a.n;k:=k+a.n;PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);
   END LOOP;
-  RETURN n;
+  EXIT WHEN k<batch OR clock_timestamp()-started>budget;batch:=least(10000,batch*2);
+ END LOOP;PERFORM _track('@ack',0);RETURN n;
 END
 $$;
 
@@ -528,6 +172,7 @@ CREATE FUNCTION redis_async.replay_dead_letter (target text, max_rows int DEFAUL
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   a outbox_active;
   n int := 0;
@@ -540,6 +185,7 @@ BEGIN
       t.name = $1 AND NOT retired) THEN
     RAISE EXCEPTION 'invalid replay parameters';
   END IF;
+  PERFORM _quota_init($1);
   PERFORM
     _track ('@control', 0);
   FOR a IN
@@ -549,7 +195,7 @@ BEGIN
     outbox_active q
   WHERE
     q.target = $1
-    AND state = 'dead'
+    AND state = 'dead' AND revision=(SELECT revision FROM projector WHERE name=q.projector)
   ORDER BY
     seq
   LIMIT $2
@@ -565,16 +211,9 @@ BEGIN
       WHERE
         q.target = $1
         AND seq = a.seq;
-      UPDATE
-        budget
-      SET
-        dead = dead - 1
-      WHERE (scope = ''
-        AND bucket = a.db_bucket)
-        OR (scope = $1
-          AND bucket = a.target_bucket);
       n := n + 1;
     END LOOP;
+  WITH chosen AS(SELECT projector,logical_key FROM dirty_set a WHERE a.target=$1 AND a.state='dead' AND a.revision=(SELECT revision FROM projector WHERE name=a.projector) ORDER BY projector,logical_key LIMIT greatest(0,$2-n) FOR UPDATE SKIP LOCKED), changed AS(UPDATE dirty_set a SET state='pending',event_attempts=0,next_attempt_at='-infinity',reason='replayed' FROM chosen c WHERE a.target=$1 AND (a.projector,a.logical_key)=(c.projector,c.logical_key) RETURNING 1) SELECT n+count(*)::int INTO n FROM changed;
   RETURN n;
 END
 $$;
@@ -584,6 +223,7 @@ CREATE FUNCTION redis_async._paused (t text)
   LANGUAGE plpgsql
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 BEGIN
   PERFORM
   FROM
@@ -605,15 +245,19 @@ CREATE FUNCTION redis_async.retire_receipts (receipts redis_async.receipt[], rea
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   a record;
   n int := 0;
 BEGIN
+  PERFORM FROM database_control FOR UPDATE;
   PERFORM
     _check_receipts ($1);
   IF $2 IS NULL OR $2 !~ '^[a-z][a-z0-9_]{0,63}$' THEN
     RAISE EXCEPTION 'use a short audit reason code';
   END IF;
+  PERFORM _quota_init();
+  PERFORM pg_advisory_xact_lock(1970651255,0);
   PERFORM
     _track ('@control', 0);
   FOR a IN
@@ -640,7 +284,9 @@ CREATE FUNCTION redis_async.retire_target (target text, reason text)
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 BEGIN
+  PERFORM FROM database_control FOR UPDATE;
   IF $2 IS NULL OR $2 !~ '^[a-z][a-z0-9_]{0,63}$' THEN
     RAISE EXCEPTION 'use a short audit reason code';
   END IF;
@@ -666,6 +312,7 @@ BEGIN
       q.target = $1) THEN
   RAISE EXCEPTION 'target has outstanding receipts';
 END IF;
+  IF EXISTS(SELECT FROM dirty_set WHERE dirty_set.target=$1) THEN RAISE EXCEPTION 'target has outstanding dirty keys'; END IF;
   UPDATE
     runtime r
   SET
@@ -687,6 +334,7 @@ CREATE FUNCTION redis_async._waiting (control redis_async.control_token, ms int,
   LANGUAGE plpgsql
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   started bigint := _wait_begin (ms);
   d database_control;
@@ -695,6 +343,7 @@ DECLARE
   inactive boolean;
   current_action text;
   observed control_token;
+  observed_change bigint;
 BEGIN
   IF control.installation IS NULL OR control.generation IS NULL OR control.action IS DISTINCT FROM (
     CASE WHEN stopping THEN
@@ -713,6 +362,7 @@ BEGIN
       RAISE EXCEPTION 'commit a matching pause/stop request first';
   END IF;
   LOOP
+    observed_change:=_wait_generation();
     SELECT
       *
     INTO
@@ -790,7 +440,7 @@ BEGIN
         control);
     END IF;
     PERFORM
-      pg_sleep(0.01);
+      _wait_change(observed_change,least(1000,greatest(0,ms-(_monotonic_ms()-started)::int)));
   END LOOP;
 END
 $$;
@@ -814,164 +464,33 @@ CREATE FUNCTION redis_async.wait_worker_stopped (control redis_async.control_tok
   SELECT
     _waiting ($1, $2, TRUE)
 $$;
-
-CREATE FUNCTION redis_async.stats (target text DEFAULT NULL)
-  RETURNS TABLE (
-    target_name text,
-    fence_key text,
-    pending bigint,
-    retry bigint,
-    dead bigint,
-    applied bigint,
-    retired bigint,
-    active_bytes bigint,
-    reserved_terminal_bytes bigint,
-    oldest_pending timestamptz,
-    oldest_retained_terminal_at timestamptz,
-    last_ack timestamptz,
-    next_retry timestamptz,
-    failures integer,
-    event_errors bigint,
-    error_code text,
-    generation bigint,
-    sealed bigint,
-    epoch bigint,
-    in_flight boolean,
-    database_state text,
-    worker_pid integer,
-    last_dispatch timestamptz,
-    limits jsonb)
-  LANGUAGE sql
-  STABLE
-  SECURITY DEFINER
-  SET search_path = pg_catalog,
-  redis_async,
-  pg_temp
-  AS $$
-  SELECT
-    r.target,
-    '__pg_redis_async:' || d.instance || ':' || _database_oid() || ':' || r.target,
-    (b.n - b.retry - b.dead)::bigint,
-    b.retry::bigint,
-    b.dead::bigint,
-    b.applied::bigint,
-    b.retired::bigint,
-    b.bytes::bigint,
-    (b.reserved * 256)::bigint,
-    (
-      SELECT
-        min(a.created_at)
-      FROM
-        outbox_active a
-      WHERE
-        a.target = r.target
-        AND a.state IN ('pending', 'retry')),
-    (
-      SELECT
-        min(a.terminal_at)
-      FROM
-        receipt_terminal a
-      WHERE
-        a.target = r.target),
-    r.last_ack,
-    r.retry_at,
-    r.net_failures,
-    r.event_errors,
-    r.error_code,
-    r.generation,
-    r.sealed,
-    r.epoch,
-    _in_flight (r.slot),
-    d.desired,
-    (
-      SELECT
-        pid
-      FROM
-        pg_locks
-      WHERE
-        locktype = 'advisory'
-        AND DATABASE = (
-          SELECT
-            oid
-          FROM
-            pg_database
-          WHERE
-            datname = current_database())
-          AND classid = 1970651250::oid
-          AND objid = 0
-          AND objsubid = 2
-          AND granted
-        LIMIT 1),
-    r.last_dispatch,
-    b.limits || jsonb_build_object('pool', (
-      SELECT jsonb_build_object('min_pool_size', t.min_pool_size, 'max_pool_size', t.max_pool_size)
-      FROM target t WHERE t.name=r.target))
-  FROM
-    runtime r
-  CROSS JOIN database_control d
-  CROSS JOIN LATERAL (
-    SELECT
-      sum(active) n,
-      sum(retry) retry,
-      sum(dead) dead,
-      sum(applied) applied,
-      sum(retired) retired,
-      sum(bytes) bytes,
-      sum(reserved) reserved,
-      jsonb_build_object('active_rows', sum(max_rows), 'active_bytes', sum(max_bytes), 'terminal_rows', sum(max_terminal), 'terminal_bytes', sum(max_terminal_bytes)) limits
-    FROM
-      budget
-    WHERE
-      scope = r.target) b
-WHERE
-  ($1 IS NULL AND r.slot IS NOT NULL)
-  OR r.target = $1
-ORDER BY
-  r.target
+-- Compatibility monitoring shape: one aggregate row per scope, no escrow locks.
+CREATE VIEW redis_async.budget AS
+ SELECT s.scope,0::integer bucket,q.active_rows max_rows,q.active_bytes max_bytes,q.terminal_rows max_terminal,q.terminal_bytes max_terminal_bytes,
+ (u->>'active_rows')::bigint active,(u->>'active_bytes')::bigint bytes,(u->>'reserved_terminal_rows')::bigint reserved,
+ (u->>'retry')::bigint retry,(u->>'dead')::bigint dead,(u->>'applied')::bigint applied,(u->>'retired')::bigint retired
+ FROM(SELECT '' scope UNION ALL SELECT name FROM redis_async.target)s CROSS JOIN LATERAL redis_async._limits(s.scope)q CROSS JOIN LATERAL(SELECT redis_async._quota_usage(s.scope)u)x;
+CREATE FUNCTION redis_async.stats(target text DEFAULT NULL) RETURNS TABLE(target_name text,fence_key text,pending bigint,retry bigint,dead bigint,applied bigint,retired bigint,active_bytes bigint,reserved_terminal_bytes bigint,oldest_pending timestamptz,oldest_retained_terminal_at timestamptz,last_ack timestamptz,next_retry timestamptz,failures integer,event_errors bigint,error_code text,generation bigint,sealed bigint,epoch bigint,in_flight boolean,database_state text,worker_pid integer,last_dispatch timestamptz,limits jsonb) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ SELECT r.target,'__pg_redis_async:'||d.instance||':'||_database_oid()||':'||r.target,b.active-b.retry-b.dead,b.retry,b.dead,b.applied,b.retired,b.bytes,b.reserved*256,
+ (SELECT min(created_at) FROM(SELECT created_at FROM outbox_active WHERE outbox_active.target=r.target AND state IN('pending','retry') UNION ALL SELECT created_at FROM dirty_set WHERE dirty_set.target=r.target AND state IN('pending','retry'))x),
+ (SELECT min(terminal_at) FROM receipt_terminal WHERE receipt_terminal.target=r.target),r.last_ack,r.retry_at,r.net_failures,r.event_errors,r.error_code,r.generation,r.sealed,r.epoch,_in_flight(r.slot),d.desired,
+ (SELECT pid FROM pg_locks WHERE locktype='advisory' AND database=_database_oid() AND classid=1970651250::oid AND objid=0 AND objsubid=2 AND granted LIMIT 1),r.last_dispatch,
+ jsonb_build_object('active_rows',b.max_rows,'active_bytes',b.max_bytes,'terminal_rows',b.max_terminal,'terminal_bytes',b.max_terminal_bytes,'pool',jsonb_build_object('min_pool_size',t.min_pool_size,'max_pool_size',t.max_pool_size,'max_inflight_batches',t.max_inflight_batches),'options',to_jsonb(t)-'host'-'port'-'cred'-'ca'-'server_name','resync_required',r.resync_required OR EXISTS(SELECT FROM resync_state WHERE target=r.target),'total_applied',r.total_applied,'total_coalesced',r.total_coalesced,'total_batches',r.total_batches,'total_reconnects',r.total_reconnects,'total_clean_deleted',(_quota_usage(r.target)->>'total_clean_deleted')::bigint,'config_errors',r.config_errors,'metrics',r.metrics,'quota',_quota_usage(r.target))
+ FROM runtime r JOIN target t ON t.name=r.target CROSS JOIN database_control d JOIN budget b ON b.scope=r.target WHERE ($1 IS NULL AND r.slot IS NOT NULL) OR r.target=$1 ORDER BY r.target
 $$;
+CREATE FUNCTION redis_async.database_stats() RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ SELECT jsonb_build_object('state',d.desired,'generation',d.generation,'sealed',d.sealed,'schema_abi',d.schema_abi,'retention',jsonb_build_object('applied',coalesce((SELECT applied FROM retention_policy),interval '24 hours')::text,'retired',coalesce((SELECT retired FROM retention_policy),interval '168 hours')::text),'pending',b.active-b.retry-b.dead,'retry',b.retry,'dead',b.dead,'applied',b.applied,'retired',b.retired,'active_bytes',b.bytes,'reserved_terminal_bytes',b.reserved*256,'worker_clock',_worker_clock(),'quota',_quota_usage(''),'totals',(SELECT jsonb_build_object('total_applied',sum(total_applied),'total_coalesced',sum(total_coalesced),'total_batches',sum(total_batches),'total_reconnects',sum(total_reconnects),'total_clean_deleted',(_quota_usage('')->>'total_clean_deleted')::bigint,'config_errors',sum(config_errors)) FROM runtime)) FROM database_control d CROSS JOIN budget b WHERE b.scope=''
+$$;
+CREATE FUNCTION redis_async._metrics(j jsonb) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ UPDATE runtime SET metrics=metrics||(j->'metrics') WHERE target=j->>'t' AND generation=(j->>'g')::bigint $$;
+CREATE FUNCTION redis_async.retire_dirty(target text,reason text) RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE a record;n bigint;
+BEGIN
+  PERFORM FROM database_control FOR UPDATE;
+ IF $2 IS NULL OR $2!~'^[a-z][a-z0-9_]{0,63}$' THEN RAISE EXCEPTION 'use a short audit reason code';END IF;
+ PERFORM _quota_init($1);PERFORM _paused($1);
+ WITH removed AS(DELETE FROM dirty_set WHERE dirty_set.target=$1 RETURNING cost,state) SELECT count(*),coalesce(sum(cost),0)::bigint b,count(*) FILTER(WHERE state='retry')::bigint retry,count(*) FILTER(WHERE state='dead')::bigint dead INTO a FROM removed;
 
--- Database capacity counts even retired targets and never scans the live queue.
-CREATE FUNCTION redis_async.database_stats ()
-  RETURNS jsonb
-  LANGUAGE sql
-  STABLE
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-  SELECT
-    jsonb_build_object('retention', jsonb_build_object('applied', coalesce((SELECT applied FROM retention_policy), interval '24 hours')::text, 'retired', coalesce((SELECT retired FROM retention_policy), interval '168 hours')::text), 'state', d.desired, 'generation', d.generation, 'sealed', d.sealed, 'pending', b.active - b.retry - b.dead, 'retry', b.retry, 'dead', b.dead, 'applied', b.applied, 'retired', b.retired, 'active_bytes', b.bytes, 'reserved_terminal_bytes', b.reserved * 256, 'limits', b.limits, 'worker_clock',_worker_clock(),'target_failures', (
-        SELECT
-          coalesce(sum(total_failures), 0)
-        FROM runtime), 'worker_pid', w.pid, 'worker_started', w.backend_start, 'allowlist', current_setting('pg_redis_async.databases', TRUE))
-  FROM
-    database_control d
-  CROSS JOIN (
-    SELECT
-      sum(active) active,
-      sum(bytes) bytes,
-      sum(reserved) reserved,
-      sum(retry) retry,
-      sum(dead) dead,
-      sum(applied) applied,
-      sum(retired) retired,
-      jsonb_build_object('active_rows', sum(max_rows), 'active_bytes', sum(max_bytes), 'terminal_rows', sum(max_terminal), 'terminal_bytes', sum(max_terminal_bytes)) limits
-    FROM
-      budget
-    WHERE
-      scope = '') b
-  LEFT JOIN LATERAL (
-    SELECT
-      a.pid,
-      a.backend_start
-    FROM
-      pg_locks l
-      JOIN pg_stat_activity a USING (pid)
-    WHERE
-      a.datname = current_database()
-      AND l.locktype = 'advisory'
-      AND l.classid = 1970651250::oid
-      AND l.objid = 0
-      AND l.objsubid = 2
-      AND l.granted
-    LIMIT 1) w ON TRUE
+ PERFORM _quota_release('',a.count,a.b,0);PERFORM _quota_release($1,a.count,a.b,0);PERFORM _track('@control',0);n:=a.count;RETURN n::integer;
+END
 $$;

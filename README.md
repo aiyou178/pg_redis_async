@@ -16,7 +16,7 @@ A business transaction records *what needs refreshing*. After commit, a sender
 reads the current committed state through a registered SQL projection and updates
 each explicitly selected Redis target. Business commits never wait for Redis.
 
-- Logged outbox with transaction and savepoint rollback.
+- Logged receipted outbox or cardinality-bounded dirty set, with transaction/savepoint rollback.
 - Exact `(target, seq)` receipts, including waits from another pooled connection.
 - Independent target connection pools with configurable min/max, TLS verification, deadlines and retry backoff.
 - At-least-once delivery with Redis session fencing against late requests.
@@ -37,7 +37,7 @@ Maintaining that lifecycle separately in API handlers, jobs and scripts means
 maintaining commit hooks, retry workers, recovery jobs, connection pools and
 per-target completion tracking. Here, consumers record dirty logical keys in the
 business transaction. Native PostgreSQL workers then read the latest committed
-state through SQL projections, update the selected Redis targets and retain exact
+state through SQL projections, update the selected Redis targets and, when requested, retain exact
 receipts. Retry, dead letters, replay and pause controls share one delivery model.
 
 This fits applications that:
@@ -77,401 +77,388 @@ atomicity need a different integration contract.
 
 | Component | Requirement |
 | --- | --- |
-| PostgreSQL | **15.10+, 16.6+, 17.2+, 18.7+, or 19.x**; build and runtime major must match |
+| PostgreSQL | **15.10+, 16.6+, 17.2+, 18.7+, or 19.x**; match build and runtime major |
 | Rust / pgrx | **1.99.1 / 0.20.1** for source builds |
-| Redis | Server versions supported by redis-rs; standalone writable endpoint |
-| Other PG extensions | None |
+| Redis | Versions/protocols supported by redis-rs; an explicit standalone writable endpoint |
+| Other PostgreSQL extensions | None |
 
-There is no hardcoded Redis server version gate. Server-version compatibility follows
-[redis-rs](https://docs.rs/redis/1.8.0/redis/); validate every command, module and ACL
-needed by the extension and your projections against the actual target server.
-`JSON.SET` is needed only by plans using it. Redis **8.12.0** is the example fixture version,
-not a minimum version. Cluster/Sentinel topology discovery is not implemented. PostgreSQL minor
-minimums apply to the running server as well as the headers used by pgrx.
+There is no Redis server version gate. Compatibility follows
+[redis-rs](https://docs.rs/redis/1.8.0/redis/); check commands, modules and ACLs on
+your actual server. `JSON.SET` / `JSON.DEL` require the corresponding module or
+server capability. Redis 8.12.0 is a test fixture, not a minimum. Cluster/Sentinel
+topology discovery is not implemented.
 
-### Server packages
+### Packages and server setup
 
-The [release workflow](.github/workflows/release-packages.yml) prepares separate
-DEBs and binary archives for **PostgreSQL 15–19 × Linux amd64/arm64**, built on
-Ubuntu 24.04 (glibc 2.39+). Download the matching PostgreSQL major and architecture from
-[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases).
-For example, after downloading a PG18/amd64 package:
+[GitHub Releases](https://github.com/aiyou178/pg_redis_async/releases) provides
+PostgreSQL-major/architecture-specific DEBs and archives for Ubuntu 24.04
+(glibc 2.39+), Linux amd64/arm64. Install the matching package, for example:
 
 ```sh
-PGRA_PACKAGE_VERSION='<downloaded-package-version>'
-sha256sum -c "pg_redis_async-${PGRA_PACKAGE_VERSION}-pg18-linux-amd64.SHA256SUMS"
-sudo apt install "./postgresql-18-pg-redis-async_${PGRA_PACKAGE_VERSION}_amd64.deb"
+sudo dpkg -i postgresql-18-pg-redis-async_<version>_amd64.deb
+# Or unpack the matching archive and run its install.sh.
 ```
 
-For the binary archive, unpack it and run `sudo ./install.sh /path/to/pg_config`
-from its directory. The installer requires Python 3, checks the archive's PostgreSQL
-major and CPU against the host, validates the minor baseline, and copies the library
-and SQL files into that installation. Each asset includes build information and
-checksums. See [development](#development) to build for another compatible host.
-
-### Enable in PostgreSQL
-
-Add the extension to `shared_preload_libraries`, preserving existing entries,
-and restart PostgreSQL. Install the sender role once per cluster, then the SQL
-extension directly in your existing business database. No separate delivery
-database is needed: the logged outbox and source tables must share a database for
-atomic enqueue with business DML. Connect to that database first:
+Add `pg_redis_async` to the existing `shared_preload_libraries` setting, preserve
+other entries, and restart PostgreSQL. Provision a restricted role once per
+cluster, then install **in the current business database**:
 
 ```sql
-CREATE ROLE redis_async_sender NOLOGIN;
-SELECT current_database(); -- your existing business database
+-- Cluster administrator; do not grant this role elevated memberships.
+CREATE ROLE redis_async_sender NOLOGIN NOSUPERUSER NOCREATEROLE NOBYPASSRLS;
+-- Already connected to the database containing your application tables:
+SELECT current_database();
 CREATE EXTENSION pg_redis_async;
-SELECT extversion FROM pg_extension WHERE extname = 'pg_redis_async';
 ```
 
-The extension is named `pg_redis_async`; its dedicated schema in the current
-business database is named `redis_async`. For an existing database `appdb`, the
-objects relate as follows:
+`pg_redis_async.sender_role` can select another provisioned NOLOGIN role before
+server startup; installation and workers use that name. The extension creates no
+cluster roles. The launcher consumes one worker slot in addition to
+`pg_redis_async.max_workers` (default 4). Allow space in `max_worker_processes`.
 
-| Layer / object | Example | Purpose |
-| --- | --- | --- |
-| Current business database | `appdb` | Holds both the consumer's source tables and this database's extension state |
-| Consumer table | `demo.product` | Remains in the consumer's own schema |
-| Extension schema | `redis_async` | Namespace for extension-managed tables and SQL functions inside `appdb` |
-| Logged outbox table | `redis_async.outbox_active` | Stores pending, retry and dead delivery work |
-| Terminal receipt table | `redis_async.receipt_terminal` | Stores applied/retired receipts until retention cleanup |
+### Current business database, extension schema and outbox
 
-Business DML and `redis_async.enqueue()` run in the same transaction: the source
-change and outbox insertion commit or roll back together, even though their
-tables are in different schemas. After commit, the sender connects to this same
-database to read the outbox; successful delivery acknowledgements are committed
-in later worker transactions. Applications use the extension functions rather
-than directly reading or modifying its internal tables. Each database where the
-extension is installed has its own `redis_async` schema and outbox; a wait on
-another pooled connection must still use the original database.
+There is **no separate delivery database**. For a business database named `appdb`:
 
-The launcher uses the existing maintenance database `postgres` only for discovery;
-it does not store delivery work there. Only non-template
-databases explicitly listed in `pg_redis_async.databases` are eligible. A new
-extension starts paused, and a new target starts disabled.
+```text
+appdb
+├── demo.product                  consumer-owned source table
+└── redis_async                   fixed extension schema
+    ├── outbox_active             logged receipted pending/retry/dead work
+    ├── dirty_set                 logged coalesced dirty logical keys
+    ├── receipt_terminal          partitioned applied/retired receipts
+    └── target / runtime / ...    extension configuration and delivery state
+```
 
-| Setting | Default / meaning |
-| --- | --- |
-| `pg_redis_async.databases` | Empty; comma-separated database allowlist, up to 64 names |
-| `pg_redis_async.max_workers` | 4 database senders; reserve another PG worker slot for the launcher |
-| `pg_redis_async.credentials_file` | Absolute path to the protected JSON credential/CA file |
+Business DML and enqueue/mark-dirty run in one transaction across schemas in
+**that same database**, so both commit or roll back together, including savepoints.
+The sender connects to `appdb` and reads these tables and consumer projections.
+Consumers use the SQL API; direct outbox writes bypass authorization/accounting.
+Different PostgreSQL databases have independent queues, receipts and workers.
 
-These settings accept reloads; loading the library initially requires a restart.
-The sender role needs database `CONNECT`, consumer schema `USAGE`, projection
-`EXECUTE`, and only the source `SELECT` privileges it needs. Keep it `NOLOGIN`,
-without superuser, RLS bypass or inherited privileged roles.
+`pg_redis_async.databases` explicitly lists the business databases eligible for
+delivery. `pg_redis_async.maintenance_database` is only a discovery connection:
+when unset, the launcher uses the first valid allowlisted name, or `template1`
+when the list is empty. Set it before startup to an existing connectable database
+if needed; no work is moved there. Malformed/excess entries are warned and skipped
+individually. Recovery runs no senders; qualification retries back off 1–60 seconds.
 
-## Usage
+## Configure a target
 
-### Configure an explicit target
-
-As the extension administrator, create a target with a stable name and endpoint.
-Each database supports up to 16 non-retired targets:
+New databases start paused and targets disabled. Names bind endpoint identities;
+replacement endpoints require new names. Redis DB 0 is supported; a separate
+Redis logical database is not required, but prefixes/fences must be isolated.
 
 ```sql
-SELECT redis_async.configure_target(
-  name => 'cache', redis_host => 'redis.example.invalid',
-  tls_mode => 'verify_full', ca_ref => 'internal_ca',
-  credentials_ref => 'cache_writer');
-SELECT redis_async.set_target_pool('cache', min_pool_size => 1, max_pool_size => 4);
+SELECT redis_async.configure_target('cache', 'redis.example.internal',
+  redis_port => 6379, redis_db => 0, tls_mode => 'verify_full',
+  credentials_ref => 'cache_auth');
+SELECT redis_async.set_target_pool('cache', 1, 4);
+SELECT redis_async.set_target_options('cache',
+  '{"max_inflight_batches":4,"batch_keys":32,"batch_rows":128}');
+```
+
+Configure an absolute `pg_redis_async.credentials_file` path and reload. The
+opened file must be regular, owned by the PostgreSQL OS user, mode **0400 or
+0600**, at most 1 MiB. Mounted secret symlinks are followed; checks use the opened
+inode. Only referenced secrets enter a target's material:
+
+```json
+{"credentials":{"cache_auth":{"username":"cache_writer","password":"secret"}},"cas":{"private_ca":"-----BEGIN CERTIFICATE-----\n..."}}
+```
+
+Omit `username` for password-only AUTH. A credentials entry may include PEM
+`client_certificate` and `client_key` for mTLS; password may be omitted for a
+certificate-only endpoint. TLS checks the configured server name and CA
+(`ca_ref`, or system WebPKI roots). Plain TCP requires explicit `tls_mode =>
+'disabled'`; there is no verification downgrade or target fallback.
+
+`min_pool_size` is minimum idle, best effort; `max_pool_size` includes borrowed
+connections. Defaults 1/1, bounds `0 <= min <= max <= 32`, max at least 1. Idle
+surplus expires after 60 seconds, checked every 5 seconds. Pools are independent
+per database/target. Spare connections validate the existing session fence and
+never install an older epoch. Checkout does not add a fence RTT; every actual
+write checks the fence atomically. Capabilities are cached per connection.
+
+Default concurrency is one in-flight batch per target. `max_inflight_batches`
+may rise to max pool size; the sender excludes overlapping logical identities
+and compiled physical keys across batches. Each batch uses one connection and
+pipelines independent identity-level Lua calls, inspecting every reply. TLS,
+DNS, I/O and pool maintenance run continuously on a separate native I/O thread;
+PostgreSQL SPI stays on the sender's main thread.
+
+### Fencing and managed Redis
+
+The default `strict_persistent` fence requires a preseeded, nonexpiring key:
+
+```sql
 SELECT fence_key FROM redis_async.stats('cache');
 ```
 
-The credential file is owned by the PostgreSQL OS user, a regular file with mode
-`0600`; the sender does not follow a final-component symlink. References resolve
-only here, never inside queued payloads:
+Use an administrative Redis connection to `SET <fence_key> 00000000000000000000
+NX` before first enabling delivery. Preserve that key through cache maintenance,
+restart and restore; never reset it while an old writer can still execute.
+The sender installs a monotonically increasing PG epoch, and checks it in every
+Lua unit. A timed-out connection/pipeline invalidates the whole pool; retry uses a
+new committed epoch before further writes. Isolate the old PostgreSQL primary
+before promotion. Neither closing TCP nor an applied receipt fences an old host.
 
-```json
-{
-  "credentials": {"cache_writer": {"username": "writer", "password": "replace-me"}},
-  "cas": {"internal_ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"}
-}
-```
+`set_target_options` supports these explicit choices:
 
-Omit `ca_ref` to use public roots. `credentials_ref => NULL` explicitly means no
-AUTH; plain TCP requires explicit `tls_mode => 'disabled'`. Failed authentication
-or TLS never falls back to another target, anonymous access or unverified TLS.
+| Option | Meaning |
+| --- | --- |
+| `eviction_check: "strict"` | Default: `CONFIG GET maxmemory-policy` must succeed; strict persistent fencing accepts `noeviction` or `volatile-*` |
+| `eviction_check: "best_effort"` | CONFIG ACL/unsupported-command denial becomes a warning metric; a known unsafe policy still fails in strict fence mode |
+| `eviction_check: "disabled"` | Skip CONFIG; the operator takes responsibility for fence preservation |
+| `fence_mode: "auto_bootstrap_cache"` | Opt in to initializing a missing key with a persistent timestamp/UUID/epoch token, including on ephemeral/allkeys caches |
 
-**Provision the returned fence key exactly once on a fresh, isolated keyspace.**
-In the configured Redis DB, set it to `00000000000000000000` with `NX`, without a
-TTL. Use `noeviction` or `volatile-*`. Protect `__pg_redis_async:*` from other
-writers and limit the sender's Redis ACL to its fence and consumer key prefixes.
-After key loss or restoring an older Redis snapshot, isolate old sessions and
-rebuild using a new target identity; never blindly reset an old fence to zero.
-Grant only the commands needed by the connection, fence and registered plans:
-`AUTH` when configured, `SELECT`, `CONFIG GET` to inspect the eviction policy,
-`COMMAND INFO` for declared capabilities, `SCRIPT LOAD`, `EVAL` / `EVALSHA`, and
-commands invoked inside the scripts, including fence `GET` / `PTTL`. Limit key
-access to the returned fence and the declared consumer prefixes. Do not grant
-application writers access to the fence. Plans using modules need the module's
-commands and permissions on that actual server.
+Cache mode has **weaker stale-write guarantees across complete keyspace loss**.
+It cannot prove all old cache contents are reconstructed. Every reconnect in this
+mode conservatively sets durable `resync_required`; observed bootstraps also
+increment a cold-cache metric. Rebuild/check the target's complete projection
+space, pause and confirm quiescence, then call `acknowledge_resync(target)`.
+Never treat that acknowledgment as performing the rebuild itself. Pause and
+isolate writers before changing fence modes or reseeding an incompatible token.
 
-`set_target_pool(target, min_pool_size, max_pool_size)` configures a real pool
-per target and per database sender. Defaults are **1/1**; valid bounds are
-`0 <= min <= max <= 32`, with `max >= 1`. Min is the idle connection count the
-pool tries to maintain; max includes checked-out connections. An active target
-first performs one fenced handshake even with min zero. Extra idle connections
-expire after 60 seconds (checked every 5 seconds); checkout plus execution has a
-2-second deadline. An unreachable endpoint cannot guarantee the configured minimum.
-Pool limits do not add concurrent batches: each target still has at most one
-in-flight batch. Increasing max therefore does not promise higher throughput.
+Required Redis ACLs depend on selected options/plans: AUTH/SELECT as applicable,
+EVAL/EVALSHA/SCRIPT LOAD, fence GET/SET/PTTL, configured capability checks and all
+expanded plan commands. Validate them against the server. The extension never
+silently redirects or changes Redis DB.
 
-Changed bounds take effect after commit, close the old pool and establish a new
-fencing epoch. Unconfirmed work is retried. Identical bounds are a no-op.
-Credential/security rotation or an uncertain request discards the entire affected
-pool; additional sockets share its epoch and only validate the existing fence.
-`stats(target).limits->'pool'` exposes configured bounds. Connections are never
-shared across targets or Redis DBs. Redis DB 0 can be used directly; another
-logical DB is optional, with key-prefix and fence isolation still required.
+## Register consumer projections
 
-### Register a current-state projection
-
-This example uses the administrator's login as the enqueue identity. Applications
-should receive a dedicated policy and the narrow SQL grants they need.
+Consumers own business schemas, tables, triggers, dependency expansion, key
+prefixes and TTL. A projector must be a **STABLE SECURITY INVOKER** function
+`(text,jsonb) -> jsonb` with a pinned `search_path` excluding `$user`/`pg_temp`.
+The restricted sender needs explicit schema/table/function privileges and RLS
+policies; projections execute in a fresh **READ ONLY READ COMMITTED** transaction.
 
 ```sql
 CREATE SCHEMA demo;
-CREATE TABLE demo.product (id bigint PRIMARY KEY, name text NOT NULL);
+CREATE TABLE demo.product(id bigint PRIMARY KEY, name text NOT NULL);
 GRANT USAGE ON SCHEMA demo TO redis_async_sender;
 GRANT SELECT ON demo.product TO redis_async_sender;
-
-CREATE FUNCTION demo.product_v1(logical_key text, context jsonb)
-RETURNS jsonb LANGUAGE sql STABLE
-SET search_path = pg_catalog
-AS $$
-  SELECT jsonb_build_object('operations', jsonb_build_array(COALESCE(
-    (SELECT jsonb_build_object(
-       'kind', 'set', 'key', 'demo:product:' || p.id,
-       'value', jsonb_build_object('name', p.name)::text,
-       'expiry', jsonb_build_object('kind', 'none'))
-     FROM demo.product p WHERE p.id = logical_key::bigint),
-    jsonb_build_object('kind', 'delete',
-      'keys', jsonb_build_array('demo:product:' || logical_key))
-  )));
+CREATE FUNCTION demo.product_v1(k text,ctx jsonb) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+ SELECT CASE WHEN p.id IS NULL THEN
+   jsonb_build_object('operations',jsonb_build_array(
+     jsonb_build_object('kind','delete','keys',ARRAY['demo:product:'||k])))
+ ELSE jsonb_build_object('operations',jsonb_build_array(
+   jsonb_build_object('kind','set','key','demo:product:'||k,'value',p.name,
+     'expiry',jsonb_build_object('kind','none')))) END
+ FROM (SELECT 1) seed LEFT JOIN demo.product p ON p.id=k::bigint
 $$;
-
-SELECT redis_async.register_projector('product', 'v1',
-  'demo.product_v1(text,jsonb)'::regprocedure);
+SELECT redis_async.register_projector('product','v1','demo.product_v1(text,jsonb)');
 SELECT redis_async.configure_projector_policy('product',
   ARRAY[session_user]::regrole[], ARRAY['cache'], ARRAY['demo:product:']);
-SELECT redis_async.activate_projector('product', 'v1');
-```
-
-The sender invokes projections with its own restricted privileges and a fresh
-committed snapshot on each attempt. Registered definitions and versions are
-immutable. Plans support bounded `set`, `json_set`, `delete` and registered
-retry-safe script templates; see [plan format](#plan-format-and-limits) below.
-Application logins need `USAGE ON SCHEMA redis_async` and only the `EXECUTE`
-grants they use: `enqueue`, `enqueue_batch`, `transaction_receipts`,
-`receipt_status` and `wait_synced`. Policies must explicitly allow their roles,
-targets and prefixes. Configuration and administration remain restricted to the
-extension owner. An operator may provision the `redis_async_reader` role for
-cross-login receipt reads; ordinary applications read only their own receipts.
-
-After provisioning the fence, enable delivery and register the database:
-
-```sql
-SELECT redis_async.set_enabled('cache', true);
+SELECT redis_async.activate_projector('product','v1');
+SELECT redis_async.set_enabled('cache',true);
 SELECT redis_async.request_worker_start();
--- Use the current business database name and preserve any existing allowlist entries.
--- ALTER SYSTEM runs outside a transaction; appdb is an example.
-ALTER SYSTEM SET pg_redis_async.databases = 'appdb';
+-- Outside a transaction; use the current business DB name and preserve siblings.
+ALTER SYSTEM SET pg_redis_async.databases='appdb';
 SELECT pg_reload_conf();
 ```
 
-### Enqueue and wait after commit
+Policies store role names and resolve live roles at admission. `authorization_mode`
+defaults to `session`; `set_security_policy('effective','unknown')` instead uses
+the outer SET ROLE identity. Definer wrappers do not implicitly authorize their
+owner. Grant application roles only schema USAGE and needed API EXECUTE rights.
+Use `grant_receipt_reader(role_name)` for explicit cross-role receipt reads;
+unavailable/unauthorized tickets return the same `unknown` result by default.
+An explicit `receipt_privacy => 'error'` policy exposes an authorization error.
 
-In `psql`, save the actual receipt array after the final related DML:
+Registered versions should be treated as immutable. Definition digest enforcement
+is opt in: `set_projector_guard(name,version,'canonical')` hashes body/language,
+arguments/result and function settings, avoiding deparser-format hashes. Default
+`none` still checks the function contract and privileges. Test canonical guards
+across your actual dump/restore and PostgreSQL major upgrade path.
+
+## Choose an enqueue mode
+
+For trigger-driven dirty-cache convergence, use **coalesced dirty keys**:
 
 ```sql
 BEGIN;
-INSERT INTO demo.product VALUES (42, 'tea');
-SELECT redis_async.enqueue('cache', 'product', '42');
+UPDATE demo.product SET name='tea' WHERE id=42;
+SELECT redis_async.mark_dirty('cache','product','42');
+-- Or mark_dirty_batch('cache','product',ARRAY['42','43']).
+COMMIT;
+```
+
+Repeated writes update one `(target,projector,logical_key)` row and increment its
+`dirty_gen`. Completion deletes only the captured generation, so a concurrent
+committed update stays dirty. There are no per-write receipts or terminal rows;
+capacity is bounded by distinct outstanding keys, not update frequency.
+
+Use **receipted enqueue** when a caller needs a precise barrier:
+
+```sql
+BEGIN;
+INSERT INTO demo.product VALUES(42,'tea');
+SELECT redis_async.enqueue('cache','product','42');
 SELECT redis_async.transaction_receipts(ARRAY['cache']) AS tickets
 \gset
 COMMIT;
-
-SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[], 2000)).*;
+SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[],2000)).*;
 ```
 
-The wait may run on another connection to the **same database with the same
-`session_user`**, or an explicitly authorized receipt reader. Pass all target
-receipts to wait for multiple targets. `seq` allocation is not commit order;
-maximum sequence numbers and ranges are not barriers.
+Collect in the DML transaction after the final relevant writes. Savepoint rollback
+removes its work and collected tickets. Wait after commit, possibly on another
+pooled connection to the **same business database**, with the same authorized
+identity or an explicit receipt-reader grant. Multiple targets require their own
+receipts. Sequence allocation is not commit order: `max(seq)` is not a barrier.
 
-| Result | Meaning |
+`applied` means PG committed confirmation of a successful fenced Redis unit, or
+an explicitly returned local `noop` plan. `timeout` leaves work pending and the
+business commit intact. `terminal` includes dead/retired/unknown; inspect each
+item. An expired or unauthorized proof is `unknown`, never inferred applied.
+Waits use shared change generations and backend latches with a bounded fallback;
+READ COMMITTED is required, max timeout 30 seconds, up to 64 waiters/database.
+A transaction may collect at most 65,536 internal changes/receipts and cannot be
+prepared with surviving extension changes.
+
+Delivery is at least once. Lost replies or failed PG ACK transactions re-project
+latest committed state and retry after bounded backoff. Redis success does not
+prove AOF/replica durability or current cache contents. Newer projector revisions
+can proceed past older dead rows. `replay_dead_letter` only replays the currently
+activated revision; obsolete dead tickets remain for explicit retirement.
+
+## Plan format and limits
+
+Plans contain `operations`, or exactly `{"operations":[],"noop":true}`. Keys must
+match captured policy prefixes and cannot touch `__pg_redis_async:`. A noop may
+complete locally; `noop_verify_fence: true` requires a Redis check instead.
+
+| Kind | Fields |
 | --- | --- |
-| `applied` | All requested tickets received successful Redis replies and PG committed their acknowledgments |
-| `timeout` | Some tickets are pending; the business commit remains committed |
-| `terminal` | At least one ticket is dead, retired or unknown; inspect the returned items |
+| `set` | `key`, string `value`, explicit `expiry` |
+| `json_set` | `key`, JSON `value`, `expiry`, optional `path` (default `$`) |
+| `json_del` | `key`, optional `path` (default `$`) |
+| `delete` / `unlink` | Nonempty `keys` |
+| `hset` / `hdel` | `key`, `fields` object / nonempty field array |
+| `sadd` / `srem` / `zrem` | `key`, nonempty `members` array |
+| `zadd` | `key`, `members` object mapping member to finite score |
+| `script` | Registered `name`, `version`, `keys`, `args` |
 
-`applied` is historical evidence, not a guarantee that Redis still holds the value
-or has persisted it to AOF/replicas. Repeated attempts must be idempotent. A Lua
-operation group prevents interleaving, but runtime errors can leave partial
-writes. Reply loss causes re-projection and retry, not an assumed success.
+Expiry is `{"kind":"none"}`, `{"kind":"relative","ms":...}` or
+`{"kind":"absolute","unix_ms":...}`. SET uses a compact PX/PXAT command;
+JSON writes apply expiry separately. Relative TTL restarts on retry. Optional
+plan-level `min_version: {"key":"demo:version:42","value":"123"}` compares a
+nonnegative decimal version string and skips an older plan atomically; the
+version key is also prefix-checked and included in overlap checks. Consumers
+must exclusively manage that key and choose versions matching source freshness.
 
-### Plan format and limits
+Registered scripts are restricted data templates, not arbitrary Lua. They allow
+SET, DEL, UNLINK, PERSIST, PEXPIREAT, PEXPIRE, HSET and HDEL with KEYS/ARGV indices
+1–99, up to 64 lines. Register with `register_script(name,version,source,prefixes)`
+and permit `name@version` in the projector. Plans expand into flat RESP arguments
+with deduplicated KEYS. A pipeline reduces RTTs; each identity's Lua call is a
+separate atomic group. **Atomic does not mean rollback on runtime error**;
+partial writes must be repairable by idempotent retry. No arbitrary command names
+or consumer-supplied Lua run on Redis.
 
-A projection returns an `operations` array. Keys must match the captured policy
-prefixes, and the registered projector version must declare any required commands
-or script versions. The only empty plan is `{"operations":[],"noop":true}`.
+Defaults: 32 identities/128 rows from a 512-row scan per target batch; 1 MiB total
+wire budget; 128 plan operations/512 expanded commands; 256 KiB projection;
+1,024-byte logical key; up to 1,024 input keys/wait receipts. Target options expose
+`batch_rows`, `batch_keys`, `connect_timeout_ms` (2,000), `command_timeout_ms`
+(2,000), `projection_timeout_ms` (100), `max_event_attempts` (10). A projection
+batch also has a 500 ms dispatch budget; remaining identities are deferred.
+Deterministic event errors retry to dead; infrastructure/ACL/unknown proxy errors
+back off the target without poisoning healthy work.
 
-| Operation | Required fields |
-| --- | --- |
-| `set` | `key`, string `value`, `expiry` |
-| `json_set` | `key`, JSON `value`, `expiry`; replaces the JSON root and requires `JSON.SET` |
-| `delete` | Nonempty `keys` array |
-| `script` | Registered `name`, `version`, `keys`, `args`; projector permits `name@version` |
+## Capacity, retention and operations
 
-`expiry` is exactly one of `{"kind":"none"}`,
-`{"kind":"absolute","unix_ms":...}` or `{"kind":"relative","ms":...}`.
-An absolute expiry in the past deletes the key. Relative expiry is recomputed on
-retry and can extend lifetime; use it only when that behavior is intended.
-
-```json
-{"operations":[{"kind":"set","key":"demo:42","value":"tea","expiry":{"kind":"none"}},{"kind":"delete","keys":["demo:obsolete"]}]}
-```
-
-`register_script` accepts bounded templates, not arbitrary Lua: up to 64 lines of
-`redis.call('SET', KEYS[n], ARGV[n])`, `DEL` / `PERSIST` with one `KEYS` argument,
-or `PEXPIREAT` with one `KEYS` and one `ARGV` argument; indices are 1–99.
-For example:
+Admission uses shared atomic reservations, reconstructed from logged state under
+an initialization barrier before first use of a scope or after restart. Concurrent writers do not hold
+budget rows until commit. Rollback/savepoint abort releases reservations; capacity
+freed by deletion/ACK becomes reusable by other transactions only after commit.
+Rare limit changes serialize with admission. Defaults remain 65,536 active rows
+per target/262,144 per database, estimated active bytes 1,536 per row, and four
+terminal reservations per active-row limit. Reserve enough terminal capacity for
+rate × retention; dirty mode avoids per-update terminal growth.
 
 ```sql
-SELECT redis_async.register_script('replace', 'v1',
-  $script$redis.call('SET', KEYS[1], ARGV[1])$script$, ARRAY['demo:']);
+SELECT redis_async.configure_limits(
+  '{"active_rows":100000,"active_bytes":153600000,"terminal_rows":2000000,"terminal_bytes":512000000}',
+  'cache');
+SELECT redis_async.set_retention('2 hours','7 days');
+SELECT redis_async.set_overflow_policy('cache','evict_oldest_applied','1 minute');
 ```
 
-Declare `allowed_scripts => ARRAY['replace@v1']` when registering the projector
-version, then return a `script` operation referencing `replace` / `v1`.
-`required_capabilities` lists commands checked with `COMMAND INFO` before apply.
-Each ticket's complete plan executes in one fenced Lua call. A runtime error can
-leave earlier writes in place; retries must repair partial execution. SQL
-projection, network delivery and PostgreSQL acknowledgement are separate phases.
+Omit target (or pass NULL) for database capacity/overflow. Policies are explicit:
+`backpressure` raises `53000`; `evict_oldest_applied` may discard old successful
+proofs past the configured minimum floor; `fail_open_resync` persists
+a bounded per-target resync request (exposed as `resync_required`) and omits new work instead of aborting the business transaction.
+Under fail-open, receipted batch enqueue returns an **empty array**, scalar enqueue
+returns NULL, and dirty mode may omit newly distinct keys. Existing obligations
+remain. Consumers must monitor/rebuild; do not interpret omitted work as applied.
 
-| Resource | Limit / default |
-| --- | --- |
-| Due tickets absorbed for one matching identity | 128 per batch; target/projector version/revision/policy/key must match |
-| Work per target | One in-flight batch; other identities and targets rotate |
-| Per-ticket plan | 128 operations, 512 expanded commands, 256 KiB projection, 1 MiB encoded request |
-| Logical key | 1,024 bytes |
-| `enqueue_batch` / one receipt wait | Up to 1,024 tickets |
-| Projection / connection / checkout-through-apply deadline | 100 ms / 2 s / 2 s |
-| Wait timeout | 200 ms default, 30 s maximum; monotonic clock |
-| Definite event failures | Dead after 10; network/uncertain execution instead triggers target backoff |
+Applied and retired retention default to 24 hours / 7 days; durations must be
+positive, finite and contain no calendar years/months. Shortening affects existing
+terminal rows; increasing cannot restore deleted proofs. Terminal receipts use
+UTC-day partitions. Cleanup grows from 1,000 to 10,000 rows/sweep within a soft
+50 ms budget and can drop fully expired partitions using transactional per-day counts.
+Pending/retry/dead work never ages out. `pg_redis_async.clean_batch_size` and
+`clean_budget_ms` are reloadable. Logical budgets do not bound WAL, indexes,
+bloat, temporary files or filesystem use.
 
-Different versions of one key are not merged. A dead older version blocks its
-newer version until replayed or explicitly retired. These limits bound work;
-they are not throughput or latency guarantees.
-
-## Operations
-
-- Pause a target with `set_enabled(name, false)`; commit, then call
-  `wait_quiescent(token)`. A previous writer must be fenced before success;
-  an unreachable target may time out.
-- Inspect sanitized `stats()` / `database_stats()`. `pg_monitor` can read these
-  aggregates, not logical keys or raw outbox data. `stats()` lists up to 16 active
-  targets; passing a name also includes a retired target. `database_stats()`
-  exposes database budgets, worker startup/sweep timing and discovery delay.
-  Monitor oldest pending work, retry time, failures, dead tickets and capacity.
-- After fixing an event error, `replay_dead_letter(target, max_rows)` replays the
-  original tickets only for that target (default 100, maximum 1,000). Explicit
-  abandonment uses `retire_receipts(receipts, reason)` after a completed pause
-  barrier. Reasons match `^[a-z][a-z0-9_]{0,63}$`. Retire an empty paused target
-  with `retire_target(target, reason)`; its name cannot be reused.
-- Rotate protected files atomically and call `reload_credentials()`. Only
-  targets whose referenced materials changed reconnect. Endpoint identity
-  changes require a new target name.
-- Before drop/offline upgrade, stop new enqueue, settle or retire outstanding
-  work, commit `request_worker_stop()`, wait for `wait_worker_stopped(token)`,
-  remove the database from the allowlist, then reload.
-- **Fence the old PostgreSQL primary before promoting another writer.** Logical
-  restore starts paused with a fresh installation identity and no old receipts.
-
-Storage is finite. Per-target and database quotas reserve future receipt space
-at enqueue. Exhaustion or concurrent reservation pressure raises `53000` and
-fails the business transaction; pending/dead work is never silently discarded.
-Configure capacity with
-`configure_limits('{"active_rows":...,"active_bytes":...,"terminal_rows":...,"terminal_bytes":...}', target)`;
-omit `target` for the database-wide budget. Admission uses 16 escrow buckets,
-so contention or fragmentation can conservatively raise `53000`; retry the
-whole business transaction. Default active capacity is 65,536 rows per target and
-262,144 per database, with an estimated byte budget of 1,536 per active row.
-Terminal row capacity is four times active capacity and reserves 256 bytes per
-ticket at enqueue. Allow additional disk space for WAL, indexes, vacuum and bloat.
-
-Configure database-wide terminal retention as the extension administrator:
-
-```sql
-SELECT redis_async.set_retention(applied => interval '48 hours', retired => interval '14 days');
-SELECT redis_async.database_stats()->'retention';
-```
-
-Defaults are **24 hours applied / 7 days retired**, measured from `terminal_at`.
-Durations must be positive and finite, without calendar months/years; days are
-normalized to fixed 24-hour durations. Changes are transactional and persist in
-logical configuration dumps. Shortening a window applies to existing terminal
-timestamps at the next bounded cleanup, so it can expire previously retained
-proofs. Increasing it cannot recover deleted proofs. Cleanup removes at most 100
-rows per state per sweep; paused/stopped senders can delay cleanup, so retention
-is not an exact deletion deadline. After cleanup a ticket is `unknown`.
-Pending, retry and dead tickets never expire through this setting.
-
-### Offline extension updates
-
-Stop new enqueue, settle or explicitly retire pending work, request stop and wait
-for the committed stop token, then remove this database from the allowlist and
-reload. Stop PostgreSQL, install the matching library/SQL package for its
-major and CPU, and restart. In each affected database run
-`ALTER EXTENSION pg_redis_async UPDATE;` using the packaged migration, then inspect configuration,
-re-add the database to the allowlist and explicitly start delivery. All databases
-using this shared library must be upgraded before resuming their senders.
-The SQL upgrade preserves target identities, receipts, policies and quotas;
-never replace a loaded library in a running PostgreSQL process.
+- Pause: `set_enabled(target,false)` or `set_database_delivery(false)`; commit,
+  then `wait_quiescent(token)`. An unreachable old writer can prevent sealing.
+  Already safe paused targets stay sealed across pool/security changes. Offline
+  stop can seal without a worker when no outstanding granted writer remains.
+- Stop/start: `request_worker_stop()` / `wait_worker_stopped(token)`, then remove
+  the database from the allowlist if needed. `request_worker_start()` explicitly
+  reactivates stopped delivery. Oversubscribed scheduling drains outstanding
+  batches and rotates for dirty/probe work, rather than killing workers every 5s.
+- Repair/replay: inspect `stats()`, `dead_letter` and admin-only
+  `dead_letter_detail` / `dirty_dead_letter`. Repair, then
+  `replay_dead_letter(target,max_rows)`. Retire exact tickets with
+  `retire_receipts(tickets,reason)` or dirty work with `retire_dirty(target,reason)`
+  only after a confirmed pause; `retire_target` requires no outstanding work.
+- Observe: `stats(target).limits` includes pool configuration, current sampled
+  pool usage, projection/Redis timings, cumulative apply/coalesce/batch/reconnect/
+  cleanup/config-error counts and disjoint enqueue-to-ACK latency buckets.
+  `database_stats()` includes worker timing/SPI aborts, capacity and retention.
+  Cleanup/SPI-abort counters cover the current postmaster lifetime; other stored totals survive restart.
+  `quota.ready` distinguishes reconstructed counters; usage includes reservations
+  held by open transactions. Pool metrics are sampled about once per second.
+  `pg_monitor` sees aggregates, without the cluster allowlist, credentials or raw
+  logical keys. Cold-cache/eviction metrics are scoped to the current pool.
+- Restore/upgrade: logical dumps carry configuration only, not active queues,
+  dirty keys, receipts, runtime, identity or delivery intent. Restore is inert;
+  backfill and enable explicitly. Install the matching binary for each PG major.
+  SQL compatibility uses an explicit ABI. Additive UPDATE accepts queued/dead
+  work after pause, sealing, sender stop/removal and exclusive ownership; replace
+  a loaded library with PostgreSQL stopped. DROP still requires empty work and a
+  sealed/stopped sender. Never promote a standby before isolating the old primary.
 
 ## Development
-
-Use Rust **1.99.1**, `cargo-pgrx` **0.20.1**, matching Clang/libclang majors and
-server headers for the chosen PostgreSQL major. Select exactly one Cargo feature:
-`pg15`, `pg16`, `pg17`, `pg18` or `pg19`; the default is `pg18`.
-For example, with PostgreSQL 18 on `PATH`:
 
 ```sh
 cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg18 "$(command -v pg_config)"
-cargo fmt --all --check
-cargo clippy --locked --no-default-features --features pg18 --all-targets -- -D warnings
 cargo pgrx package --no-default-features --features pg18 --pg-config "$(command -v pg_config)" --out-dir target/package --cargo=--locked
 uv run --script tests/integration.py --package target/package --sql-only
 uv run --script tests/integration.py --package target/package --redis-image redis:8.12.0-alpine
+# Optional workload measurement, on the same disposable topology:
+uv run --script tests/integration.py --package target/package --benchmark-case B01 --benchmark-seconds 60 --benchmark-output /tmp/pgra-b01.json
 ```
 
-The harness first runs [pgTAP SQL contracts](tests/tap) for registration, transactions,
-savepoints, permissions, exact receipts, quotas and control tokens. It uses Perl's
-standard `prove` runner and `psql`; pgTAP is a test dependency only. Install the
-matching `postgresql-<major>-pgtap` package, or pass `--pgtap-sql /path/to/pgtap.sql`
-from a pgTAP source build. `--upgrade-from /path/to/previous-payload` also runs an
-offline binary replacement and SQL upgrade in the private cluster. `--sql-only` runs these contracts without Docker or Redis.
+Select exactly one feature pg15–pg19. The harness copies PostgreSQL into a private
+installation, runs pgTAP with `prove`/`psql`, then uses two independent disposable
+Redis containers and fault proxies. It accepts no external connection string.
+Docker, OpenSSL, Perl, pgTAP and uv are test dependencies; pgTAP is not a runtime
+dependency. `--upgrade-from` adds an offline prior-payload upgrade scenario.
+[Acceptance requirements](docs/acceptance.md) and the
+[review specification](docs/design-review-spec.md) contain cases and measurement
+goals, not passed-result records. The review implementation is awaiting execution
+of this matrix.
 
-Network faults, concurrent sessions, native worker crash recovery and physical
-standby promotion use two Redis containers and a controllable network proxy.
-The harness copies PostgreSQL into a private installation and creates disposable
-clusters; it accepts no existing database connection string and does not install
-files into the host PostgreSQL. Docker, OpenSSL, Perl, pgTAP and `uv` are required.
-The [acceptance requirements](docs/acceptance.md) define the prerequisites,
-steps and expected outcomes for each case; they do not report execution results.
-
-[CI](.github/workflows/ci.yml) builds and tests all ten PostgreSQL/architecture
-combinations, including the extracted DEB payload. `scripts/package.sh` collects
-the staged pgrx files into a DEB, archive, build manifest and SHA-256 checksums.
-Full pgrx target bundles are uploaded with CI artifacts. Tagging
-a version matching Cargo runs the same checks before creating release assets; the tag must match
-Cargo's version. Each archive installer rejects a different PostgreSQL major or
-CPU architecture; PostgreSQL major upgrades require the matching new package.
-
-On Homebrew LLVM builds, pgrx may require `CLANG_NO_DEFAULT_CONFIG=1`,
-`SDKROOT="$(xcrun --show-sdk-path)"` and `LIBCLANG_PATH` pointing to LLVM's `lib`.
-Never copy a library built for one PostgreSQL major or CPU architecture to another.
+[Actions](.github/workflows/ci.yml) defines all ten PG/architecture build and test
+combinations. `scripts/package.sh` produces DEB/archive/manifest/checksums; tag
+releases use the same package layout. A tag must match Cargo's version. Do not
+reuse a library across PG majors or CPU architectures. On Homebrew LLVM, pgrx may
+need `CLANG_NO_DEFAULT_CONFIG=1`, `SDKROOT` and `LIBCLANG_PATH`.
 
 ## License
 

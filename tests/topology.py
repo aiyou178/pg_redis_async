@@ -131,7 +131,7 @@ def topology(fresh, connect, redis, relay, pgctl):
             assert r.execute("SELECT pg_is_in_recovery()").fetchone()[0]
             assert (
                 r.execute(
-                    "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_redis_async%'"
+                    "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_redis_async sender'"
                 ).fetchone()[0]
                 == 0
             )

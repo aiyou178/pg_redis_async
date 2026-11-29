@@ -1,5 +1,7 @@
 """RESP2 relay for a test-owned endpoint. Stop at request/reply boundaries, without sleeps."""
 
+from collections import Counter
+
 import asyncio
 import threading
 
@@ -20,6 +22,9 @@ class Relay:
         self.upstream = port
         self.online = True
         self.arm = None
+        self.error = None
+        self.delay = 0
+        self.counts = Counter()
         self.hit = threading.Event()
         self.release = threading.Event()
         self.started = threading.Event()
@@ -49,6 +54,10 @@ class Relay:
         self.release.clear()
         self.arm = name
 
+    def inject(self, message):
+        self.hit.clear()
+        self.error = message
+
     async def serve(self, client, outgoing):
         upstream = None
         try:
@@ -59,6 +68,17 @@ class Relay:
                 req, args = await frame(client)
                 if not self.online:
                     return
+                if isinstance(args, list):
+                    command = args[0].decode().upper()
+                    self.counts[command] += 1
+                    if command == "EVALSHA" and self.error:
+                        message, self.error = self.error, None
+                        outgoing.write(b"-" + message + b"\r\n")
+                        await outgoing.drain()
+                        self.hit.set()
+                        continue
+                if self.delay:
+                    await asyncio.sleep(self.delay)
                 mode = None
                 if isinstance(args, list) and args[0].upper() == (
                     b"EVAL"
@@ -78,6 +98,8 @@ class Relay:
                     while not self.release.is_set():
                         await asyncio.sleep(0.01)
                     return
+                if self.delay:
+                    await asyncio.sleep(self.delay)
                 outgoing.write(reply)
                 await outgoing.drain()
         except (OSError, asyncio.IncompleteReadError):

@@ -62,9 +62,9 @@ def exercise(
     )
     # Exercise the native sender identity, including the PG15/16 connection
     # bootstrap path. Consumer SQL must never recover its initial privileges.
-    c.execute("""CREATE FUNCTION demo.sender_identity(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
+    c.execute("""CREATE FUNCTION demo.sender_identity(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
       SELECT jsonb_build_object('operations',jsonb_build_array(jsonb_build_object('kind','set','key','demo:identity','value',current_user||':'||session_user||':'||current_setting('session_authorization')||':'||current_setting('is_superuser'),'expiry',jsonb_build_object('kind','none'))))$$;
-      CREATE FUNCTION demo.escalate(k text,ctx jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE AS $$BEGIN
+      CREATE FUNCTION demo.escalate(k text,ctx jsonb) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$BEGIN
         PERFORM set_config(k,'postgres',false);
         RETURN '{"operations":[{"kind":"set","key":"demo:escalated","value":"unsafe","expiry":{"kind":"none"}}]}'::jsonb;
       END$$;
@@ -143,7 +143,7 @@ def exercise(
         )
         control("a", True)
     # Partial Redis script effects are real: repair second key, retry exactly the same ticket.
-    c.execute("""CREATE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$SELECT '{"operations":[{"kind":"set","key":"demo:partial1","value":"written","expiry":{"kind":"none"}},{"kind":"json_set","key":"demo:partial2","value":{"fixed":true},"expiry":{"kind":"none"}}]}'::jsonb$$;
+    c.execute("""CREATE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT '{"operations":[{"kind":"set","key":"demo:partial1","value":"written","expiry":{"kind":"none"}},{"kind":"json_set","key":"demo:partial2","value":{"fixed":true},"expiry":{"kind":"none"}}]}'::jsonb$$;
     SELECT redis_async.register_projector('partial','v1','demo.partial(text,jsonb)');SELECT redis_async.configure_projector_policy('partial',ARRAY['postgres']::regrole[],ARRAY['a'],ARRAY['demo:']);SELECT redis_async.activate_projector('partial','v1');""")
     redis(0, "SET", "demo:partial2", "wrong-type")
     n = q("SELECT (redis_async.enqueue('a','partial','test')).seq")
@@ -178,7 +178,7 @@ def exercise(
         )
     # Admin cannot silently replace a registered function body; failure is local to those tickets.
     c.execute(
-        'CREATE OR REPLACE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$SELECT \'{"noop":true,"operations":[]}\'::jsonb$$'
+        'CREATE OR REPLACE FUNCTION demo.partial(k text,ctx jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT \'{"noop":true,"operations":[]}\'::jsonb$$'
     )
     n = q("SELECT (redis_async.enqueue('a','partial','changed')).seq")
     eventually(
