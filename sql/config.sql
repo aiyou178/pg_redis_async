@@ -234,7 +234,7 @@ BEGIN
  END LOOP;
  IF TG_TABLE_NAME='receipt_terminal' THEN
   FOR a IN WITH changes AS(SELECT terminal_at,target,state,1::bigint n FROM new_rows UNION ALL SELECT terminal_at,target,state,-1::bigint n FROM old_rows)
-  SELECT (terminal_at AT TIME ZONE 'UTC')::date day,target,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint r FROM changes GROUP BY 1,2 ORDER BY 1,2 LOOP
+  SELECT (terminal_at AT TIME ZONE 'UTC')::date AS day,target,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint r FROM changes GROUP BY 1,2 ORDER BY 1,2 LOOP
    IF a.a>0 OR a.r>0 THEN
     INSERT INTO terminal_partition_inserts(day,target,applied,retired) VALUES(a.day,a.target,greatest(a.a,0),greatest(a.r,0)) ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_inserts.applied+excluded.applied,retired=terminal_partition_inserts.retired+excluded.retired;
    END IF;

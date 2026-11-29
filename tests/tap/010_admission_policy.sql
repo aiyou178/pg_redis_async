@@ -24,7 +24,7 @@ SELECT ok(NOT has_function_privilege('app','redis_async._reserve_pair(text,bigin
 SELECT is((SELECT proconfig FROM pg_proc WHERE oid='redis_async._init_budget(text,bigint)'::regprocedure),ARRAY['search_path=pg_catalog'],'fresh compatibility helper has a pinned search path');
 
 SAVEPOINT dimensions;
-SELECT redis_async.configure_limits('{"active_rows":1,"active_bytes":1,"terminal_rows":4,"terminal_bytes":1024}','admit') \gset
+SELECT lives_ok($$SELECT redis_async.configure_limits('{"active_rows":1,"active_bytes":1,"terminal_rows":4,"terminal_bytes":1024}','admit')$$,'lowering bounds accounts for this transaction''s released active reservations');
 SELECT redis_async._quota_usage('admit') AS before_target \gset
 SELECT redis_async._quota_usage('') AS before_db \gset
 SELECT is(redis_async._quota_try_reserve('admit',2,2,1),7,'failed masks include rows, bytes and terminal slots');

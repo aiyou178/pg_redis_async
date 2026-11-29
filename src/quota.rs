@@ -119,6 +119,21 @@ fn index(scope: &str) -> usize {
 fn sub() -> u32 {
     unsafe { pg_sys::GetCurrentSubTransactionId() }
 }
+fn private_credits(slot: usize) -> [i64; 3] {
+    LOCAL.with_borrow(|l| {
+        let mut credits = [0; 3];
+        for d in &l.deltas {
+            if d.slot == slot {
+                for (n, v) in d.values.iter().enumerate() {
+                    if *v < 0 {
+                        credits[n] -= v;
+                    }
+                }
+            }
+        }
+        credits
+    })
+}
 #[pg_extern(sql = false)]
 pub fn quota_ready(scope: &str) -> bool {
     let i = index(scope);
@@ -189,19 +204,7 @@ pub fn quota_try_reserve(scope: &str, rows: i64, bytes: i64, terminal: i64) -> i
     if values.iter().any(|v| *v < 0) {
         error!("negative reservation");
     }
-    let credits = LOCAL.with_borrow(|l| {
-        let mut v = [0i64; 3];
-        for d in &l.deltas {
-            if d.slot == i {
-                for (n, a) in d.values.iter().enumerate() {
-                    if *a < 0 {
-                        v[n] -= a;
-                    }
-                }
-            }
-        }
-        v
-    });
+    let credits = private_credits(i);
     let limits = LOCAL
         .with_borrow(|l| {
             l.limits
@@ -280,7 +283,10 @@ pub fn quota_limits(scope: &str, rows: i64, bytes: i64, terminal: i64) {
     for n in 0..3 {
         c.limits[n].store(old[n].min(v[n]), SeqCst);
     }
-    if c.used.iter().zip(v).any(|(a, b)| a.load(SeqCst) > b) {
+    // This transaction's deletions become visible with its final limits.
+    // Keep those credits private, just as reservation admission does.
+    let credits = private_credits(i);
+    if (0..3).any(|n| c.used[n].load(SeqCst) > v[n].saturating_add(credits[n])) {
         for (a, v) in c.limits.iter().zip(old) {
             a.store(v, SeqCst);
         }

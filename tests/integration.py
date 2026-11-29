@@ -152,7 +152,6 @@ def run(
             )
         from review_followup import launcher_startup
 
-        launcher_startup(connect)
         if upgrade_from:
             from upgrade import prepare, verify
 
@@ -168,6 +167,9 @@ def run(
             shutil.copy2(library, private_library)
             pgctl("start")
             verify(pg, sock, connect, pgtap_sql)
+        # The released library has its own launcher behavior. Exercise the
+        # current launcher's database-free contract after the offline swap.
+        launcher_startup(connect)
         with connect("postgres") as c:
             c.execute("CREATE DATABASE contracts")
             contracts(pg, sock, pgtap_sql)
