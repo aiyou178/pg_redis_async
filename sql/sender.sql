@@ -55,17 +55,32 @@ BEGIN
  PERFORM _track('@ack',0);
 END
 $$;
-CREATE FUNCTION redis_async._take_batch(j jsonb,max_rows integer DEFAULT 128,max_keys integer DEFAULT 32) RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+-- This selector can see thousands of new rows immediately after ANALYZE saw
+-- an empty queue. Prefer the turn and identity indexes even with that estimate.
+-- The final sorts operate on at most 256 candidates per source. PostgreSQL
+-- restores the caller's planner settings before running any projector.
+CREATE FUNCTION redis_async._take_batch(j jsonb,max_rows integer DEFAULT 128,max_keys integer DEFAULT 32)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp
+SET enable_seqscan=off SET enable_sort=off SET enable_incremental_sort=off SET jit=off AS $$
  WITH receipt_head AS MATERIALIZED(
  SELECT a.target,a.seq,a.projector,a.version,a.revision,a.policy,a.logical_key,0::bigint dirty_gen,greatest(a.created_at,a.next_attempt_at) turn_at,a.created_at FROM outbox_active a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
  AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
- AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY turn_at,seq LIMIT 256),
+ AND a.revision <= coalesce((
+   SELECT b.revision FROM outbox_active b
+   WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key)
+     AND b.state IN('pending','retry') ORDER BY b.revision LIMIT 1),a.revision)
+ AND a.revision <= coalesce((
+   SELECT CASE WHEN b.state IN('pending','retry') THEN b.revision END FROM dirty_set b
+   WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key)),a.revision)
+ ORDER BY turn_at,seq LIMIT 256),
  dirty_head AS MATERIALIZED(
  SELECT a.target,NULL::bigint seq,a.projector,a.version,a.revision,a.policy,a.logical_key,a.dirty_gen,greatest(a.created_at,a.last_served_at,a.next_attempt_at) turn_at,a.created_at FROM dirty_set a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
  AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
- AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY turn_at,projector,logical_key LIMIT 256),
+ AND a.revision <= coalesce((
+   SELECT b.revision FROM outbox_active b
+   WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key)
+     AND b.state IN('pending','retry') ORDER BY b.revision LIMIT 1),a.revision)
+ ORDER BY turn_at,projector,logical_key LIMIT 256),
  candidates AS(SELECT * FROM receipt_head UNION ALL SELECT * FROM dirty_head),
  head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active'),
  identities AS(SELECT projector,logical_key,min(turn_at) due FROM head GROUP BY projector,logical_key ORDER BY due,projector,logical_key LIMIT least(greatest(max_keys,1),128)),

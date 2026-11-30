@@ -259,6 +259,8 @@ The implementation for F-39–F-45 drains ready replies between target turns and
 
 The benchmark driver records the offered schedule, independent observer lag, per-target counters and visibility bounds. The paired B04 and alternating B06 runs start separate disposable clusters. Retention catch-up uses separately identified seeded history and expired debt. Qualify each budget from the measured workload and payload.
 
+The batch selector reads the earliest outstanding receipt revision through the identity index and checks the single dirty row for that identity. The selector prefers ordered index scans while queue statistics catch up after a burst. R25 exercises that path with stale statistics and a delayed predecessor in either source. B03 counts the original debt, newly matured receipts and remaining debt at the load deadline and again after drain.
+
 ## 5. Release Verification & Benchmark Gate
 
 The 0.0.2 [acceptance requirements](acceptance.md) cover `A01`–`A34`, `P01`–`P06`, `R01`–`R25` and `B01`–`B06`. Release qualification still requires the lifecycle and fairness cases (`F-44`, `F-45`) and measurements for the open performance gates (`F-39`–`F-43`).

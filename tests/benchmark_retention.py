@@ -204,19 +204,72 @@ def cleanup_experiment(db, retain, load):
         ).fetchone()[0]
 
     original = debt(boundary)
+    # All receipts that can mature during the 60 s debt phase already exist.
+    # Copy their expiry schedule without holding a snapshot on the live queue.
+    horizon = boundary + timedelta(minutes=10)
+    db.execute(
+        """CREATE TEMP TABLE bench_maturing AS
+           SELECT expires_at,count(*) AS receipt_count FROM (
+             SELECT terminal_at+%s::interval AS expires_at FROM redis_async.receipt_terminal
+             WHERE state='applied' AND terminal_at>%s::timestamptz-%s::interval
+               AND terminal_at<=%s::timestamptz-%s::interval
+             UNION ALL
+             SELECT terminal_at+interval '7 days' FROM redis_async.receipt_terminal
+             WHERE state='retired' AND terminal_at>%s::timestamptz-interval '7 days'
+               AND terminal_at<=%s::timestamptz-interval '7 days'
+           ) m GROUP BY expires_at""",
+        (retain, boundary, retain, horizon, retain, boundary, horizon),
+    )
+    census = {}
+
+    def observe(label):
+        # Both counts see one snapshot. The original cutoff stays fixed, while
+        # the second includes every proof due at this observation.
+        at, old_due, all_due = db.execute(
+            """WITH due AS (
+                 SELECT terminal_at<=%s::timestamptz-%s::interval AS original
+                 FROM redis_async.receipt_terminal
+                 WHERE state='applied' AND terminal_at<=statement_timestamp()-%s::interval
+                 UNION ALL
+                 SELECT terminal_at<=%s::timestamptz-interval '7 days'
+                 FROM redis_async.receipt_terminal
+                 WHERE state='retired' AND terminal_at<=statement_timestamp()-interval '7 days')
+               SELECT statement_timestamp(),count(*) FILTER (WHERE original),count(*) FROM due""",
+            (boundary, retain, retain, boundary),
+        ).fetchone()
+        matured = None
+        if at <= horizon:
+            (matured,) = db.execute(
+                "SELECT coalesce(sum(receipt_count),0)::bigint FROM pg_temp.bench_maturing WHERE expires_at<=%s",
+                (at,),
+            ).fetchone()
+        assert old_due <= original and old_due <= all_due
+        assert matured is None or all_due <= original + matured
+        census[label] = {
+            "observed_at": at.isoformat(),
+            "original_remaining": old_due,
+            "all_overdue": all_due,
+            "newly_due_since_boundary": matured,
+            "removed_since_boundary": original + matured - all_due
+            if matured is not None
+            else None,
+        }
+
     start = time.monotonic()
-    result = load(original)
-    remaining_original = debt(boundary)
+    result = load(original, observe)
+    observe("after_drain")
+    db.execute("DROP TABLE pg_temp.bench_maturing")
     gross = result["receipt_counter_delta"]
     experiment = {
         "selection_plans": observed,
         "same_partition_plans": child_probe,
         "known_seeded_due": 100200,
         "initial_expired": original,
-        "old_debt_remaining": remaining_original,
-        "all_overdue_at_finish": debt(
-            db.execute("SELECT clock_timestamp()").fetchone()[0]
-        ),
+        "original_cutoff": boundary.isoformat(),
+        "maturity_schedule_through": horizon.isoformat(),
+        "debt_census": census,
+        "old_debt_remaining": census["after_drain"]["original_remaining"],
+        "all_overdue_at_finish": census["after_drain"]["all_overdue"],
         "gross_row_expiry": gross.get("row_expiry", 0),
         "partition_expiry": gross.get("partition_expiry", 0),
         "early_eviction": gross.get("early_eviction", 0),

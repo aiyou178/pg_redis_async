@@ -283,6 +283,7 @@ def benchmark(
         fault=True,
         admission_only=False,
         debt=0,
+        observe_debt=None,
     ):
         nonlocal phase_number
         phase_id = phase_number
@@ -637,6 +638,8 @@ def benchmark(
                     cleaned_before = measure.execute(
                         "SELECT (redis_async._quota_usage('')->>'total_clean_deleted')::bigint"
                     ).fetchone()[0]
+                if observe_debt:
+                    observe_debt("before_release")
                 wal_before = measure.execute(
                     "SELECT pg_current_wal_insert_lsn()::text"
                 ).fetchone()[0]
@@ -770,6 +773,8 @@ def benchmark(
                 # Waiting writers can still be observing ACKs after the load
                 # deadline. Include that join time in the backlog drain.
                 drain = time.monotonic()
+                if observe_debt:
+                    observe_debt("after_deadline")
                 for future in futures:
                     future.result()
                 if slow:
@@ -952,7 +957,11 @@ def benchmark(
             from benchmark_retention import cleanup_experiment
 
             retention = cleanup_experiment(
-                c, retain, lambda debt: phase("queue", True, debt=debt)
+                c,
+                retain,
+                lambda debt, observe=None: phase(
+                    "queue", True, debt=debt, observe_debt=observe
+                ),
             )
         paired = by_connection_use = None
         if case == "B04" and baseline_result:
