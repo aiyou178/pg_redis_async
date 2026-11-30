@@ -1,6 +1,91 @@
 """Measure indexed expiry and known debt separately from filling a real window."""
 
 import time
+from datetime import timedelta
+
+from psycopg import sql
+
+
+def same_partition_plans(db, cutoff, retained_at, seed):
+    # All three populations occupy the same attached child. Resolve it from real
+    # tuples so a parent plan that prunes the million rows cannot satisfy the probe.
+    [(oid, retained)] = db.execute(
+        """SELECT tableoid, count(*) FROM redis_async.receipt_terminal
+           WHERE terminal_at=%s GROUP BY tableoid""",
+        (retained_at,),
+    ).fetchall()
+    assert retained == 1_000_000
+    (name,) = db.execute(
+        """SELECT c.relname FROM pg_class c JOIN pg_inherits i ON i.inhrelid=c.oid
+           WHERE c.oid=%s AND i.inhparent='redis_async.receipt_terminal'::regclass""",
+        (oid,),
+    ).fetchone()
+    child = sql.Identifier("redis_async", name)
+    select_due = sql.SQL(
+        """SELECT target,seq,terminal_at FROM {} WHERE state=%s AND terminal_at<=%s
+           ORDER BY terminal_at LIMIT 500 FOR UPDATE SKIP LOCKED"""
+    ).format(child)
+    explain = sql.SQL("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) ")
+    delete_due = sql.SQL(
+        """WITH applied AS MATERIALIZED ({}), retired AS MATERIALIZED ({}),
+           due AS (SELECT * FROM applied UNION ALL SELECT * FROM retired)
+           DELETE FROM redis_async.receipt_terminal r USING due
+           WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at)
+           RETURNING r.seq"""
+    ).format(select_due, select_due)
+
+    def measure(applied, retired):
+        selections = {}
+        for state, expected in (("applied", applied), ("retired", retired)):
+            with db.transaction(force_rollback=True):
+                plan = db.execute(explain + select_due, (state, cutoff)).fetchone()[0]
+                root = plan[0]["Plan"]
+                assert root["Actual Rows"] == min(500, expected)
+                nodes = [root]
+                while nodes:
+                    node = nodes.pop()
+                    if node.get("Relation Name") == name and node["Actual Loops"] > 0:
+                        break
+                    nodes.extend(node.get("Plans", []))
+                else:
+                    raise AssertionError(f"expiry selection did not visit {name}")
+                selections[state] = plan
+        with db.transaction(force_rollback=True):
+            deletion = db.execute(
+                explain + delete_due, ("applied", cutoff, "retired", cutoff)
+            ).fetchone()[0]
+            assert deletion[0]["Plan"]["Actual Rows"] == min(500, applied) + min(
+                500, retired
+            )
+        return {
+            "eligible": {"applied": applied, "retired": retired},
+            "select": selections,
+            "delete": deletion,
+        }
+
+    due_at = cutoff - timedelta(minutes=1)
+    observed = {
+        "partition": name,
+        "retained_rows": retained,
+        "synthetic_cutoff_utc": cutoff.isoformat(),
+        "retained_at": retained_at.isoformat(),
+        "due_at": due_at.isoformat(),
+    }
+    with db.transaction(force_rollback=True):
+        observed["none_due"] = measure(0, 0)
+        seed(100, "applied", due_at)
+        seed(100, "retired", due_at)
+        observed["mixed_due"] = measure(100, 100)
+        for _ in range(5):
+            seed(20000, "applied", due_at)
+        db.execute(sql.SQL("ANALYZE {}").format(child))
+        observed["large_debt"] = measure(100100, 100)
+    # Reclaim the aborted diagnostic rows before measuring concurrent cleanup.
+    db.execute(sql.SQL("VACUUM (ANALYZE) {}").format(child))
+    assert db.execute(sql.SQL("SELECT count(*) FROM {}").format(child)).fetchone() == (
+        retained,
+    )
+    return observed
 
 
 def cleanup_experiment(db, retain, load):
@@ -18,9 +103,8 @@ def cleanup_experiment(db, retain, load):
 
     db.execute("SELECT redis_async.set_retention('365 days','365 days')")
 
-    def seed(count, state, age):
+    def seed(count, state, at):
         with db.transaction():
-            at = db.execute("SELECT now()-%s::interval", (age,)).fetchone()[0]
             db.execute("SELECT redis_async._ensure_terminal_partition(%s)", (at,))
             assert db.execute(
                 "SELECT redis_async._reserve_pair('a',0,0,%s)", (count,)
@@ -32,15 +116,25 @@ def cleanup_experiment(db, retain, load):
                 (state, at, count),
             )
 
+    cutoff = db.execute(
+        """SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date + 1 + time '12:00')
+                  AT TIME ZONE 'UTC'"""
+    ).fetchone()[0]
+    retained_at = cutoff + timedelta(minutes=1)
     for _ in range(20):
-        seed(50000, "applied", "0 seconds")
+        seed(50000, "applied", retained_at)
     db.execute("ANALYZE redis_async.receipt_terminal")
+    child_probe = same_partition_plans(db, cutoff, retained_at, seed)
     observed = {"million_retained": plans()}
-    seed(100, "applied", retain + " 1 minute")
-    seed(100, "retired", "7 days 1 minute")
+    applied_at, retired_at = db.execute(
+        """SELECT now()-%s::interval-interval '1 minute',now()-interval '7 days 1 minute'""",
+        (retain,),
+    ).fetchone()
+    seed(100, "applied", applied_at)
+    seed(100, "retired", retired_at)
     observed["mixed_due"] = plans()
     for _ in range(5):
-        seed(20000, "applied", retain + " 1 minute")
+        seed(20000, "applied", applied_at)
     observed["large_debt"] = plans()
     db.execute("ANALYZE redis_async.receipt_terminal")
     observed["large_debt_analyzed"] = plans()
@@ -61,6 +155,7 @@ def cleanup_experiment(db, retain, load):
     gross = result["receipt_counter_delta"]
     return {
         "selection_plans": observed,
+        "same_partition_plans": child_probe,
         "known_seeded_due": 100200,
         "initial_expired": original,
         "old_debt_remaining": remaining_original,
