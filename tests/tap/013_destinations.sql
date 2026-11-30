@@ -45,6 +45,20 @@ SELECT ok(NOT EXISTS(SELECT FROM redis_async.destination_security WHERE target='
 SELECT throws_ok($$SELECT redis_async.set_destination_security('acl','{"auth":"none"}')$$,'P0001','unknown or retired target','retired target cannot be rotated');
 SELECT ok(NOT has_table_privilege(role,'redis_async.destination_security','SELECT') AND NOT has_function_privilege(role,'redis_async.set_destination_security(text,jsonb)','EXECUTE'),role||' cannot read or rotate private material') FROM unnest(ARRAY['app','pg_monitor','redis_async_sender']) role;
 SELECT ok(NOT EXISTS(SELECT FROM pg_extension,unnest(extconfig)c WHERE extname='pg_redis_async' AND c='redis_async.destination_security'::regclass),'dump excludes all private rows');
+SELECT redis_async.set_enabled('a',true) \gset
+SELECT redis_async.request_worker_start() \gset
+SELECT redis_async._seal(jsonb_build_object('t',target,'g',generation,'epoch',epoch)) FROM redis_async.runtime WHERE target='b' \gset
+SELECT ok(NOT redis_async._has_work(),'an enabled idle target does not compete for a sender solely because it is unsealed');
+SELECT redis_async.enqueue('a','item','fair') \gset
+SELECT ok(redis_async._has_work(),'a due receipt makes its database eligible for a sender');
+-- Exercise the control path with a granted writer, as if a connection had been opened.
+SELECT redis_async._epoch(jsonb_build_object('t',target,'g',generation)) FROM redis_async.runtime WHERE target='a' \gset
+SELECT redis_async._grant_session(jsonb_build_object('t',target,'g',generation,'epoch',epoch)) FROM redis_async.runtime WHERE target='a' \gset
+SELECT redis_async.request_worker_stop() \gset
+SELECT ok(redis_async._has_work(),'an outstanding stop barrier remains eligible for service');
+SELECT redis_async._seal(jsonb_build_object('t',target,'g',generation,'epoch',epoch)) FROM redis_async.runtime WHERE target='a' \gset
+SELECT redis_async._db_seal(generation) FROM redis_async.database_control \gset
+SELECT ok(NOT redis_async._has_work(),'a sealed stopped database with retained work yields its slot');
 SELECT * FROM finish();
 ROLLBACK;
 BEGIN ISOLATION LEVEL REPEATABLE READ;

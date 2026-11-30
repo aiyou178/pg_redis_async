@@ -234,6 +234,20 @@ CREATE OR REPLACE FUNCTION redis_async._settings() RETURNS jsonb LANGUAGE sql ST
  FROM target t JOIN runtime r ON r.target=t.name WHERE NOT t.retired),'[]')) FROM database_control d
 $$;
 
+CREATE OR REPLACE FUNCTION redis_async._has_work() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+ SELECT (d.desired <> 'active' AND d.sealed <> d.generation)
+     OR EXISTS (SELECT FROM runtime r WHERE r.slot IS NOT NULL AND r.sealed <> r.generation
+                AND (NOT r.enabled OR d.desired <> 'active'))
+     OR (d.desired = 'active' AND (
+           EXISTS (SELECT FROM outbox_active a JOIN runtime r ON r.target=a.target
+                   WHERE r.enabled AND a.state IN ('pending','retry') AND a.next_attempt_at<=statement_timestamp()
+                     AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))
+        OR EXISTS (SELECT FROM dirty_set a JOIN runtime r ON r.target=a.target
+                   WHERE r.enabled AND a.state IN ('pending','retry') AND a.next_attempt_at<=statement_timestamp()
+                     AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))))
+ FROM database_control d
+$$;
+
 CREATE OR REPLACE FUNCTION redis_async.stats(target text DEFAULT NULL) RETURNS TABLE(target_name text,fence_key text,pending bigint,retry bigint,dead bigint,applied bigint,retired bigint,active_bytes bigint,reserved_terminal_bytes bigint,oldest_pending timestamptz,oldest_retained_terminal_at timestamptz,last_ack timestamptz,next_retry timestamptz,failures integer,event_errors bigint,error_code text,generation bigint,sealed bigint,epoch bigint,in_flight boolean,database_state text,worker_pid integer,last_dispatch timestamptz,limits jsonb) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
  SELECT r.target,'__pg_redis_async:'||d.instance||':'||_database_oid()||':'||r.target,b.active-b.retry-b.dead,b.retry,b.dead,b.applied,b.retired,b.bytes,b.reserved*256,
  (SELECT min(created_at) FROM(SELECT created_at FROM outbox_active WHERE outbox_active.target=r.target AND state IN('pending','retry') UNION ALL SELECT created_at FROM dirty_set WHERE dirty_set.target=r.target AND state IN('pending','retry'))x),

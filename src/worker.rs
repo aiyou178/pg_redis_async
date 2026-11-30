@@ -171,7 +171,7 @@ pub(crate) fn listed(n: &str) -> bool {
 }
 struct Child {
     handle: *mut pg_sys::BackgroundWorkerHandle,
-    since: Instant,
+    ready_since: Option<Instant>,
     terminating: bool,
 }
 #[derive(Default)]
@@ -285,6 +285,13 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                 unsafe { pg_sys::TerminateBackgroundWorker(c.handle) };
                 c.terminating = true;
             }
+            // Database startup and role qualification can take a whole timeslice.
+            // Start the service clock only once this sender can dispatch work.
+            if c.ready_since.is_none()
+                && shared::for_db(*db).is_some_and(|h| h.qualified.load(Ordering::Acquire))
+            {
+                c.ready_since = Some(Instant::now());
+            }
             true
         });
         let now = Instant::now();
@@ -315,13 +322,14 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
             if let Some((db, _)) = children
                 .iter()
                 .filter(|(db, c)| {
-                    c.since.elapsed() > Duration::from_secs(1)
+                    c.ready_since
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
                         && (excess
                             || waiting_dirty
                             || shared::for_db(**db)
                                 .is_some_and(|h| !h.dirty.load(Ordering::Acquire)))
                 })
-                .min_by_key(|(_, c)| c.since)
+                .min_by_key(|(_, c)| c.ready_since)
                 && let Some(h) = shared::for_db(*db)
             {
                 h.drain.store(true, Ordering::Release);
@@ -361,7 +369,7 @@ pub extern "C-unwind" fn redis_async_launcher(_arg: pg_sys::Datum) {
                     db,
                     Child {
                         handle,
-                        since: now,
+                        ready_since: None,
                         terminating: false,
                     },
                 );
@@ -669,7 +677,6 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     let Some(hot) = shared::allocate(db_oid()) else {
         return;
     };
-    hot.qualified.store(true, Ordering::Release);
     hot.sender.store(proc_slot(), Ordering::Release);
     if let Some(s) = REG.exclusive().slots.iter_mut().find(|s| s.db == db_oid()) {
         s.proc_slot = proc_slot();
@@ -696,6 +703,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     let mut clean_interval = Duration::from_secs(1);
     let mut partitioned = cleaned;
     let mut metered = Instant::now();
+    hot.qualified.store(true, Ordering::Release);
     loop {
         sighup();
         if io.is_finished() {

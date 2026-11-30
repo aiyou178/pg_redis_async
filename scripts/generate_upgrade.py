@@ -66,7 +66,7 @@ INSERT INTO redis_async.destination_security(target,material)
     definition("api.sql", "_control"),
     *(
         definition("sender.sql", name)
-        for name in ("_settings", "stats", "retire_target")
+        for name in ("_settings", "_has_work", "stats", "retire_target")
     ),
     """-- Existing application, monitor and sender grants survive CREATE OR REPLACE.
 REVOKE ALL ON FUNCTION redis_async._valid_destination_security(text,text),redis_async._valid_destination_server(text),

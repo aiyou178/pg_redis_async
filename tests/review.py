@@ -322,7 +322,7 @@ def many_databases(c, connect, redis, relay, security_b):
                         "SELECT (redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt],25000)).outcome",
                         (ticket,),
                     ).fetchone()[0]
-                    assert outcome == "applied"
+                    assert outcome == "applied", (names[index], ticket, outcome)
                     assert redis(1, "GET", "demo:fair", db=8 + index) == "latest"
         for name in names:
             with connect(name) as db:

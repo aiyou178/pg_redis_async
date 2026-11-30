@@ -278,7 +278,17 @@ BEGIN
 END
 $$;
 CREATE FUNCTION redis_async._has_work() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
- SELECT d.desired<>'stopped' AND (EXISTS(SELECT FROM runtime WHERE sealed<>generation) OR (d.desired='active' AND (EXISTS(SELECT FROM outbox_active a JOIN runtime r ON r.target=a.target WHERE r.enabled AND a.state IN('pending','retry') AND a.next_attempt_at<=statement_timestamp() AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp())) OR EXISTS(SELECT FROM dirty_set a JOIN runtime r ON r.target=a.target WHERE r.enabled AND a.state IN('pending','retry') AND a.next_attempt_at<=statement_timestamp() AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))))) FROM database_control d
+ SELECT (d.desired <> 'active' AND d.sealed <> d.generation)
+     OR EXISTS (SELECT FROM runtime r WHERE r.slot IS NOT NULL AND r.sealed <> r.generation
+                AND (NOT r.enabled OR d.desired <> 'active'))
+     OR (d.desired = 'active' AND (
+           EXISTS (SELECT FROM outbox_active a JOIN runtime r ON r.target=a.target
+                   WHERE r.enabled AND a.state IN ('pending','retry') AND a.next_attempt_at<=statement_timestamp()
+                     AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))
+        OR EXISTS (SELECT FROM dirty_set a JOIN runtime r ON r.target=a.target
+                   WHERE r.enabled AND a.state IN ('pending','retry') AND a.next_attempt_at<=statement_timestamp()
+                     AND (r.retry_at IS NULL OR r.retry_at<=statement_timestamp()))))
+ FROM database_control d
 $$;
 
 CREATE FUNCTION redis_async.replay_dead_letter (target text, max_rows int DEFAULT 100)
