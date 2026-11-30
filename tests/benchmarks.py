@@ -23,7 +23,7 @@ from database import remove_fixture_tree
 
 
 class Samples:
-    """Bounded uniform reservoir, including for a full 24-hour retention run."""
+    """Keep memory bounded for long-running latency measurements."""
 
     def __init__(self, limit=65536):
         self.limit = limit
@@ -165,6 +165,9 @@ def benchmark(
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
+    requested_seconds = seconds
+    if case == "B03" and retention_hours == 24:
+        seconds = min(seconds, 60)
     if writers is None:
         writers = {"B04": 100, "B06": 64}.get(case, 32)
     if not 1 <= writers <= (32 if case == "B01" else 100):
@@ -988,6 +991,12 @@ def benchmark(
                 paired[metric] = quantiles(delta)
                 for name, samples in cohorts.items():
                     by_connection_use[name][metric] = quantiles(samples)
+        window_covered = (
+            case == "B03"
+            and retention_hours == 1
+            and seconds >= 3600
+            and result["window_elapsed_seconds"] >= 3600
+        )
         output_data = {
             "case": case,
             "source_commit": source_commit,
@@ -1011,6 +1020,7 @@ def benchmark(
             and Path("/.dockerenv").exists(),
             "platform": platform.platform(),
             "cpu_count": os.cpu_count(),
+            "requested_seconds_per_phase": requested_seconds,
             "seconds_per_phase": seconds,
             "writers": writers,
             "target_rate": target_rate,
@@ -1032,8 +1042,12 @@ def benchmark(
             if case == "B05"
             else None,
             "retention_hours": retention_hours,
-            "retention_window_covered": case == "B03"
-            and seconds >= retention_hours * 3600,
+            "retention_measurement": (
+                "natural_window_and_seeded_debt" if window_covered else "seeded_debt"
+            )
+            if case == "B03"
+            else None,
+            "retention_window_covered": window_covered,
             "baseline": baseline_result,
             "baseline_topology": "independent postmaster with empty shared_preload_libraries"
             if baseline

@@ -186,6 +186,10 @@ def cleanup_experiment(db, retain, load):
         (retain,),
     ).fetchone()
     seed(100, "applied", applied_at)
+    last_seq_sql = (
+        "SELECT currval(pg_get_serial_sequence('redis_async.outbox_active','seq'))"
+    )
+    expired_seq = db.execute(last_seq_sql).fetchone()[0]
     seed(100, "retired", retired_at)
     observed["mixed_due"] = plans()
     for _ in range(5):
@@ -193,6 +197,11 @@ def cleanup_experiment(db, retain, load):
     observed["large_debt"] = plans()
     db.execute("ANALYZE redis_async.receipt_terminal")
     observed["large_debt_analyzed"] = plans()
+    (protected_at,) = db.execute(
+        "SELECT statement_timestamp()-%s::interval+interval '15 minutes'", (retain,)
+    ).fetchone()
+    seed(1, "applied", protected_at)
+    protected_seq = db.execute(last_seq_sql).fetchone()[0]
     boundary = db.execute("SELECT clock_timestamp()").fetchone()[0]
 
     def debt(cutoff):
@@ -258,6 +267,18 @@ def cleanup_experiment(db, retain, load):
     start = time.monotonic()
     result = load(original, observe)
     observe("after_drain")
+    # Look up exact tickets after the timed phase. A slow cleaner can leave
+    # overdue work, but must keep the ticket still inside its retention window.
+    checked_at, protected_in_window, statuses = db.execute(
+        """SELECT statement_timestamp(), statement_timestamp()<%s::timestamptz+%s::interval,
+                  jsonb_object_agg(seq::text,status)
+           FROM redis_async.receipt_status(ARRAY[('a',%s)::redis_async.receipt,
+                                                  ('a',%s)::redis_async.receipt])""",
+        (protected_at, retain, expired_seq, protected_seq),
+    ).fetchone()
+    assert protected_in_window and statuses[str(protected_seq)] == "applied"
+    if census["after_drain"]["original_remaining"] == 0:
+        assert statuses[str(expired_seq)] == "unknown"
     db.execute("DROP TABLE pg_temp.bench_maturing")
     gross = result["receipt_counter_delta"]
     experiment = {
@@ -266,6 +287,19 @@ def cleanup_experiment(db, retain, load):
         "known_seeded_due": 100200,
         "initial_expired": original,
         "original_cutoff": boundary.isoformat(),
+        "cutoff_receipts": {
+            "checked_at": checked_at.isoformat(),
+            "expired": {
+                "seq": expired_seq,
+                "terminal_at": applied_at.isoformat(),
+                "status": statuses[str(expired_seq)],
+            },
+            "protected": {
+                "seq": protected_seq,
+                "terminal_at": protected_at.isoformat(),
+                "status": statuses[str(protected_seq)],
+            },
+        },
         "maturity_schedule_through": horizon.isoformat(),
         "debt_census": census,
         "old_debt_remaining": census["after_drain"]["original_remaining"],

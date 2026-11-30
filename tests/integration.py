@@ -878,7 +878,14 @@ if __name__ == "__main__":
         type=int,
         help="Scheduled updates/s (B02) or tickets/s (B03) for load calibration",
     )
-    ap.add_argument("--benchmark-retention-hours", type=int, choices=[1, 24], default=1)
+    ap.add_argument(
+        "--benchmark-retention-hours",
+        type=int,
+        choices=[1, 24],
+        default=1,
+        help="B03 applied retention in hours. The 24-hour case seeds overdue receipts "
+        "and limits each load phase to 60 seconds.",
+    )
     ap.add_argument(
         "--benchmark-isolation",
         choices=["blackhole", "slow_projection"],

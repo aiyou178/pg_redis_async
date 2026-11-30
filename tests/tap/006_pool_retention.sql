@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(34);
+SELECT plan(38);
 SELECT redis_async.configure_target('pool_test','pool.invalid') \gset
 SELECT is((SELECT min_pool_size FROM redis_async.target WHERE name='pool_test'),1,'minimum idle pool defaults to one');
 SELECT is((SELECT max_pool_size FROM redis_async.target WHERE name='pool_test'),1,'maximum physical pool defaults to one');
@@ -65,5 +65,25 @@ SELECT redis_async._finish('a',array_agg(seq),'applied',NULL) FROM redis_async.o
 SELECT demo.backdate_receipts(interval '2 hours',array_agg(seq)) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied' \gset
 SELECT is(redis_async._clean(),105,'adaptive cleanup removes a small expired backlog');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied'),0::bigint,'adaptive cleanup drains eligible rows');
+
+SELECT redis_async.set_retention('24 hours','7 days') \gset
+SELECT (redis_async.enqueue('a','item','cutoff_older')).seq AS older \gset
+SELECT (redis_async.enqueue('a','item','cutoff_equal')).seq AS equal_seq \gset
+SELECT (redis_async.enqueue('a','item','cutoff_newer')).seq AS newer \gset
+SELECT redis_async._finish('a',ARRAY[:older,:equal_seq,:newer]::bigint[],'applied',NULL) \gset
+-- All four calls share the same statement_timestamp(), including at UTC midnight.
+CREATE FUNCTION pg_temp.clean_at_cutoff(older bigint, equal_seq bigint, newer bigint)
+RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM demo.backdate_receipts(interval '24 hours' + interval '1 microsecond',ARRAY[older]);
+  PERFORM demo.backdate_receipts(interval '24 hours',ARRAY[equal_seq]);
+  PERFORM demo.backdate_receipts(interval '24 hours' - interval '1 microsecond',ARRAY[newer]);
+  RETURN redis_async._clean();
+END
+$$;
+SELECT is(pg_temp.clean_at_cutoff(:older,:equal_seq,:newer),2,'24-hour cleanup removes the two eligible receipts');
+SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:older)::redis_async.receipt])),'unknown','one microsecond before the cutoff expires');
+SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:equal_seq)::redis_async.receipt])),'unknown','the cutoff itself is inclusive');
+SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:newer)::redis_async.receipt])),'applied','one microsecond after the cutoff survives that pass');
 SELECT * FROM finish();
 ROLLBACK;
