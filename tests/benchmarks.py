@@ -555,6 +555,7 @@ def benchmark(
                                     paired_samples[f"{index}/{arrival_slot}"] = [
                                         float(server_ms),
                                         enqueue_ms,
+                                        counter == 0,
                                     ]
                             samples["dml_enqueue_ms"].append(
                                 (dml_finished - started) * 1000
@@ -953,16 +954,31 @@ def benchmark(
             retention = cleanup_experiment(
                 c, retain, lambda debt: phase("queue", True, debt=debt)
             )
-        paired = None
+        paired = by_connection_use = None
         if case == "B04" and baseline_result:
             base_samples = baseline_result.pop("paired_samples")
             ext_samples = result.pop("paired_samples")
             paired = {}
+            by_connection_use = {k: {} for k in ("first", "reused", "mixed")}
             for pos, metric in enumerate(("server_ms", "client_ms")):
                 delta = Samples()
-                for key in base_samples.keys() & ext_samples.keys():
-                    delta.append(ext_samples[key][pos] - base_samples[key][pos])
+                cohorts = {k: Samples() for k in by_connection_use}
+                for key, ext in ext_samples.items():
+                    base = base_samples.get(key)
+                    if base is None:
+                        continue
+                    diff = ext[pos] - base[pos]
+                    delta.append(diff)
+                    # Match the first successful call on both connections,
+                    # reused connections on both, or mismatched histories.
+                    if ext[2] != base[2]:
+                        cohort = "mixed"
+                    else:
+                        cohort = "first" if ext[2] else "reused"
+                    cohorts[cohort].append(diff)
                 paired[metric] = quantiles(delta)
+                for name, samples in cohorts.items():
+                    by_connection_use[name][metric] = quantiles(samples)
         output_data = {
             "case": case,
             "source_commit": source_commit,
@@ -1018,6 +1034,7 @@ def benchmark(
             "retention_experiment": retention,
             "extension_first": extension_first,
             "paired_by_writer_and_scheduled_arrival": paired,
+            "paired_by_connection_use": by_connection_use,
             "relay_command_counts": dict(relay.counts),
             "measurement_limits": [
                 "Propagation delay is full duplex and non-serializing; it is application-level emulation, not kernel packet RTT.",
