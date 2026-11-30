@@ -403,9 +403,10 @@ CREATE FUNCTION redis_async.enqueue_batch(target text,projector text,logical_key
 DECLARE p redis_async.projector; who oid:=_actor(); result receipt[]; r receipt; c bigint;
 BEGIN
  IF coalesce(cardinality($3),0) NOT BETWEEN 1 AND 1024 OR array_ndims($3)<>1 OR EXISTS(SELECT FROM unnest($3) k WHERE k IS NULL OR octet_length(k) NOT BETWEEN 1 AND 1024) THEN RAISE EXCEPTION 'expected 1..1024 valid keys';END IF;
+ LOCK TABLE outbox_active,dirty_set IN ROW EXCLUSIVE MODE;
  SELECT * INTO p FROM _admission($1,$2,who);
  PERFORM _quota_init($1);
- LOCK TABLE outbox_active,dirty_set IN ROW EXCLUSIVE MODE;SELECT sum(512+octet_length(k)) INTO c FROM unnest($3) k;
+ SELECT sum(512+octet_length(k)) INTO c FROM unnest($3) k;
  IF NOT _admit($1,cardinality($3),c,cardinality($3)) THEN RETURN '{}'::receipt[];END IF;
  WITH added AS(INSERT INTO outbox_active(target,projector,version,revision,policy,logical_key,owner_role,cost)
  SELECT $1,$2,p.version,p.revision,p.policy,k,who,512+octet_length(k) FROM unnest($3) WITH ORDINALITY x(k,n) ORDER BY n RETURNING target,seq)
@@ -508,6 +509,7 @@ DECLARE
 BEGIN
   PERFORM
     _check_receipts ($1);
+  PERFORM _receipt_lookup();
   -- A wait can span ATTACH PARTITION. Replan this fixed lookup each time:
   -- a cached empty/older partition tree can otherwise omit a new proof even
   -- after the same snapshot sees its outbox deletion. Values stay bound.
@@ -600,8 +602,13 @@ BEGIN
       JOIN unnest($1) x USING (target, seq)) THEN
   RAISE EXCEPTION 'commit the enqueue transaction before waiting';
 END IF;
+  IF $2>0 THEN
+    PERFORM _check_receipts($1);
+    PERFORM _subscribe_receipts(array_agg(x.target ORDER BY ord),array_agg(x.seq ORDER BY ord))
+    FROM unnest($1) WITH ORDINALITY x(target,seq,ord);
+  END IF;
   LOOP
-    observed:=_wait_generation();
+    observed:=_receipt_generation();
     SELECT
       array_agg(s ORDER BY s.target, s.seq),
       bool_or(s.status IN ('dead', 'unknown', 'retired')),
@@ -614,6 +621,7 @@ END IF;
       receipt_status ($1) s;
     elapsed := (_monotonic_ms() - started)::integer;
     IF bad OR ok OR elapsed >= $2 THEN
+      IF $2>0 THEN PERFORM _unsubscribe_receipts();END IF;
       RETURN (
         CASE WHEN bad THEN
           'terminal'
@@ -626,7 +634,7 @@ END IF;
         elapsed);
     END IF;
     PERFORM
-      _wait_change(observed,least(1000,$2-elapsed));
+      _wait_receipts(observed,least(1000,$2-elapsed));
   END LOOP;
 END
 $$;

@@ -105,7 +105,7 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 
 执行产生的结果保留在 CI/任务产物中，关联源码提交、PG/Redis/工具链版本、构建参数及 payload 校验和；每项标注通过、失败、未执行或分支未覆盖，并附故障点、SQL/两端 Redis 观察与清理信息。这里的入口映射只帮助定位自动化，不表示 A01–A34 或 P01–P06 已实现、已执行或通过。发布评审逐项对照要求处理未覆盖分支，不把历史版本结果外推到当前版本。
 
-## 设计评审回归用例 R01–R22
+## 设计评审回归用例 R01–R25
 
 以下要求对应 [design-review-spec.md](design-review-spec.md)，不是通过记录。SQL 状态机优先放入 pgTAP，网络/并发/主备必须用真实服务。测试程序中的单个场景不能替代同一行其他故障分支。
 
@@ -134,6 +134,24 @@ pgTAP 为测试依赖，安装匹配 major 的包，或通过 `--pgtap-sql /path
 | R21 | 在 sender 读取 `_settings()`（`desired = 'stopped'`）至退出置位 `s.stopped = true` 的窗口内并发提交 `request_worker_start()`；反复顶层/savepoint 回滚 `configure_target()`；传入 `terminal_bytes < 256`；单目标短 `p.defer`；并发修改不同限额字段 | worker 保持活跃或立即重启，不出现 `desired='active'` 且 `s.stopped=true` 的假死；回滚不泄漏共享槽、复用后计数为零；`terminal_bytes < 256` 明确拒绝；deferred 到期无额外 250ms 闲等；并发部分限额修改均保留（对应 F-28、F-31） | review_second_round.py stop_start 用 advisory gate 拦住最终 stop 快照，scope_rollback/deferred_target/configuration_serialization；009_second_round.sql 覆盖 savepoint 槽位、256 字节边界、双账本回滚与权限；分别按前置条件执行 |
 | R22 | 分别耗尽 active_rows/active_bytes/terminal，多维同时不足及零增量；组合 DB/目标的 backpressure、evict、fail-open、显式/缺省策略（含双作用域同时终态满 `[4,4]` 下 backpressure+evict 与 fail-open+evict、目标自身无合格证明时的 `[4,4]`、仅配置库级 `set_overflow_policy(NULL,'evict_oldest_applied','0 seconds')` 时未配置目标的 floor 继承）；在 DELETE 开始后用另一个 backend 填满活跃容量并提高终态限额；同一事务跨 scope 反复提额/降额并回滚 savepoint；退休目标保留合格 applied，另一目标 floor 保护；空闲池反复观察已锁存故障 | 位掩码准确且失败不留任一维度/作用域预留；活跃容量失败不尝试删证明；仅目标失败遵守显式目标策略，无显式行才继承 DB 的 overflow 与 `minimum_retention`；双作用域同时终态不足时必须双方均允许淘汰，不绕过任一失败的 backpressure/fail-open；仅目标满足而库级终态仍不足（`[4,0]`）时才跨目标有界回收；未成功准入的试探淘汰整体回滚，最终 fail-open 提交仍完整保留证明/删除账本/清理计数；只有全部仍失败作用域允许 fail-open 才省略，否则 53000；提交每槽只发布最终存活限额；DB 90% sweep 包含退休历史并保护 floor；反复池维护不再次失效 DNS（对应 F-32–F-34、F-36–F-37） | 010_admission_policy.sql：维度、策略组合/继承、回滚、退休水位与权限（含 `[4,4]` 双向混合策略与一致退化、无跨目标空转、近期证明继承零 floor，以及显式行保留已复制的 overflow/floor；删除触发器的非事务序列可观察被回滚的无效删除尝试；F-37 按实际接口断言 `_quota_usage` 的 `active_rows`、公开 `pending` 与 `limits.quota.active_rows`，区分当前用量和配置上限）；review_admission.py：真实 DELETE gate + 并发容量变化、最终限额提交；native.rs：生产 CAS/发布 helper 与真实 Manager.connect 的 retained-error/DNS 代次断言；分别按前置条件执行 |
 
+### R23 隔离、回执与批处理（F-39–F-42）
+
+- 双目标同时工作，B 的投影持续占用 PG 线程 100 ms。记录 A 的 Redis 回复到达、PG ACK 提交和客户端确认，按 B05 的速率和延迟预算判定。B 也须持续取得进展。如果使用辅助 PG worker，覆盖 slot 耗尽、在途暂停与停止，检查 fencing、投影角色和超时。
+- 让 64 个会话等待分属多个目标的精确票，包含同一组里乱序提交和有序号空洞的票。在注册前后、重查与挂起之间提交 ACK。记录通知和查询次数。只有可能受该变更影响的 waiter 需被唤醒，普通入队、空清理和回滚不应引发全组重查。分别验证 applied、dead、retired、淘汰或到期后的 unknown、控制封印、取消释放槽及读权限。整分区删除可按目标通知。初始无分区、等待中提交或回滚 ATTACH、DROP 后再建分区均须核对可见状态，迁移中的票不得误报 unknown。
+- 在同一批混合成功、noop、错误、已变更的 `dirty_gen` 及过期 epoch。通过精确票、终态原因、队列和配额账本断言正确性。对 500 ms 持事务的并发写入采集语句耗时和锁等待，覆盖 projector 激活、授权策略替换、savepoint 回滚与 R24。对含百万条保留证明的分区分别设置无到期、混合到期、大量到期，比较计划的实际访问行数、buffer、排序、WAL 和删除量，检查 applied 与 retired 均按各自窗口推进。
+
+### R24 退休及卸载时的并发准入（F-44）
+
+使用一次性库，在 READ COMMITTED 下完成配额初始化，暂停并封印目标。管理会话在 REPEATABLE READ 下先读取两张空工作表以固定快照。让另一会话仅提交 `enqueue`，然后管理会话调用 `retire_target`。用 `mark_dirty` 替换 `enqueue` 重做，再覆盖 SERIALIZABLE。管理请求须安全失败；从第三个会话确认目标仍有 slot、精确票仍为 pending 或 dirty 行仍在，且恢复投递后能处理这项工作。
+
+在已停止 sender、已移出 allowlist 且已封印的库中，以同样的时序分别尝试 `DROP EXTENSION` 和 `DROP SCHEMA redis_async CASCADE`。拒绝后扩展、工作与配额均应保留。再用 READ COMMITTED 和两个独立连接控制锁顺序：先入队时管理者须看到已提交工作并拒绝；管理者先独占并完成操作时，等待中的 writer 须失败或重新验证，不能返回成功却丢失工作。另测回滚的 writer、空库正常退休/卸载、已初始化配额的固定快照业务写入，以及允许保留工作的 R13 升级。
+
+### R25 持续热点下的同目标公平性（F-45）
+
+健康目标设 `batch_keys=1`、`max_inflight_batches=1`。在旧 dirty 键的投影送达 Redis、回复尚未交给 sender 时，提交同键更新和一个无物理键冲突的新键，然后释放回复。每次派发热点都重复更新。冷键分别使用精确票和 dirty 模式。旧 ACK 须保留新 generation。以冷键提交后的下一次选批为起点，在这个只有两个合格身份的夹具中，冷键应在两次成功派发内得到服务。按代理观察到的 Redis 成功投递计数，包括因代次过期而没有清除 dirty 行的投递。为夹具设总超时。热点持续时检查冷键的精确票或真实 Redis 值，停写后再检查热点收敛。
+
+扩大到逐票和 dirty 各超过 256 行，包含持续刷新的靠前键和已到期的 retry，同时有新 pending 到达。执行前按初始合格身份数和调度策略给出有限的批次数上限，记录每个哨兵键的等待批数与用时。两个窗口之外的哨兵及到期重试都须在上限内获选。未到期 retry、被更早 revision 阻挡的键和仍在途的冲突键须继续等待。
+
 ## 性能测量 B01–B06
 
 入口使用同一个私有 PG/双 Redis 生命周期，不允许外部连接：
@@ -144,15 +162,17 @@ uv run --script tests/integration.py --package target/package \
   --benchmark-writers 32 --benchmark-output /tmp/pgra-b01.json
 ```
 
-输出只写任务产物，长时间运行的延迟使用至多 65,536 项均匀 reservoir，记录总观察数/采样数；吞吐窗口与结束后提交分开。记录实际 SHA、运行前后源码文件校验和、payload 校验和、PG/Redis/硬件、负载/RTT/持续时间、提交样本与容量峰值，不能把目标值写作实测值。`wait_outcomes` 单独统计 applied、timeout 及其他终态，不能用仅成功等待的延迟分位数推断没有超时；另统计 applied 后未找到 terminal 时间戳的异常。基准 driver 另启 shared_preload_libraries 为空的独立一次性 postmaster，提供无扩展基线、负载、确认延迟样本、容量峰值、WAL、库大小和采样 CPU；不同 writers/RTT、1h/24h、黑洞/慢投影和长短事务可用参数选择。仍需按下述要求完整运行并结合流量/OS 观察，才能宣称某项通过。
+结果写入任务产物。记录源码 SHA、运行前后源码校验和、实际加载的 payload 校验和、PG/Redis、硬件、原生或模拟执行、RTT、阶段时长和容量。使用独立、无扩展的 postmaster 作基线。长测延迟可用最多 65,536 项的均匀 reservoir，公布观察数、样本数、采样规则及重复窗口的波动。
+
+每个目标使用同一窗口边界，分别报告计划到达、实际提交、窗口内完成、逾时或未发出的请求、起止积压，以及窗口后的提交与排空。固定速率负载的发起独立于确认采样；单列观察者等待、漏采和所有 `wait_outcomes`，包括成功后找不到终态时间戳的异常。客户端提交返回至确认、PG 终态行内的 `terminal_at` 至返回，以及 ACK 提交可见至返回分别计时。
 
 | ID | 负载 | 必须观察 / 目标 |
 | --- | --- | --- |
-| B01 | 独立键、1–32 writers、0.5 ms 与 10 ms RTT，对比无扩展 PG | sustained applied keys/s、commit-to-ack p50/p95/p99、CPU、RTT/batch；RTT 注入代理必须保持全双工 pipeline，禁止逐条命令串行 sleep 放大延迟（见 F-24）；0.5 ms 下目标 ≥2,000 keys/s，目标不是能力承诺 |
-| B02 | 10k updates/s、100 hot keys、断网 30 秒后恢复 | dirty_set 基数≤100、零 53000、drain 时间；并发 writer 须按确定键序或分片更新避免业务表行锁 `40P01` 提前中止压测线程（见 F-24）；driver 以 10k/s 为目标节流，未达到实际速率时不能声称完成该分支 |
-| B03 | 500 tickets/s、applied retention 1h 与 24h、配置足够容量 | 至少覆盖完整窗口达到 equilibrium，清理吞吐≥2倍入队，磁盘/WAL/autovacuum 有界；短跑不能证明 retention 稳态 |
-| B04 | 100 writers，短事务与 500 ms 事务 | 零错误容量拒绝/死锁/ACK timeout；额外 enqueue p99 <1 ms 目标，分别测基线与扩展 |
-| B05 | A 1 ms 健康、200 tickets/s，先测 A-only 投递参考，再分别测试 B 黑洞与 B 100 ms 投影；各阶段使用独立键以保持相同 INSERT 负载 | A p99 commit-to-ack 绝对预算默认 250 ms、相对 A-only 参考退化默认不超过 200 ms；运行前可另行声明预算与负载，不能事后放宽；网络线程持续前进；不以 A 只提交无 ACK 证明隔离 |
-| B06 | 64 waiters、200 tx/s | latch 带来的确认后 wake 额外延迟目标<5 ms，PG CPU 相对轮询下降；不能用入队时间代替真实提交时间 |
+| B01 | 独立键、1 至 32 writers、0.5 ms 与 10 ms 全双工 RTT。分别测暂停投递时的准入、无 writer 时排空已知积压、端到端并发 | 在 0.5 ms 下持续完成 ≥2,000 个独立键/s。公布逐目标提交与完成速率、确认 p50/p95/p99、批填充率、选批/投影/Redis/ACK 各段用时、CPU 和 WAL/键。注入 RTT 须保留 pipeline 并发。 |
+| B02 | 实际提交 10,000 次业务更新/s、100 个热键，目标 B 断网 30 秒后恢复并继续写入。按键分片或固定锁序，先校准无扩展吞吐 | dirty 基数 ≤100、零 `53000`。对 B 分别记录业务更新、Redis 执行和成功清除的 dirty 身份。记录恢复连接及首次成功时间、写入中的逐键进展、停写后最终收敛时间；核对所有 100 个值。供压不足须报告实际速率。 |
+| B03 | 持续 500 票/s，分别填满 1 h、24 h 的 applied 保留窗口。库级和目标级终态容量至少容纳 180 万、4,320 万票，并另留在途和运维余量 | 到期开始后持续观察保留行数、物理堆/索引、WAL、autovacuum 与 ACK 延迟。另造已知规模的过期积压，同时保持 500 票/s 准入，要求每秒至少清理 1,000 行。对账新增到期、按行删除、整区 DROP、提前淘汰与剩余债务。 |
+| B04 | 100 writers，短事务与持有 500 ms 的事务。两组使用等价初始数据、相同业务 DML、匹配的实际到达速率，交替重复基线和扩展测量 | 额外 enqueue p99 <1 ms，零误拒容量、死锁和 ACK 超时。采集单次服务端语句及客户端耗时，预先约定配对方法并报告增量分布；保留两组各自的尾延迟及提交耗时。 |
+| B05 | A 为 1 ms RTT，持续 200 票/s。在相同 A 负载下分别测 A-only、B 黑洞、B 投影用时 100 ms，阶段间使用独立键 | A 的确认 p99 ≤250 ms，相对各自 A-only 增加 ≤200 ms，且 A 能跟上到达。按目标报告提交、完成、积压与超时，记录 A 的 Redis 回复至 PG ACK 可见耗时。确认 B 的注入确实生效，单独收集 B 生产线程错误。保留足够独立样本和重复窗口以判定 p99。 |
+| B06 | 64 个等待者，200 tx/s；latch 与 10 ms 轮询从等价的洁净库开始，交替顺序，在注册就绪并恢复投递后开启计时 | 真正从 ACK 提交可见至 waiter 返回的额外延迟 p99 <5 ms，匹配完成量时 PG CPU 低于轮询。按精确票关联同一时钟上的提交后标记或给出可见性时刻的上下界和计时误差。两条路径使用相同的返回边界，记录占用、查询/唤醒数与每次完成等待的 CPU，并区分注册前已完成的票。 |
 
-基准维度参数：`--benchmark-rtt-ms`（B 代理双向应用延迟）、`--benchmark-writers`、`--benchmark-retention-hours 1|24`、`--benchmark-isolation blackhole|slow_projection`、`--benchmark-hold-ms 0|500`、`--benchmark-healthy-rtt-ms`（TLS 健康目标的全双工字节延迟）、`--benchmark-execution-mode native|emulated|unspecified`、`--benchmark-wait-mode latch|poll|compare`（B06 默认同时测 latch/10ms 轮询）。默认执行无扩展业务库基线，可用 `--benchmark-no-baseline` 显式跳过并在报告保留缺失标记。B06 先暂停目标并注册全部 64 个 waiter，再恢复投递；记录实际最大 waiter 数和查询数量，分别记录客户端提交返回至确认、PG terminal_at 至 waiter 返回，两者均有采样与时钟/传输边界，不是内核精确提交时间。
+基准参数包括 `--benchmark-rtt-ms`、`--benchmark-writers`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。默认执行无扩展基线，若使用 `--benchmark-no-baseline`，应标记缺失的对照。上表要求的额外观测和负载控制须单独交付。

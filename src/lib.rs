@@ -13,6 +13,7 @@ mod delivery;
 mod io;
 mod plan;
 mod quota;
+mod receipts;
 mod shared;
 mod utility;
 mod worker;
@@ -111,6 +112,7 @@ pub extern "C-unwind" fn _PG_init() {
         GucFlags::default(),
     );
     shared::init();
+    receipts::init();
     quota::init();
     pgrx::pg_shmem_init!(
         REG = Registry {
@@ -151,6 +153,7 @@ fn proc_slot() -> i32 {
 struct Changes {
     registered: bool,
     rows: Vec<(u32, String, i64)>,
+    notices: Vec<receipts::Notice>,
 }
 thread_local! {static TX: RefCell<Changes> = RefCell::new(Changes::default());}
 #[pg_guard]
@@ -164,10 +167,18 @@ unsafe extern "C-unwind" fn at_sub(
     TX.with_borrow_mut(|s| match event {
         SUBXACT_EVENT_ABORT_SUB => {
             quota::subevent(true, child, parent);
+            receipts::subevent(true, child, parent);
+            s.notices.retain(|notice| notice.sub != child);
             s.rows.retain(|x| x.0 != child);
         }
         SUBXACT_EVENT_COMMIT_SUB => {
             quota::subevent(false, child, parent);
+            receipts::subevent(false, child, parent);
+            for notice in &mut s.notices {
+                if notice.sub == child {
+                    notice.sub = parent;
+                }
+            }
             for x in &mut s.rows {
                 if x.0 == child {
                     x.0 = parent;
@@ -181,14 +192,40 @@ unsafe extern "C-unwind" fn at_sub(
 unsafe extern "C-unwind" fn at_xact(event: pg_sys::XactEvent::Type, _arg: *mut libc::c_void) {
     use pg_sys::XactEvent::*;
     TX.with_borrow_mut(|s| match event {
-        XACT_EVENT_PRE_PREPARE if !s.rows.is_empty() => {
+        XACT_EVENT_PRE_PREPARE if !s.rows.is_empty() || !s.notices.is_empty() => {
             error!("pg_redis_async does not support PREPARE with surviving changes")
         }
         XACT_EVENT_COMMIT | XACT_EVENT_ABORT | XACT_EVENT_PREPARE => {
             quota::end(event == XACT_EVENT_COMMIT);
-            if event == XACT_EVENT_COMMIT && !s.rows.is_empty() {
-                shared::changed();
+            receipts::unsubscribe_receipts();
+            if event == XACT_EVENT_COMMIT {
+                receipts::publish(&s.notices);
+                if let Some(hot) = shared::current() {
+                    for (_, kind, amount) in &s.rows {
+                        let index = match kind.as_str() {
+                            "@row_expiry" => 0,
+                            "@partition_expiry" => 1,
+                            "@eviction" => 2,
+                            _ => continue,
+                        };
+                        hot.cleanup_counts[index]
+                            .fetch_add(amount.unsigned_abs(), Ordering::Relaxed);
+                    }
+                }
+            }
+            if event == XACT_EVENT_COMMIT
+                && s.rows.iter().any(|row| {
+                    !row.1.starts_with('@') || matches!(row.1.as_str(), "@control" | "@start")
+                })
+            {
+                if s.rows
+                    .iter()
+                    .any(|row| matches!(row.1.as_str(), "@control" | "@start"))
+                {
+                    shared::changed();
+                }
                 if let Some(h) = shared::allocate(db_oid()) {
+                    h.change.fetch_add(1, Ordering::Release);
                     h.dirty.store(true, Ordering::Release);
                 }
                 let restart = s.rows.iter().any(|r| r.1 == "@start");
@@ -207,12 +244,12 @@ unsafe extern "C-unwind" fn at_xact(event: pg_sys::XactEvent::Type, _arg: *mut l
                 }
             }
             s.rows.clear();
+            s.notices.clear();
         }
         _ => (),
     });
 }
-#[pg_extern(sql = false)]
-fn track(target: &str, seq: i64) {
+fn register_callbacks() {
     if !PRELOADED.load(Ordering::Relaxed) {
         error!("add pg_redis_async to shared_preload_libraries and restart PostgreSQL");
     }
@@ -224,6 +261,27 @@ fn track(target: &str, seq: i64) {
             }
             s.registered = true;
         }
+    });
+}
+#[pg_extern(sql = false)]
+fn receipt_notice(target: &str, mut ids: Vec<i64>) {
+    if target.len() > 48 {
+        error!("invalid target name");
+    }
+    register_callbacks();
+    ids.sort_unstable();
+    TX.with_borrow_mut(|changes| {
+        changes.notices.push(receipts::Notice {
+            sub: unsafe { pg_sys::GetCurrentSubTransactionId() },
+            target: target.to_owned(),
+            ids,
+        })
+    });
+}
+#[pg_extern(sql = false)]
+fn track(target: &str, seq: i64) {
+    register_callbacks();
+    TX.with_borrow_mut(|s| {
         let sub = unsafe { pg_sys::GetCurrentSubTransactionId() };
         if seq == 0
             && s.rows
@@ -301,6 +359,17 @@ fn ledger_slot() -> i32 {
 #[pg_extern(sql = false)]
 fn shared_capacity() -> pgrx::JsonB {
     let mut value = quota::capacity();
+    if let Some(hot) = shared::current() {
+        value["receipt_wakes"] = hot.receipt_wakes.load(Ordering::Acquire).into();
+        value["receipt_lookups"] = hot.receipt_checks.load(Ordering::Acquire).into();
+        value["receipt_subscribers"] = hot.subscribers.load(Ordering::Acquire).into();
+        for (name, count) in ["row_expiry", "partition_expiry", "early_eviction"]
+            .iter()
+            .zip(&hot.cleanup_counts)
+        {
+            value[*name] = count.load(Ordering::Acquire).into();
+        }
+    }
     value["database_slots_used"] = serde_json::json!(
         shared::HOT
             .get()

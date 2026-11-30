@@ -8,6 +8,7 @@ from collections import Counter
 
 import asyncio
 import threading
+import time
 
 
 async def frame(r):
@@ -31,6 +32,9 @@ class Relay:
         self.repeat_error = False
         self.delay = 0
         self.counts = Counter()
+        self.steps = None
+        self.watch_after = None
+        self.first_success = None
         self.hit = threading.Event()
         self.executed = threading.Event()
         self.release = threading.Event()
@@ -122,6 +126,8 @@ class Relay:
                     await asyncio.sleep(max(0, due - self.loop.time()))
                     if not self.online:
                         return
+                    if is_apply and self.blackhole:
+                        self.counts["blackholed_apply"] += 1
                     while is_apply and self.blackhole:
                         await asyncio.sleep(0.005)
                     if mode in ("late_write", "late_install"):
@@ -131,15 +137,36 @@ class Relay:
                     if message is None:
                         upstream.write(req)
                         await upstream.drain()
-                    await response_plan.put((mode, message))
+                    await response_plan.put(
+                        (
+                            mode,
+                            message,
+                            is_apply,
+                            req if is_apply and self.steps is not None else None,
+                        )
+                    )
 
             async def read_replies():
                 while True:
-                    mode, message = await response_plan.get()
+                    mode, message, is_apply, request = await response_plan.get()
                     if message is None:
                         reply, _ = await frame(remote)
                     else:
                         reply = b"-" + message + b"\r\n"
+                    if is_apply and reply.startswith(b":1\r\n"):
+                        self.counts["successful_apply"] += 1
+                        if self.watch_after is not None and self.first_success is None:
+                            self.first_success = time.monotonic()
+                    if request is not None and self.steps is not None:
+                        release = threading.Event()
+                        self.steps.put((request, reply, release))
+                        until = self.loop.time() + 5
+                        while (
+                            not release.is_set()
+                            and self.steps is not None
+                            and self.loop.time() < until
+                        ):
+                            await asyncio.sleep(0.001)
                     if mode in ("late_write", "late_install"):
                         held_executed.set()
                         self.executed.set()

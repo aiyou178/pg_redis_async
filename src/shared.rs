@@ -17,6 +17,12 @@ pub struct Hot {
     pub qualified: AtomicBool,
     pub spi_aborts: AtomicU64,
     pub waiters: [AtomicI32; 64],
+    pub receipt_waiters: [AtomicI32; 64],
+    pub subscribers: AtomicU32,
+    pub receipt_wakes: AtomicU64,
+    pub receipt_checks: AtomicU64,
+    pub cleanup_counts: [AtomicU64; 3],
+    pub control_change: AtomicU64,
 }
 impl Default for Hot {
     fn default() -> Self {
@@ -32,6 +38,12 @@ impl Default for Hot {
             qualified: AtomicBool::new(false),
             spi_aborts: AtomicU64::new(0),
             waiters: std::array::from_fn(|_| AtomicI32::new(0)),
+            receipt_waiters: std::array::from_fn(|_| AtomicI32::new(0)),
+            subscribers: AtomicU32::new(0),
+            receipt_wakes: AtomicU64::new(0),
+            receipt_checks: AtomicU64::new(0),
+            cleanup_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            control_change: AtomicU64::new(0),
         }
     }
 }
@@ -69,7 +81,7 @@ pub fn changed() {
     }
 }
 pub fn signal(h: &Hot) {
-    h.change.fetch_add(1, Release);
+    h.control_change.fetch_add(1, Release);
     for w in &h.waiters {
         crate::wake(w.load(Acquire));
     }
@@ -83,12 +95,19 @@ pub fn reclaim_databases(alive: &std::collections::HashSet<u32>) {
             h.flying.store(0, Release);
             h.sweep.store(0, Release);
             h.change.store(0, Release);
+            h.control_change.store(0, Release);
+            h.receipt_wakes.store(0, Release);
+            h.receipt_checks.store(0, Release);
+            for count in &h.cleanup_counts {
+                count.store(0, Release);
+            }
+            h.subscribers.store(0, Release);
             h.start.store(0, Release);
             h.dirty.store(true, Release);
             h.drain.store(false, Release);
             h.qualified.store(false, Release);
             h.spi_aborts.store(0, Release);
-            for w in &h.waiters {
+            for w in h.waiters.iter().chain(&h.receipt_waiters) {
                 w.store(0, Release);
             }
             h.db.store(0, Release);
@@ -97,7 +116,7 @@ pub fn reclaim_databases(alive: &std::collections::HashSet<u32>) {
 }
 #[pg_extern(sql = false)]
 pub fn wait_generation() -> i64 {
-    current().map_or(0, |h| h.change.load(Acquire) as i64)
+    current().map_or(0, |h| h.control_change.load(Acquire) as i64)
 }
 struct WaitSlot(&'static AtomicI32);
 impl Drop for WaitSlot {
@@ -120,17 +139,20 @@ pub fn wait_change(generation: i64, timeout_ms: i32) {
     unsafe {
         pg_sys::ResetLatch(pg_sys::MyLatch);
     }
-    if h.change.load(Acquire) == generation as u64 {
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32,
-                timeout_ms.clamp(0, 1000) as libc::c_long,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-        }
-        pgrx::check_for_interrupts();
+    if h.control_change.load(Acquire) == generation as u64 {
+        sleep(timeout_ms);
     }
+}
+pub fn sleep(timeout_ms: i32) {
+    unsafe {
+        pg_sys::WaitLatch(
+            pg_sys::MyLatch,
+            (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH) as i32,
+            timeout_ms.clamp(0, 1000) as libc::c_long,
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+    }
+    pgrx::check_for_interrupts();
 }
 
 pub fn init() {

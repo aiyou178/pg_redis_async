@@ -468,6 +468,9 @@ pub fn capacity() -> serde_json::Value {
 
 #[pg_extern(sql = false)]
 pub fn quota_state(scope: &str, retry: i64, dead: i64, applied: i64, retired: i64, dirty: i64) {
+    if [retry, dead, applied, retired, dirty] == [0; 5] {
+        return;
+    }
     crate::track("@quota", 0);
     let i = index(scope);
     record_state(i, [retry, dead, applied, retired, dirty, 0]);

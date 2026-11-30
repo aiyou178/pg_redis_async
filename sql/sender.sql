@@ -57,21 +57,23 @@ END
 $$;
 CREATE FUNCTION redis_async._take_batch(j jsonb,max_rows integer DEFAULT 128,max_keys integer DEFAULT 32) RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
  WITH receipt_head AS MATERIALIZED(
- SELECT a.target,a.seq,a.projector,a.version,a.revision,a.policy,a.logical_key,0::bigint dirty_gen,a.next_attempt_at,a.created_at FROM outbox_active a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
+ SELECT a.target,a.seq,a.projector,a.version,a.revision,a.policy,a.logical_key,0::bigint dirty_gen,greatest(a.created_at,a.next_attempt_at) turn_at,a.created_at FROM outbox_active a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
  AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
  AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY next_attempt_at,seq LIMIT 256),
+ AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY turn_at,seq LIMIT 256),
  dirty_head AS MATERIALIZED(
- SELECT a.target,NULL::bigint seq,a.projector,a.version,a.revision,a.policy,a.logical_key,a.dirty_gen,a.next_attempt_at,a.created_at FROM dirty_set a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
+ SELECT a.target,NULL::bigint seq,a.projector,a.version,a.revision,a.policy,a.logical_key,a.dirty_gen,greatest(a.created_at,a.last_served_at,a.next_attempt_at) turn_at,a.created_at FROM dirty_set a WHERE a.target=j->>'t' AND state IN('pending','retry') AND next_attempt_at<=statement_timestamp()
  AND NOT (jsonb_build_array(a.projector,a.logical_key)::text=ANY(ARRAY(SELECT jsonb_array_elements_text(coalesce(j->'exclude','[]')))))
  AND NOT EXISTS(SELECT FROM outbox_active b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry'))
- AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY next_attempt_at LIMIT 256),
+ AND NOT EXISTS(SELECT FROM dirty_set b WHERE (b.target,b.projector,b.logical_key)=(a.target,a.projector,a.logical_key) AND b.revision<a.revision AND b.state IN('pending','retry')) ORDER BY turn_at,projector,logical_key LIMIT 256),
  candidates AS(SELECT * FROM receipt_head UNION ALL SELECT * FROM dirty_head),
- head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active' ORDER BY next_attempt_at,created_at,seq NULLS LAST LIMIT 512),
- identities AS(SELECT projector,logical_key,min(next_attempt_at) due,min(created_at) age FROM head GROUP BY projector,logical_key ORDER BY due,age LIMIT least(greatest(max_keys,1),128)),
- selected AS(SELECT h.* FROM head h JOIN identities i USING(projector,logical_key) WHERE (h.revision,h.policy)=(SELECT z.revision,z.policy FROM head z WHERE (z.projector,z.logical_key)=(h.projector,h.logical_key) ORDER BY z.revision,z.created_at,z.seq NULLS LAST LIMIT 1) ORDER BY h.next_attempt_at,h.created_at,h.seq NULLS LAST LIMIT least(greatest(max_rows,1),1024)),
- grouped AS(SELECT target,projector,version,revision,policy,logical_key,coalesce(jsonb_agg(seq ORDER BY seq) FILTER(WHERE seq IS NOT NULL),'[]') ids,max(dirty_gen) dirty_gen,min(created_at) created_at FROM selected GROUP BY target,projector,version,revision,policy,logical_key)
- SELECT coalesce(jsonb_agg(jsonb_build_object('ids',a.ids,'identity',jsonb_build_array(a.projector,a.logical_key)::text,'projector',a.projector,'key',a.logical_key,'dirty_gen',a.dirty_gen,'revision',a.revision,'created_at',a.created_at,'sig',v.signature,'digest',v.digest,'digest_mode',v.digest_mode,'ctx',jsonb_build_object('target',a.target,'version',a.version),'prefixes',p.prefixes,'caps',v.capabilities,'scripts',coalesce((SELECT jsonb_object_agg(s.name||'@'||s.version,jsonb_build_object('compiled',s.compiled,'prefixes',s.prefixes)) FROM script s WHERE s.name||'@'||s.version=ANY(v.scripts)),'{}')) ORDER BY a.created_at),'[]') FROM grouped a JOIN projector_version v ON (v.name,v.version)=(a.projector,a.version) JOIN policy p ON p.id=a.policy
+ head AS MATERIALIZED(SELECT a.* FROM candidates a JOIN runtime r ON r.target=a.target CROSS JOIN database_control d WHERE r.enabled AND r.generation=(j->>'g')::bigint AND d.desired='active'),
+ identities AS(SELECT projector,logical_key,min(turn_at) due FROM head GROUP BY projector,logical_key ORDER BY due,projector,logical_key LIMIT least(greatest(max_keys,1),128)),
+ ranked AS(SELECT h.*,first_value(revision) OVER ordering first_revision,first_value(policy) OVER ordering first_policy
+ FROM head h JOIN identities USING(projector,logical_key) WINDOW ordering AS(PARTITION BY projector,logical_key ORDER BY revision,created_at,seq NULLS LAST,policy)),
+ selected AS(SELECT * FROM ranked WHERE (revision,policy)=(first_revision,first_policy) ORDER BY turn_at,projector,logical_key,seq NULLS LAST LIMIT least(greatest(max_rows,1),1024)),
+ grouped AS(SELECT target,projector,version,revision,policy,logical_key,coalesce(jsonb_agg(seq ORDER BY seq) FILTER(WHERE seq IS NOT NULL),'[]') ids,max(dirty_gen) dirty_gen,min(created_at) created_at,min(turn_at) turn_at FROM selected GROUP BY target,projector,version,revision,policy,logical_key)
+ SELECT coalesce(jsonb_agg(jsonb_build_object('ids',a.ids,'identity',jsonb_build_array(a.projector,a.logical_key)::text,'projector',a.projector,'key',a.logical_key,'dirty_gen',a.dirty_gen,'revision',a.revision,'created_at',a.created_at,'sig',v.signature,'digest',v.digest,'digest_mode',v.digest_mode,'ctx',jsonb_build_object('target',a.target,'version',a.version),'prefixes',p.prefixes,'caps',v.capabilities,'scripts',coalesce((SELECT jsonb_object_agg(s.name||'@'||s.version,jsonb_build_object('compiled',s.compiled,'prefixes',s.prefixes)) FROM script s WHERE s.name||'@'||s.version=ANY(v.scripts)),'{}')) ORDER BY a.turn_at,a.projector,a.logical_key),'[]') FROM grouped a JOIN projector_version v ON (v.name,v.version)=(a.projector,a.version) JOIN policy p ON p.id=a.policy
 $$;
 CREATE FUNCTION redis_async._take(j jsonb) RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _take_batch($1,128,1)->0 $$;
 -- INVOKER, READ ONLY transaction is established by the native sender. Each call
@@ -123,20 +125,51 @@ $$;
 CREATE FUNCTION redis_async._finish(t text,ids bigint[],s text,why text) RETURNS integer LANGUAGE sql SET search_path=pg_catalog,redis_async,pg_temp AS $$ SELECT _finish_at(t,ids,s,why,clock_timestamp()) $$;
 CREATE FUNCTION redis_async._result_batch(j jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE u jsonb;w jsonb;e text;max_attempts int;n int;dt record;lat double precision;bucket text;done bigint:=0;coalesced bigint:=0;events bigint:=0;configs bigint:=0;last_error text;hist jsonb:='{}';
+DECLARE u jsonb;w jsonb;e text;max_attempts int;lat double precision;bucket text;done bigint:=0;coalesced bigint:=0;events bigint:=0;configs bigint:=0;last_error text;hist jsonb:='{}';
+ batch_target text:=j->>'t';at timestamptz:=clock_timestamp();released_bytes bigint:=0;dirty_removed record;
 BEGIN
  PERFORM _quota_init(j->>'t');
  PERFORM FROM runtime WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint FOR UPDATE;
  IF NOT FOUND THEN RETURN;END IF;
  SELECT t.max_event_attempts INTO max_attempts FROM target t WHERE name=j->>'t';
  IF j->>'target_error' IS NOT NULL THEN PERFORM _net(j||jsonb_build_object('err',j->>'target_error','ids','[]'::jsonb));END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(j->'units') unit WHERE unit->>'error' IS NULL AND jsonb_array_length(unit->'work'->'ids')>0) THEN
+  PERFORM _ensure_terminal_partition(at);
+  WITH exact AS MATERIALIZED (
+   SELECT id::bigint seq,ordinal,CASE WHEN (unit->>'noop')::boolean THEN 'noop' END reason
+   FROM jsonb_array_elements(j->'units') WITH ORDINALITY AS units(unit,ordinal)
+   CROSS JOIN LATERAL jsonb_array_elements_text(unit->'work'->'ids') id WHERE unit->>'error' IS NULL
+  ), locked AS MATERIALIZED (
+   SELECT a.target,a.seq,x.ordinal,x.reason FROM exact x JOIN outbox_active a ON a.target=batch_target AND a.seq=x.seq
+   WHERE a.state IN ('pending','retry') ORDER BY a.seq FOR UPDATE OF a
+  ), removed AS (
+   DELETE FROM outbox_active a USING locked l WHERE (a.target,a.seq)=(l.target,l.seq)
+   RETURNING a.target,a.seq,a.owner_role,a.cost,l.reason,l.ordinal
+  ), proofs AS (
+   INSERT INTO receipt_terminal(target,seq,owner_role,state,reason,terminal_at)
+   SELECT target,seq,owner_role,'applied',reason,at FROM removed
+  )
+  SELECT count(*),coalesce(sum(cost),0),count(*)-count(DISTINCT ordinal) INTO done,released_bytes,coalesced FROM removed;
+ END IF;
+ IF EXISTS(SELECT FROM jsonb_array_elements(j->'units') unit WHERE unit->>'error' IS NULL AND (unit->'work'->>'dirty_gen')::bigint>0) THEN
+  WITH served AS MATERIALIZED (
+   SELECT unit->'work'->>'projector' projector,unit->'work'->>'key' logical_key,(unit->'work'->>'dirty_gen')::bigint generation
+   FROM jsonb_array_elements(j->'units') unit WHERE unit->>'error' IS NULL AND (unit->'work'->>'dirty_gen')::bigint>0
+  ), removed AS (
+   DELETE FROM dirty_set d USING served s WHERE d.target=batch_target AND (d.projector,d.logical_key,d.dirty_gen)=(s.projector,s.logical_key,s.generation)
+   RETURNING d.cost,d.dirty_gen
+  )
+  SELECT count(*) n,coalesce(sum(cost),0) bytes,coalesce(sum(dirty_gen-1),0) extra INTO dirty_removed FROM removed;
+  UPDATE dirty_set d SET last_served_at=at FROM jsonb_array_elements(j->'units') u(unit)
+  WHERE d.target=batch_target AND u.unit->>'error' IS NULL AND (u.unit->'work'->>'dirty_gen')::bigint>0
+   AND (d.projector,d.logical_key)=(u.unit->'work'->>'projector',u.unit->'work'->>'key')
+   AND d.dirty_gen>(u.unit->'work'->>'dirty_gen')::bigint;
+  done:=done+dirty_removed.n;released_bytes:=released_bytes+dirty_removed.bytes;coalesced:=coalesced+dirty_removed.extra;
+ END IF;
+ IF done>0 THEN PERFORM _quota_release('',done,released_bytes,0);PERFORM _quota_release(batch_target,done,released_bytes,0);END IF;
  FOR u IN SELECT value FROM jsonb_array_elements(coalesce(j->'units','[]')) LOOP
   w:=u->'work';e:=u->>'error';
   IF e IS NULL THEN
-   n:=_finish(j->>'t',ARRAY(SELECT jsonb_array_elements_text(w->'ids')::bigint),'applied',CASE WHEN (u->>'noop')::boolean THEN 'noop' END);
-   WITH removed AS(DELETE FROM dirty_set WHERE target=j->>'t' AND projector=w->>'projector' AND logical_key=w->>'key' AND dirty_gen=(w->>'dirty_gen')::bigint RETURNING cost,dirty_gen) SELECT count(*) n,coalesce(sum(cost),0)::bigint bytes,coalesce(sum(greatest(dirty_gen-1,0)),0)::bigint coalesced INTO dt FROM removed;
-   IF dt.n>0 THEN PERFORM _quota_release('',dt.n,dt.bytes,0);PERFORM _quota_release(j->>'t',dt.n,dt.bytes,0);END IF;
-   done:=done+n+dt.n;coalesced:=coalesced+greatest(n-1,0)+dt.coalesced;
    IF w->>'created_at' IS NOT NULL THEN
     lat:=greatest(0,extract(epoch FROM (clock_timestamp()-(w->>'created_at')::timestamptz))*1000);
     bucket:=CASE WHEN lat<=1 THEN 'le_1ms' WHEN lat<=5 THEN 'le_5ms' WHEN lat<=20 THEN 'le_20ms' WHEN lat<=100 THEN 'le_100ms' WHEN lat<=1000 THEN 'le_1s' ELSE 'gt_1s' END;
@@ -160,7 +193,7 @@ DECLARE a record;total int:=0;
 BEGIN
  FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<statement_timestamp()-greatest((SELECT minimum_retention FROM _limits('')),(SELECT minimum_retention FROM _limits(receipt_terminal.target))) AND (t IS NULL OR target=t) ORDER BY terminal_at,target,seq LIMIT least(greatest(n,1),1000) FOR UPDATE SKIP LOCKED), removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
   PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);total:=total+a.n;
- END LOOP;RETURN total;
+ END LOOP;IF total>0 THEN PERFORM _track('@eviction',-total::bigint);END IF;RETURN total;
 END
 $$;
 CREATE FUNCTION redis_async._clean() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
@@ -182,11 +215,19 @@ BEGIN
  END LOOP;
  LOOP
   k:=0;
-  FOR a IN WITH due AS(SELECT target,seq,terminal_at FROM receipt_terminal WHERE (state='applied' AND terminal_at<=statement_timestamp()-aw) OR (state='retired' AND terminal_at<=statement_timestamp()-rw) ORDER BY terminal_at,target,seq LIMIT batch FOR UPDATE SKIP LOCKED),removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n,count(*) FILTER(WHERE state='applied')::bigint applied,count(*) FILTER(WHERE state='retired')::bigint retired FROM removed GROUP BY target ORDER BY target LOOP
+  FOR a IN WITH applied_due AS MATERIALIZED (
+   SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='applied' AND terminal_at<=statement_timestamp()-aw
+   ORDER BY terminal_at LIMIT (batch+1)/2 FOR UPDATE SKIP LOCKED
+  ),retired_due AS MATERIALIZED (
+   SELECT target,seq,terminal_at FROM receipt_terminal WHERE state='retired' AND terminal_at<=statement_timestamp()-rw
+   ORDER BY terminal_at LIMIT batch/2 FOR UPDATE SKIP LOCKED
+  ),due AS (SELECT * FROM applied_due UNION ALL SELECT * FROM retired_due),
+  removed AS(DELETE FROM receipt_terminal r USING due WHERE (r.target,r.seq,r.terminal_at)=(due.target,due.seq,due.terminal_at) RETURNING r.target,r.state) SELECT target,count(*) n FROM removed GROUP BY target ORDER BY target LOOP
    PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);n:=n+a.n;k:=k+a.n;PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);
   END LOOP;
-  EXIT WHEN k<batch OR clock_timestamp()-started>budget;batch:=least(10000,batch*2);
- END LOOP;PERFORM _track('@ack',0);RETURN n;
+  IF k>0 THEN PERFORM _track('@row_expiry',-k::bigint);END IF;
+  EXIT WHEN k<batch/2 OR clock_timestamp()-started>budget;batch:=least(10000,batch*2);
+ END LOOP;RETURN n;
 END
 $$;
 
@@ -213,6 +254,7 @@ BEGIN
   EXCEPTION WHEN lock_not_available THEN RETURN n;
   END;
   FOR a IN SELECT target,applied+retired n,applied,retired FROM terminal_partition_counts WHERE day=d ORDER BY target LOOP
+   IF a.n>0 THEN PERFORM _receipt_notice(a.target,'{}'::bigint[]);END IF;
    PERFORM _quota_state(a.target,0,0,-a.applied,-a.retired,0);PERFORM _quota_state('',0,0,-a.applied,-a.retired,0);
    PERFORM _quota_release(a.target,0,0,a.n);PERFORM _quota_release('',0,0,a.n);PERFORM _quota_clean(a.target,a.n);PERFORM _quota_clean('',a.n);n:=n+a.n;
   END LOOP;
@@ -222,7 +264,7 @@ BEGIN
   DELETE FROM terminal_partition_deletes WHERE day=d;
   EXIT WHEN clock_timestamp()-started>interval '50 milliseconds';
  END LOOP;
- IF n>0 THEN PERFORM _track('@ack',0);END IF;RETURN n;
+ IF n>0 THEN PERFORM _track('@partition_expiry',-n);END IF;RETURN n;
 END
 $$;
 CREATE FUNCTION redis_async._has_work() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
@@ -348,6 +390,9 @@ CREATE FUNCTION redis_async.retire_target (target text, reason text)
   AS $$
 #variable_conflict use_column
 BEGIN
+  IF current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN
+    RAISE EXCEPTION 'target retirement requires READ COMMITTED' USING ERRCODE='25001';
+  END IF;
   PERFORM FROM database_control FOR UPDATE;
   IF $2 IS NULL OR $2 !~ '^[a-z][a-z0-9_]{0,63}$' THEN
     RAISE EXCEPTION 'use a short audit reason code';

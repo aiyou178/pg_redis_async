@@ -182,6 +182,8 @@ CREATE INDEX ready ON redis_async.outbox_active (target, next_attempt_at, seq)
 WHERE
   state IN ('pending', 'retry');
 
+CREATE INDEX receipt_turn ON redis_async.outbox_active(target,(greatest(created_at,next_attempt_at)),seq) WHERE state IN ('pending','retry');
+
 CREATE INDEX oldest_pending ON redis_async.outbox_active (target, created_at)
 WHERE
   state IN ('pending', 'retry');
@@ -276,6 +278,7 @@ CREATE TABLE redis_async.dirty_set (
  revision bigint NOT NULL,
  policy uuid NOT NULL REFERENCES redis_async.policy(id),
  dirty_gen bigint NOT NULL DEFAULT 1,
+ last_served_at timestamptz NOT NULL DEFAULT '-infinity',
  state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','retry','dead')),
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  next_attempt_at timestamptz NOT NULL DEFAULT '-infinity',
@@ -286,6 +289,7 @@ CREATE TABLE redis_async.dirty_set (
  FOREIGN KEY(projector,version) REFERENCES redis_async.projector_version(name,version)
 ) WITH(fillfactor=70,autovacuum_vacuum_scale_factor=0.02);
 CREATE INDEX dirty_ready ON redis_async.dirty_set(target,next_attempt_at) WHERE state IN ('pending','retry');
+CREATE INDEX dirty_turn ON redis_async.dirty_set(target,(greatest(created_at,last_served_at,next_attempt_at)),projector,logical_key) WHERE state IN ('pending','retry');
 CREATE VIEW redis_async.dead_letter_detail AS
  SELECT target,seq,projector,version,revision,logical_key,event_attempts,total_attempts,reason AS error_subcode,created_at FROM redis_async.outbox_active WHERE state='dead';
 CREATE VIEW redis_async.dirty_dead_letter AS SELECT * FROM redis_async.dirty_set WHERE state='dead';
@@ -377,6 +381,12 @@ CREATE FUNCTION redis_async._quota_limits(text,bigint,bigint,bigint) RETURNS voi
 CREATE FUNCTION redis_async._quota_usage(text) RETURNS jsonb LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_usage_wrapper';
 CREATE FUNCTION redis_async._wait_generation() RETURNS bigint LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','wait_generation_wrapper';
 CREATE FUNCTION redis_async._wait_change(bigint,integer) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','wait_change_wrapper';
+CREATE FUNCTION redis_async._subscribe_receipts(text[],bigint[]) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','subscribe_receipts_wrapper';
+CREATE FUNCTION redis_async._unsubscribe_receipts() RETURNS void LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','unsubscribe_receipts_wrapper';
+CREATE FUNCTION redis_async._receipt_notice(text,bigint[]) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','receipt_notice_wrapper';
+CREATE FUNCTION redis_async._receipt_generation() RETURNS bigint LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','receipt_generation_wrapper';
+CREATE FUNCTION redis_async._receipt_lookup() RETURNS void LANGUAGE C VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','receipt_lookup_wrapper';
+CREATE FUNCTION redis_async._wait_receipts(bigint,integer) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','wait_receipts_wrapper';
 CREATE FUNCTION redis_async._caller_role() RETURNS oid LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','caller_role_wrapper';
 
 CREATE FUNCTION redis_async._quota_state(text,bigint,bigint,bigint,bigint,bigint) RETURNS void LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE AS 'MODULE_PATHNAME','quota_state_wrapper';

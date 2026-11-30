@@ -61,10 +61,47 @@ def run(
     benchmark_output="benchmark.json",
     benchmark_options=None,
 ):
+    options = benchmark_options or {}
+    if (
+        benchmark_case == "B06" and options.get("wait_mode", "compare") == "compare"
+    ) or (benchmark_case in ("B04", "B05") and "extension_first" not in options):
+        trials = []
+        modes = (
+            ["latch", "poll", "poll", "latch"]
+            if benchmark_case == "B06"
+            else ["latch", "latch"]
+        )
+        with tempfile.TemporaryDirectory(prefix="pgra-trials-") as directory:
+            for index, mode in enumerate(modes):
+                trial = Path(directory) / f"{index}.json"
+                run(
+                    package,
+                    image,
+                    image_b,
+                    pgtap_sql,
+                    sql_only,
+                    upgrade_from,
+                    benchmark_case,
+                    benchmark_seconds,
+                    trial,
+                    {**options, "wait_mode": mode, "extension_first": bool(index % 2)},
+                )
+                trials.append(json.loads(trial.read_text()))
+        result = dict(trials[0])
+        result["fresh_cluster_trials"] = trials
+        if benchmark_case == "B06":
+            result["polling_comparison"] = trials[1]["extension"]
+        Path(benchmark_output).write_text(json.dumps(result, indent=2) + "\n")
+        return
     root = Path(tempfile.mkdtemp(prefix="pgra-"))
     sock = root / "s"
     sock.mkdir()
-    data = root / "pg"
+    data_parent = os.environ.get("PGRA_BENCH_DATA_DIR") if benchmark_case else None
+    data = (
+        Path(tempfile.mkdtemp(prefix="pgra-data-", dir=data_parent))
+        if data_parent
+        else root / "pg"
+    )
     log = root / "postgres.log"
     tls = root / "tls"
     tls.mkdir()
@@ -143,6 +180,7 @@ def run(
                 "max_worker_processes": "8",
                 "log_min_messages": "warning",
                 "max_connections": "220",
+                "track_commit_timestamp": "on" if benchmark_case else "off",
             }.items():
                 conf.write(f"\n{k} = {literal(v)}\n")
         pgctl("start")
@@ -509,6 +547,11 @@ def run(
             )
             c.close()
             return
+        from review_dispatch import lifecycle, targeted_waits, live_fairness
+
+        targeted_waits(c, connect, q, enqueue, control, quiescent)
+        live_fairness(c, q, enqueue, wait, redis, relay, control, quiescent)
+        lifecycle(connect)
         from pooling import pooling
 
         pooling(c, q, enqueue, wait, redis)
@@ -785,6 +828,8 @@ def run(
                 ["docker", "network", "rm", tag], check=False, stdout=subprocess.DEVNULL
             )
         shutil.rmtree(root)
+        if data_parent:
+            shutil.rmtree(data)
         os.environ["PATH"] = original_path
 
 

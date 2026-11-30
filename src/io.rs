@@ -26,7 +26,7 @@ pub enum Job {
 }
 pub enum Reply {
     Connected(Result<Pool, Failure>),
-    Applied(Vec<Result<(), Failure>>, f64),
+    Applied(Vec<Result<(), Failure>>, f64, std::time::Instant),
     Panic,
 }
 enum Command {
@@ -107,7 +107,9 @@ impl Io {
                                         #[cfg(test)]
                                         Job::Panic => panic!("injected network task panic"),
                                         #[cfg(test)]
-                                        Job::Ready => Reply::Applied(vec![], 0.),
+                                        Job::Ready => {
+                                            Reply::Applied(vec![], 0., std::time::Instant::now())
+                                        }
                                         Job::Connect(target, material, epoch, resolver) => {
                                             Reply::Connected(
                                                 delivery::connect(
@@ -123,6 +125,7 @@ impl Io {
                                             Reply::Applied(
                                                 result,
                                                 started.elapsed().as_secs_f64() * 1000.,
+                                                std::time::Instant::now(),
                                             )
                                         }
                                     };

@@ -77,9 +77,9 @@ CREATE FUNCTION redis_async._admit(t text,n bigint,b bigint,r bigint) RETURNS bo
 #variable_conflict use_column
 DECLARE masks integer[];q quota_policy;dbq quota_policy;trimmed integer;trim_budget integer;
 BEGIN
- SELECT * INTO q FROM _limits(t);SELECT * INTO dbq FROM _limits('');
  masks:=_reserve_pair(t,n,b,r);
  IF masks=ARRAY[0,0] THEN RETURN true;END IF;
+ SELECT * INTO q FROM _limits(t);SELECT * INTO dbq FROM _limits('');
  IF r>0 AND ((masks[1]|masks[2])&3)=0 AND
     (masks[1]=0 OR dbq.overflow='evict_oldest_applied') AND
     (masks[2]=0 OR q.overflow='evict_oldest_applied') THEN
@@ -123,8 +123,8 @@ CREATE FUNCTION redis_async.mark_dirty_batch(target text,projector text,logical_
 DECLARE p redis_async.projector; n bigint; b bigint; added text[];
 BEGIN
  IF coalesce(cardinality($3),0) NOT BETWEEN 1 AND 1024 OR array_ndims($3)<>1 OR EXISTS(SELECT FROM unnest($3) k WHERE k IS NULL OR octet_length(k) NOT BETWEEN 1 AND 1024) THEN RAISE EXCEPTION 'expected 1..1024 valid keys';END IF;
- SELECT * INTO p FROM _admission($1,$2,_actor());PERFORM _quota_init($1);
  LOCK TABLE outbox_active,dirty_set IN ROW EXCLUSIVE MODE;
+ SELECT * INTO p FROM _admission($1,$2,_actor());PERFORM _quota_init($1);
  -- Canonical key order prevents hot-key batch upsert AB-BA deadlocks.
  WITH changed AS(INSERT INTO dirty_set(target,projector,logical_key,version,revision,policy,cost)
  SELECT $1,$2,k,p.version,p.revision,p.policy,512+octet_length(k) FROM (SELECT DISTINCT unnest($3) k) x ORDER BY k
@@ -203,6 +203,7 @@ BEGIN
   PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN a.n ELSE 0 END);
  END LOOP;
  IF TG_TABLE_NAME='receipt_terminal' THEN
+  PERFORM _receipt_notice(target,array_agg(seq)) FROM new_rows GROUP BY target;
   INSERT INTO terminal_partition_inserts(day,target,applied,retired)
   SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM new_rows GROUP BY 1,2 ORDER BY 1,2
   ON CONFLICT(day,target) DO UPDATE SET applied=terminal_partition_inserts.applied+excluded.applied,retired=terminal_partition_inserts.retired+excluded.retired;
@@ -218,6 +219,7 @@ BEGIN
   PERFORM _quota_state(a.target,-a.r,-a.d,-a.a,-a.x,CASE WHEN TG_TABLE_NAME='dirty_set' THEN -a.n ELSE 0 END);
  END LOOP;
  IF TG_TABLE_NAME='receipt_terminal' THEN
+  PERFORM _receipt_notice(target,array_agg(seq)) FROM old_rows GROUP BY target;
   INSERT INTO terminal_partition_deletes(day,target,writer,applied,retired)
   SELECT (terminal_at AT TIME ZONE 'UTC')::date,target,_ledger_slot(),count(*) FILTER(WHERE state='applied'),count(*) FILTER(WHERE state='retired') FROM old_rows GROUP BY 1,2 ORDER BY 1,2
   ON CONFLICT(day,target,writer) DO UPDATE SET applied=terminal_partition_deletes.applied+excluded.applied,retired=terminal_partition_deletes.retired+excluded.retired;
@@ -228,6 +230,10 @@ CREATE FUNCTION redis_async._account_update() RETURNS trigger LANGUAGE plpgsql S
 #variable_conflict use_column
 DECLARE a record;
 BEGIN
+ IF TG_TABLE_NAME='outbox_active' THEN
+  PERFORM _receipt_notice(n.target,array_agg(n.seq)) FROM new_rows n JOIN old_rows o USING(target,seq)
+  WHERE (n.state='dead')<>(o.state='dead') GROUP BY n.target;
+ END IF;
  FOR a IN WITH changes AS(SELECT target,state,1::bigint n FROM new_rows UNION ALL SELECT target,state,-1::bigint n FROM old_rows)
  SELECT target,coalesce(sum(n) FILTER(WHERE state='retry'),0)::bigint r,coalesce(sum(n) FILTER(WHERE state='dead'),0)::bigint d,coalesce(sum(n) FILTER(WHERE state='applied'),0)::bigint a,coalesce(sum(n) FILTER(WHERE state='retired'),0)::bigint x FROM changes GROUP BY target ORDER BY target LOOP
   PERFORM _quota_state('',a.r,a.d,a.a,a.x,0);PERFORM _quota_state(a.target,a.r,a.d,a.a,a.x,0);

@@ -1,0 +1,118 @@
+from collections import Counter
+import concurrent.futures
+import queue
+import threading
+import time
+
+
+class Observers:
+    def __init__(self, count, dial, database, target, poll, samples, lock):
+        self.queue = queue.Queue(maxsize=count * 4)
+        self.pool = concurrent.futures.ThreadPoolExecutor(count)
+        self.ready = threading.Barrier(count + 1, timeout=30)
+        self.count = count
+        self.occupied = self.queries = self.dropped = self.missing = self.already = 0
+        self.outcomes = Counter()
+        self.lock = lock
+        self.futures = [
+            self.pool.submit(self.observe, dial, database, target, poll, samples)
+            for _ in range(count)
+        ]
+        self.ready.wait()
+
+    def offer(self, ticket, committed, prime=False):
+        try:
+            self.queue.put_nowait((ticket, committed, prime))
+        except queue.Full:
+            with self.lock:
+                self.dropped += 1
+
+    def observe(self, dial, database, target, poll, samples):
+        with dial(database) as db:
+            self.ready.wait()
+            while (entry := self.queue.get()) is not None:
+                ticket, committed, prime = entry
+                start = time.monotonic()
+                started_wall = time.time()
+                with self.lock:
+                    self.occupied += 1
+                queries = 0
+                try:
+                    if poll:
+                        outcome = "timeout"
+                        while time.monotonic() - start < 30:
+                            queries += 1
+                            state, visible_by = db.execute(
+                                """WITH r AS MATERIALIZED (SELECT status FROM redis_async.receipt_status(ARRAY[(%s,%s)::redis_async.receipt]))
+                                SELECT status,clock_timestamp() FROM r""",
+                                (target, ticket),
+                            ).fetchone()
+                            if state != "pending":
+                                outcome = (
+                                    "applied" if state == "applied" else "terminal"
+                                )
+                                break
+                            time.sleep(0.010)
+                    else:
+                        queries = 1
+                        outcome, visible_by = db.execute(
+                            """WITH r AS MATERIALIZED (SELECT (redis_async.wait_synced(ARRAY[(%s,%s)::redis_async.receipt],30000)).outcome)
+                            SELECT outcome,clock_timestamp() FROM r""",
+                            (target, ticket),
+                        ).fetchone()
+                    arrived = time.time()
+                    confirmed = time.monotonic()
+                    row = (
+                        db.execute(
+                            "SELECT terminal_at,pg_xact_commit_timestamp(xmin) FROM redis_async.receipt_terminal WHERE target=%s AND seq=%s",
+                            (target, ticket),
+                        ).fetchone()
+                        if outcome == "applied"
+                        else None
+                    )
+                    if not prime:
+                        with self.lock:
+                            self.outcomes[outcome] += 1
+                            self.queries += queries
+                            samples["observer_lag_ms"].append(
+                                (start - committed) * 1000
+                            )
+                            if outcome == "applied":
+                                samples["client_commit_to_confirm_ms"].append(
+                                    (confirmed - committed) * 1000
+                                )
+                                if row and row[1]:
+                                    samples["ack_to_wait_return_ms"].append(
+                                        (arrived - row[0].timestamp()) * 1000
+                                    )
+                                    samples["visibility_to_return_lower_ms"].append(
+                                        (arrived - visible_by.timestamp()) * 1000
+                                    )
+                                    samples["visibility_to_return_upper_ms"].append(
+                                        (arrived - row[1].timestamp()) * 1000
+                                    )
+                                    if row[1].timestamp() >= started_wall:
+                                        samples[
+                                            "fresh_visibility_to_return_upper_ms"
+                                        ].append((arrived - row[1].timestamp()) * 1000)
+                                    else:
+                                        self.already += 1
+                                else:
+                                    self.missing += 1
+                finally:
+                    with self.lock:
+                        self.occupied -= 1
+
+    def close(self):
+        for _ in range(self.count):
+            while True:
+                if all(future.done() for future in self.futures):
+                    break
+                try:
+                    self.queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+        self.pool.shutdown()
+        for future in self.futures:
+            future.result()

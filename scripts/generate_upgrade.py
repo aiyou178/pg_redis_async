@@ -110,7 +110,7 @@ for line in storage.splitlines():
     if line.startswith("CREATE FUNCTION redis_async._") and "LANGUAGE C" in line:
         s += line.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1) + "\n"
 for match in re.finditer(
-    r"CREATE (?:INDEX dirty_ready|VIEW redis_async\.(?:dead_letter_detail|dirty_dead_letter)).*?;\n",
+    r"CREATE (?:INDEX (?:dirty_ready|dirty_turn|receipt_turn)|VIEW redis_async\.(?:dead_letter_detail|dirty_dead_letter)).*?;\n",
     storage,
     re.S,
 ):

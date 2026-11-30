@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from benchmark_observers import Observers
 
 
 class Samples:
@@ -150,6 +151,7 @@ def benchmark(
     wait_mode="compare",
     pg=None,
     payload_fingerprint=None,
+    extension_first=False,
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
@@ -198,10 +200,9 @@ def benchmark(
     old_delay = relay.delay
     old_healthy_delay = healthy_link.delay if healthy_link else None
     lock = threading.Lock()
-    observer = threading.Semaphore(8)
     hot = [f"bench_hot_{i}" for i in range(100)]
-    target = "b" if case == "B01" else "a"
-    rate = {"B02": 10000, "B03": 500, "B05": 200, "B06": 200}.get(case)
+    target = "b" if case in ("B01", "B02") else "a"
+    rate = {"B02": 10000, "B03": 500, "B04": 150, "B05": 200, "B06": 200}.get(case)
     retain = f"{retention_hours} hours"
     c.execute(
         'SELECT redis_async.configure_limits(\'{"terminal_rows":100000000,"terminal_bytes":25600000000}\')'
@@ -242,7 +243,16 @@ def benchmark(
 
     phase_number = 0
 
-    def phase(database, extended, polling=False, admin=None, dial=None, fault=True):
+    def phase(
+        database,
+        extended,
+        polling=False,
+        admin=None,
+        dial=None,
+        fault=True,
+        admission_only=False,
+        debt=0,
+    ):
         nonlocal phase_number
         phase_id = phase_number
         phase_number += 1
@@ -254,10 +264,14 @@ def benchmark(
             "commit_ms": Samples(),
             "client_commit_to_confirm_ms": Samples(),
             "ack_to_wait_return_ms": Samples(),
+            "visibility_to_return_lower_ms": Samples(),
+            "visibility_to_return_upper_ms": Samples(),
+            "fresh_visibility_to_return_upper_ms": Samples(),
+            "observer_lag_ms": Samples(),
+            "server_enqueue_ms": Samples(),
+            "arrival_lateness_ms": Samples(),
         }
         errors = Counter()
-        wait_outcomes = Counter()
-        applied_without_terminal_timestamp = 0
         error_samples = []
         time_series = []
         next_sample = time.monotonic()
@@ -265,9 +279,10 @@ def benchmark(
         cpu_before = [redis(i, "INFO", "cpu") for i in range(2)]
         submitted = 0
         committed_after_window = 0
+        offered = skipped = other_submitted = other_after = 0
+        paired_samples = {}
         max_storage = {"active": 0, "dirty": 0, "terminal": 0}
         max_waiters = 0
-        wait_queries = 0
         cpu_ticks = {}
         initial_cpu = {}
         for (pid,) in measure.execute("SELECT pid FROM pg_stat_activity"):
@@ -276,15 +291,40 @@ def benchmark(
                 initial_cpu[pid] = int(fields[11]) + int(fields[12])
             except (OSError, ValueError, IndexError):
                 pass
-        deadline = time.monotonic() + seconds
-        wal_before = measure.execute("SELECT wal_bytes FROM pg_stat_wal").fetchone()[0]
-        applied_before = (
-            measure.execute(
-                "SELECT coalesce(sum((limits->>'total_applied')::bigint),0) FROM redis_async.stats()"
-            ).fetchone()[0]
-            if extended
-            else 0
+        duration = (
+            min(seconds, 15)
+            if admission_only
+            else min(seconds, 60)
+            if (not extended and case == "B03") or debt
+            else seconds
         )
+        deadline = float("inf")
+        start_load = 0
+
+        def targets():
+            return (
+                {
+                    name: {
+                        "applied": int(applied),
+                        "backlog": int(active),
+                        "batches": int(batches),
+                        "metrics": metrics,
+                    }
+                    for name, applied, active, batches, metrics in measure.execute(
+                        "SELECT target,total_applied,redis_async._quota_usage(target)->>'active_rows',total_batches,metrics FROM redis_async.runtime ORDER BY target"
+                    )
+                }
+                if extended
+                else {}
+            )
+
+        def counters():
+            return (
+                measure.execute("SELECT redis_async._shared_capacity()").fetchone()[0]
+                if extended
+                else {}
+            )
+
         stats_before = measure.execute(
             "SELECT to_jsonb(s) FROM pg_stat_database s WHERE datname=%s", (database,)
         ).fetchone()[0]
@@ -302,13 +342,23 @@ def benchmark(
 
         relations_before = relations() if extended else None
         stop = threading.Event()
-        fan_in = (
-            threading.Barrier(writers + 1, timeout=20)
-            if extended and case == "B06"
+        ready = threading.Barrier(writers + 1, timeout=60)
+        begin = threading.Event()
+        fan_in = extended and case == "B06"
+        observed = (
+            Observers(
+                writers if fan_in else 8,
+                phase_connect,
+                database,
+                target,
+                polling,
+                samples,
+                lock,
+            )
+            if extended and case != "B02" and not admission_only
             else None
         )
-        polling_waiters = 0
-        if fan_in:
+        if fan_in or admission_only:
             token = measure.execute(
                 "SELECT redis_async.set_enabled(%s,false)::text", (target,)
             ).fetchone()[0]
@@ -318,33 +368,80 @@ def benchmark(
                 ).fetchone()[0]
                 == "quiescent"
             )
+        if fan_in:
+            for index in range(writers):
+                observed.offer(
+                    enqueue(measure, target, f"prime_{phase_id}_{index}"),
+                    time.monotonic(),
+                    prime=True,
+                )
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                registered = (
+                    observed.occupied if polling else counters()["receipt_subscribers"]
+                )
+                if registered == writers:
+                    break
+                time.sleep(0.001)
+            assert registered == writers, ("initial waiters", registered, writers)
+            max_waiters = registered
 
         def slow_target():
+            nonlocal other_submitted, other_after
+            if not begin.wait(60):
+                raise TimeoutError("phase did not start")
             with connect() as db:
-                while not stop.is_set():
+                while time.monotonic() < deadline and not stop.is_set():
                     if isolation == "slow_projection":
                         db.execute("SELECT redis_async.enqueue('b','bench_slow','one')")
                     else:
                         enqueue(db, "b", "one")
+                    if time.monotonic() <= deadline:
+                        other_submitted += 1
+                    else:
+                        other_after += 1
                     stop.wait(0.05)
 
         def work(index):
-            nonlocal submitted, wait_queries, polling_waiters, committed_after_window
-            nonlocal applied_without_terminal_timestamp
+            nonlocal submitted, committed_after_window, offered, skipped
             counter = 0
             with phase_connect(database, auto=False) as db:
+                ready.wait()
+                if not begin.wait(60):
+                    raise TimeoutError("phase did not start")
+                shard = hot[index % 4 :: 4] if case == "B02" else []
+                amount = len(shard) if shard else 1
+                interval = writers * amount / rate if rate else 0
+                due = start_load + index * amount / rate if rate else start_load
                 while time.monotonic() < deadline:
+                    if rate:
+                        if due >= deadline:
+                            break
+                        time.sleep(max(0, due - time.monotonic()))
+                        missed = max(
+                            0, int((min(deadline, time.monotonic()) - due) / interval)
+                        )
+                        due += missed * interval
+                        with lock:
+                            skipped += missed * amount
+                            samples["arrival_lateness_ms"].append(
+                                (time.monotonic() - due) * 1000
+                            )
+                        due += interval
+                    with lock:
+                        offered += amount
                     started = time.monotonic()
-                    shard = hot[index::writers] if case == "B02" else []
-                    amount = len(shard) if case == "B02" else 1
                     enqueue_ms = 0.0
                     try:
                         key = f"bench_{phase_id}_{index}_{counter}"
+                        if case == "B03":
+                            key = f"retention_{index}_{counter % 128}"
                         if case == "B02":
-                            db.execute(
+                            updated = db.execute(
                                 "WITH locked AS MATERIALIZED (SELECT k FROM demo.item WHERE k=ANY(%s) ORDER BY k FOR UPDATE) UPDATE demo.item i SET v=%s FROM locked WHERE i.k=locked.k",
                                 (shard, key),
                             )
+                            assert updated.rowcount == amount
                             enqueue_started = time.monotonic()
                             if extended:
                                 db.execute(
@@ -361,8 +458,24 @@ def benchmark(
                                 (key, key),
                             )
                             enqueue_started = time.monotonic()
-                            ticket = enqueue(db, target, key) if extended else None
-                            if not extended:
+                            ticket = None
+                            if case == "B04":
+                                statement = (
+                                    "(redis_async.enqueue(%s,'item',%s)).seq"
+                                    if extended
+                                    else "1::bigint"
+                                )
+                                server_ms, ticket = db.execute(
+                                    f"""WITH started AS MATERIALIZED (SELECT clock_timestamp() at),
+                                    finished AS MATERIALIZED (SELECT at,{statement} AS seq FROM started)
+                                    SELECT extract(epoch FROM clock_timestamp()-at)*1000,seq FROM finished""",
+                                    (target, key) if extended else None,
+                                ).fetchone()
+                                if not extended:
+                                    ticket = None
+                            elif extended:
+                                ticket = enqueue(db, target, key)
+                            else:
                                 db.execute("SELECT 1")
                             enqueue_ms = (time.monotonic() - enqueue_started) * 1000
                         dml_finished = time.monotonic()
@@ -372,6 +485,12 @@ def benchmark(
                         db.commit()
                         committed = time.monotonic()
                         with lock:
+                            if case == "B04":
+                                samples["server_enqueue_ms"].append(float(server_ms))
+                                if len(paired_samples) < 65536:
+                                    paired_samples[
+                                        f"{index}/{round((due - start_load) / interval, 3)}"
+                                    ] = [float(server_ms), enqueue_ms]
                             samples["dml_enqueue_ms"].append(
                                 (dml_finished - started) * 1000
                             )
@@ -383,75 +502,15 @@ def benchmark(
                                 submitted += amount
                             else:
                                 committed_after_window += amount
-                        if fan_in and counter == 0:
-                            fan_in.wait()
-                            if polling:
-                                with lock:
-                                    polling_waiters += 1
-                        # Sample exact receipts, not sequence ranges. B06 observes
-                        # every transaction; other cases sample 1/128 to limit load.
+                        stride = {"B06": 1, "B05": 4}.get(case, 128)
                         if (
-                            extended
+                            observed
                             and ticket
-                            and (case == "B06" or counter % 128 == 0)
+                            and committed <= deadline
+                            and (counter + index * 17) % stride == 0
                         ):
-                            with observer if case != "B06" else _NoLimit():
-                                if polling:
-                                    until = time.monotonic() + 30
-                                    outcome = "timeout"
-                                    while time.monotonic() < until:
-                                        with lock:
-                                            wait_queries += 1
-                                        state = db.execute(
-                                            "SELECT status FROM redis_async.receipt_status(ARRAY[(%s,%s)::redis_async.receipt])",
-                                            (target, ticket),
-                                        ).fetchone()[0]
-                                        db.commit()
-                                        if state == "applied":
-                                            outcome = "applied"
-                                            break
-                                        if state in ("dead", "retired", "unknown"):
-                                            outcome = "terminal"
-                                            break
-                                        time.sleep(0.01)
-                                else:
-                                    with lock:
-                                        wait_queries += 1
-                                    outcome = db.execute(
-                                        "SELECT (redis_async.wait_synced(ARRAY[(%s,%s)::redis_async.receipt],30000)).outcome",
-                                        (target, ticket),
-                                    ).fetchone()[0]
-                                arrived = time.time()
-                                confirmed = time.monotonic()
-                                terminal = db.execute(
-                                    "SELECT terminal_at FROM redis_async.receipt_terminal WHERE target=%s AND seq=%s",
-                                    (target, ticket),
-                                ).fetchone()
-                                db.commit()
-                                with lock:
-                                    wait_outcomes[outcome] += 1
-                                    if outcome == "applied" and not terminal:
-                                        applied_without_terminal_timestamp += 1
-                                    if outcome == "applied" and terminal:
-                                        samples["client_commit_to_confirm_ms"].append(
-                                            max(0, (confirmed - committed) * 1000)
-                                        )
-                                        samples["ack_to_wait_return_ms"].append(
-                                            max(
-                                                0,
-                                                (arrived - terminal[0].timestamp())
-                                                * 1000,
-                                            )
-                                        )
+                            observed.offer(ticket, committed)
                         counter += 1
-                        if rate:
-                            time.sleep(
-                                max(
-                                    0,
-                                    amount * writers / rate
-                                    - (time.monotonic() - started),
-                                )
-                            )
                     except Exception as error:
                         db.rollback()
                         with lock:
@@ -462,8 +521,7 @@ def benchmark(
                                     {
                                         "writer": index,
                                         "code": code,
-                                        "at_seconds": seconds
-                                        - (deadline - time.monotonic()),
+                                        "at_seconds": time.monotonic() - start_load,
                                     }
                                 )
                         if code in ("40P01", "40001", "55P03"):
@@ -475,47 +533,73 @@ def benchmark(
             relay.online = case != "B02"
             relay.blackhole = case == "B05" and fault and isolation == "blackhole"
         slow = None
-        if extended and case == "B05" and fault:
-            slow = threading.Thread(target=slow_target)
-            slow.start()
+        link_up = first_progress = None
+        hot_progress = {key: 0 for key in hot}
+        last_values = {}
+        next_hot_sample = 0
         try:
-            with concurrent.futures.ThreadPoolExecutor(writers) as executor:
+            with concurrent.futures.ThreadPoolExecutor(writers + 1) as executor:
                 futures = [executor.submit(work, i) for i in range(writers)]
+                ready.wait()
+                if extended and case == "B05" and fault:
+                    slow = executor.submit(slow_target)
                 if fan_in:
-                    fan_in.wait()
-                    registered_until = time.monotonic() + 10
-                    registered = 0
-                    while time.monotonic() < registered_until:
-                        registered = (
-                            polling_waiters
-                            if polling
-                            else measure.execute(
-                                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=1970651251::oid AND granted"
-                            ).fetchone()[0]
-                        )
-                        if registered == writers:
-                            break
-                        time.sleep(0.001)
-                    assert registered == writers, (
-                        "fan-in workload never registered every waiter"
-                    )
-                    max_waiters = max(max_waiters, registered)
                     measure.execute(
                         "SELECT redis_async.set_enabled(%s,true)", (target,)
                     )
+                before = targets()
+                before_waits = counters()
+                commands_before = dict(relay.counts)
+                slru_before = measure.execute(
+                    "SELECT jsonb_agg(to_jsonb(s)) FROM pg_stat_slru s"
+                ).fetchone()[0]
+                for (pid,) in measure.execute("SELECT pid FROM pg_stat_activity"):
+                    try:
+                        fields = (
+                            Path(f"/proc/{pid}/stat")
+                            .read_text()
+                            .split(") ", 1)[1]
+                            .split()
+                        )
+                        initial_cpu[pid] = int(fields[11]) + int(fields[12])
+                    except (OSError, ValueError, IndexError):
+                        pass
+                if debt:
+                    measure.execute(
+                        "SELECT redis_async.set_retention(%s,'7 days')", (retain,)
+                    )
+                wal_before = measure.execute(
+                    "SELECT pg_current_wal_insert_lsn()::text"
+                ).fetchone()[0]
+                start_load = time.monotonic()
+                deadline = start_load + duration
+                begin.set()
                 while time.monotonic() < deadline:
                     if (
                         extended
                         and case == "B02"
-                        and time.monotonic() >= deadline - seconds + 30
+                        and link_up is None
+                        and time.monotonic() >= start_load + 30
                     ):
+                        link_up = time.monotonic()
+                        relay.watch_after = link_up
+                        relay.first_success = None
                         relay.online = True
+                    if extended and link_up and time.monotonic() >= next_hot_sample:
+                        values = redis(
+                            1, "MGET", *(f"demo:{key}" for key in hot)
+                        ).splitlines()
+                        for key, value in zip(hot, values):
+                            if value and last_values.get(key) != value:
+                                hot_progress[key] += 1
+                                last_values[key] = value
+                                if first_progress is None:
+                                    first_progress = time.monotonic()
+                        next_hot_sample = time.monotonic() + 1
                     if extended:
                         max_waiters = max(
                             max_waiters,
-                            measure.execute(
-                                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=1970651251::oid AND granted"
-                            ).fetchone()[0],
+                            observed.occupied if observed else 0,
                         )
                         usage = measure.execute(
                             "SELECT redis_async.database_stats()"
@@ -529,9 +613,14 @@ def benchmark(
                     if extended and time.monotonic() >= next_sample:
                         time_series.append(
                             {
-                                "at_seconds": seconds - (deadline - time.monotonic()),
-                                "applied": measure.execute(
-                                    "SELECT coalesce(sum((limits->>'total_applied')::bigint),0) FROM redis_async.stats()"
+                                "at_seconds": time.monotonic() - start_load,
+                                "targets": targets(),
+                                "occupied_waiters": observed.occupied
+                                if observed
+                                else 0,
+                                "wait_counters": counters(),
+                                "backend_waits": measure.execute(
+                                    "SELECT jsonb_object_agg(event,n) FROM (SELECT coalesce(wait_event,'running') event,count(*) n FROM pg_stat_activity WHERE datname=current_database() GROUP BY 1)s"
                                 ).fetchone()[0],
                                 "cleaned": usage["quota"]["total_clean_deleted"],
                                 "active": usage["quota"]["active_rows"],
@@ -547,7 +636,14 @@ def benchmark(
                         if case == "B03" and time.monotonic() >= next_relations:
                             time_series[-1]["relations"] = relations()
                             next_relations = time.monotonic() + 30
-                        next_sample = time.monotonic() + max(1, seconds / 4096)
+                            if duration >= 3600:
+                                with Path(str(output) + ".progress.jsonl").open(
+                                    "a"
+                                ) as stream:
+                                    stream.write(
+                                        json.dumps(time_series[-1], default=str) + "\n"
+                                    )
+                        next_sample = time.monotonic() + max(1, duration / 4096)
                     # Sample private-cluster PG PIDs. Missing /proc is explicit
                     # (e.g. macOS); this is not an exact process-accounting tool.
                     for (pid,) in measure.execute("SELECT pid FROM pg_stat_activity"):
@@ -563,26 +659,41 @@ def benchmark(
                             )
                         except (OSError, ValueError, IndexError):
                             pass
-                    time.sleep(0.1)
-                applied_at_deadline = (
-                    measure.execute(
-                        "SELECT coalesce(sum((limits->>'total_applied')::bigint),0) FROM redis_async.stats()"
-                    ).fetchone()[0]
-                    if extended
-                    else 0
+                    time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+                end_targets = targets()
+                window_elapsed = time.monotonic() - start_load
+                end_waits = counters()
+                cpu_end = sum(
+                    max(0, ticks - initial_cpu.get(pid, 0))
+                    for pid, ticks in cpu_ticks.items()
                 )
-                window_elapsed = seconds - (deadline - time.monotonic())
+                commands_end = dict(relay.counts)
+                steady_wal = int(
+                    measure.execute(
+                        "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),%s)",
+                        (wal_before,),
+                    ).fetchone()[0]
+                )
                 # Waiting writers can still be observing ACKs after the load
                 # deadline. Include that join time in the backlog drain.
                 drain = time.monotonic()
                 for future in futures:
                     future.result()
+                if slow:
+                    slow.result()
         finally:
             stop.set()
-            if slow:
-                slow.join(10)
+            begin.set()
             relay.online = True
             relay.blackhole = False
+            if observed:
+                observed.close()
+        admission_drain = None
+        if admission_only:
+            backlog = targets()[target]["backlog"]
+            drain = time.monotonic()
+            measure.execute("SELECT redis_async.set_enabled(%s,true)", (target,))
+            admission_drain = {"committed_backlog": backlog}
         if extended:
             while (
                 measure.execute(
@@ -592,7 +703,13 @@ def benchmark(
             ):
                 time.sleep(0.02)
         drain_seconds = time.monotonic() - drain
-        wal_after = measure.execute("SELECT wal_bytes FROM pg_stat_wal").fetchone()[0]
+        if admission_drain:
+            admission_drain["drained_keys_per_second"] = (
+                backlog - targets()[target]["backlog"]
+            ) / drain_seconds
+        wal_after = measure.execute(
+            "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),%s)", (wal_before,)
+        ).fetchone()[0]
         convergence = None
         if extended and case == "B02":
             expected = measure.execute(
@@ -609,34 +726,81 @@ def benchmark(
                     if index >= len(actual) or actual[index] != value
                 ],
                 "returned_values": len(actual),
+                "distinct_values_seen_per_key_during_recovery": hot_progress,
+                "link_up_seconds": link_up - start_load if link_up else None,
+                "first_observed_application_after_link_seconds": first_progress
+                - link_up
+                if first_progress
+                else None,
+                "first_successful_redis_reply_after_link_seconds": relay.first_success
+                - link_up
+                if relay.first_success and link_up
+                else None,
+                "convergence_checked_after_link_seconds": time.monotonic() - link_up
+                if link_up
+                else None,
             }
+        per_target = {
+            name: {
+                "submitted": submitted if name == target else other_submitted,
+                "applied": end_targets[name]["applied"] - state["applied"],
+                "backlog_start": state["backlog"],
+                "backlog_end": end_targets[name]["backlog"],
+                "batches": end_targets[name]["batches"] - state["batches"],
+            }
+            for name, state in before.items()
+        }
+        completed = per_target.get(target, {}).get("applied", 0)
+        outcomes = dict(observed.outcomes) if observed else {}
         return {
             "wait_mode": "poll_10ms" if polling else "latch",
             "submitted": submitted,
             "committed_after_window": committed_after_window,
             "submitted_per_second": submitted / window_elapsed,
             "window_elapsed_seconds": window_elapsed,
-            "applied_in_window": int(applied_at_deadline - applied_before),
-            "applied_per_second": float(applied_at_deadline - applied_before)
-            / window_elapsed,
+            "per_target": per_target,
+            "applied_in_window": completed,
+            "applied_per_second": completed / window_elapsed,
+            "offered": offered + skipped,
+            "missed_arrivals": skipped,
+            "sibling_committed_after_window": other_after,
+            "deadline_snapshot_lag_ms": (window_elapsed - duration) * 1000,
+            "admission_drain": admission_drain,
+            "injected_debt": debt,
+            "commands_in_window": dict(
+                Counter(commands_end) - Counter(commands_before)
+            ),
+            "steady_wal_bytes": steady_wal,
+            "steady_wal_bytes_per_key": steady_wal / completed if completed else None,
+            "slru_before": slru_before,
+            "slru_after": measure.execute(
+                "SELECT jsonb_agg(to_jsonb(s)) FROM pg_stat_slru s"
+            ).fetchone()[0],
+            "paired_samples": paired_samples,
+            "receipt_counter_delta": dict(Counter(end_waits) - Counter(before_waits)),
             "latency_ms": {key: quantiles(values) for key, values in samples.items()},
             "errors": dict(errors),
-            "wait_outcomes": dict(wait_outcomes),
-            "applied_without_terminal_timestamp": applied_without_terminal_timestamp,
+            "wait_outcomes": outcomes,
+            "applied_without_terminal_timestamp": observed.missing if observed else 0,
+            "observer_queue_full": observed.dropped if observed else 0,
+            "unsampled_commits": submitted - sum(outcomes.values())
+            if case != "B02"
+            else None,
+            "commit_record_precedes_observer_start": observed.already
+            if observed
+            else 0,
             "error_samples": error_samples,
             "time_series": time_series,
             "redis_cpu_before": cpu_before,
             "redis_cpu_after": [redis(i, "INFO", "cpu") for i in range(2)],
             "max_storage": max_storage,
             "max_registered_waiters": max_waiters,
-            "client_wait_queries": wait_queries,
+            "client_wait_queries": observed.queries if observed else 0,
             "initial_fan_in": writers if fan_in else 0,
-            "wal_bytes_including_drain": int(wal_after - wal_before),
-            "sampled_pg_cpu_ticks": sum(
-                max(0, ticks - initial_cpu.get(pid, 0))
-                for pid, ticks in cpu_ticks.items()
-            )
-            if cpu_ticks
+            "wal_bytes_including_drain": int(wal_after),
+            "sampled_pg_cpu_ticks": cpu_end if cpu_ticks else None,
+            "pg_ticks_per_completed_wait": cpu_end / outcomes["applied"]
+            if cpu_ticks and outcomes.get("applied")
             else None,
             "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "database_bytes": measure.execute(
@@ -658,24 +822,42 @@ def benchmark(
             else None,
         }
 
-    baseline_result = None
+    def run_baseline():
+        if not baseline:
+            return None
+        if pg is None:
+            raise ValueError(
+                "benchmark baseline needs the resolved PostgreSQL bin directory"
+            )
+        with unextended_cluster(pg) as (dial, admin):
+            setup("postgres", dial)
+            return phase("postgres", False, admin=admin, dial=dial)
+
     try:
-        if baseline:
-            if pg is None:
-                raise ValueError(
-                    "benchmark baseline needs the resolved PostgreSQL bin directory"
-                )
-            with unextended_cluster(pg) as (dial, admin):
-                setup("postgres", dial)
-                baseline_result = phase("postgres", False, admin=admin, dial=dial)
+        baseline_result = None if extension_first else run_baseline()
         setup("queue")
         healthy_reference = phase("queue", True, fault=False) if case == "B05" else None
         result = phase("queue", True, polling=(case == "B06" and wait_mode == "poll"))
-        polling_result = (
-            phase("queue", True, polling=True)
-            if case == "B06" and wait_mode == "compare"
-            else None
-        )
+        if extension_first:
+            baseline_result = run_baseline()
+        admission = phase("queue", True, admission_only=True) if case == "B01" else None
+        retention = None
+        if case == "B03":
+            from benchmark_retention import cleanup_experiment
+
+            retention = cleanup_experiment(
+                c, retain, lambda debt: phase("queue", True, debt=debt)
+            )
+        paired = None
+        if case == "B04" and baseline_result:
+            base_samples = baseline_result.pop("paired_samples")
+            ext_samples = result.pop("paired_samples")
+            paired = {}
+            for pos, metric in enumerate(("server_ms", "client_ms")):
+                delta = Samples()
+                for key in base_samples.keys() & ext_samples.keys():
+                    delta.append(ext_samples[key][pos] - base_samples[key][pos])
+                paired[metric] = quantiles(delta)
         output_data = {
             "case": case,
             "source_commit": source_commit,
@@ -725,7 +907,10 @@ def benchmark(
             if baseline
             else None,
             "extension": result,
-            "polling_comparison": polling_result,
+            "paused_admission_and_drain": admission,
+            "retention_experiment": retention,
+            "extension_first": extension_first,
+            "paired_by_writer_and_scheduled_arrival": paired,
             "relay_command_counts": dict(relay.counts),
             "measurement_limits": [
                 "Propagation delay is full duplex and non-serializing; it is application-level emulation, not kernel packet RTT.",
@@ -734,6 +919,7 @@ def benchmark(
                 "Latency quantiles use bounded uniform reservoirs; exact observation/sample counts are included.",
                 "Confirmation latency quantiles include applied waits only; wait_outcomes separately counts timeouts and terminal outcomes.",
                 "Relation tuple counts are PostgreSQL statistics estimates; database_bytes also includes the benchmark's business table.",
+                "Visibility lies between the ACK transaction's commit record timestamp and the server clock read after the successful exact status query. Both bounds use the same VM wall clock as client return.",
                 "No benchmark goal is auto-declared passed.",
             ],
         }
@@ -744,11 +930,3 @@ def benchmark(
         relay.delay = old_delay
         if healthy_link:
             healthy_link.delay = old_healthy_delay
-
-
-class _NoLimit:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False

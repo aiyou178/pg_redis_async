@@ -66,10 +66,23 @@ unsafe extern "C-unwind" fn utility(
                         "stop the sender, remove this database from the allowlist and reload first"
                     );
                 }
-                // Lock admission through the end of the DDL transaction, including concurrent enqueue.
+                let upgrading = (*n).type_ == pg_sys::NodeTag::T_AlterExtensionStmt;
+                if pg_sys::XactIsoLevel >= pg_sys::XACT_REPEATABLE_READ as i32 {
+                    error!("extension lifecycle operations require READ COMMITTED");
+                }
                 Spi::run("LOCK TABLE redis_async.outbox_active IN ACCESS EXCLUSIVE MODE")
                     .expect("lock queue");
-                let upgrading = (*n).type_ == pg_sys::NodeTag::T_AlterExtensionStmt;
+                pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+                let has_dirty =
+                    Spi::get_one::<bool>("SELECT to_regclass('redis_async.dirty_set') IS NOT NULL")
+                        .unwrap()
+                        == Some(true);
+                if has_dirty {
+                    Spi::run("LOCK TABLE redis_async.dirty_set IN ACCESS EXCLUSIVE MODE")
+                        .expect("lock dirty queue");
+                }
+                pg_sys::PopActiveSnapshot();
+                pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
                 let work_guard = if upgrading {
                     "true"
                 } else {
@@ -86,11 +99,7 @@ unsafe extern "C-unwind" fn utility(
                 let ok = Spi::get_one::<bool>(&sql).unwrap();
                 if ok == Some(true)
                     && !upgrading
-                    && Spi::get_one::<bool>(
-                        "SELECT to_regclass('redis_async.dirty_set') IS NOT NULL",
-                    )
-                    .unwrap()
-                        == Some(true)
+                    && has_dirty
                     && Spi::get_one::<bool>("SELECT EXISTS(SELECT FROM redis_async.dirty_set)")
                         .unwrap()
                         == Some(true)
@@ -107,6 +116,7 @@ unsafe extern "C-unwind" fn utility(
                         pg_sys::get_extension_oid(c"pg_redis_async".as_ptr(), false).to_u32(),
                     );
                 }
+                pg_sys::PopActiveSnapshot();
             }
         }
         if let Some(previous) = PREVIOUS {

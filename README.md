@@ -323,7 +323,7 @@ an explicitly returned local `noop` plan. `timeout` leaves work pending and the
 business commit intact. `terminal` includes dead/retired/unknown; inspect each
 item. An expired or unauthorized proof is `unknown`, never inferred applied.
 Waits use shared change generations and backend latches with a bounded fallback;
-READ COMMITTED is required, max timeout 30 seconds, up to 64 waiters/database.
+READ COMMITTED is required, with a maximum timeout of 30 seconds and 64 waiters per database. Each waiter subscribes to every exact ticket in its request. A committed receipt transition wakes matching waiters. A whole-partition expiry can wake all waiters for the affected target.
 A transaction may collect at most 65,536 internal changes/receipts and cannot be
 prepared with surviving extension changes.
 
@@ -469,7 +469,7 @@ bloat, temporary files or filesystem use.
   `dead_letter_detail` / `dirty_dead_letter`. Repair, then
   `replay_dead_letter(target,max_rows)`. Retire exact tickets with
   `retire_receipts(tickets,reason)` or dirty work with `retire_dirty(target,reason)`
-  only after a confirmed pause; `retire_target` requires no outstanding work.
+  after a confirmed pause. Run `retire_target` and extension removal in READ COMMITTED so their admission locks cover the latest committed receipts and dirty keys.
 - Observe: `stats(target).limits` includes pool configuration, current sampled
   pool usage, projection/Redis timings, cumulative apply/coalesce/batch/reconnect/
   cleanup/config-error counts and disjoint enqueue-to-ACK latency buckets.

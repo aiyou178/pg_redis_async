@@ -204,7 +204,9 @@ SELECT (redis_async.wait_synced(:'tickets'::redis_async.receipt[],2000)).*;
 
 在 DML 事务最后收集实际回执，savepoint 回滚会移除相应行和票。提交后可换同一业务库、同一授权主体的池连接等待，也可显式授权其他读票角色。多目标分别取得回执；seq 分配不是提交顺序，不能用 max(seq) 或范围当屏障。
 
-applied 表示 PG 已确认某次 fenced Redis 操作成功，或投影明确返回了本地 noop；timeout 仍 pending，不撤销业务提交；terminal 包含 dead/retired/unknown，需要逐项检查。过期/未授权证明均是 unknown，不推断成功。等待使用共享 change generation 与后端 latch、有界超时回退；要求 READ COMMITTED，最大 30 秒，每库最多 64 个 waiter。每事务最多收集 65,536 项内部修改/票；有存活扩展修改时禁止 PREPARE。
+applied 表示 PG 已确认某次 fenced Redis 操作成功，或投影明确返回了本地 noop。timeout 后工作仍可继续，terminal 包含 dead、retired 和 unknown，需要逐票检查。过期或未授权的证明返回 unknown。等待端登记整组精确票，回执状态提交后唤醒匹配的等待者。整分区过期时可按目标唤醒。等待要求 READ COMMITTED，最大 30 秒，每库最多 64 个等待者。每事务最多收集 65,536 项内部修改或票。有存活扩展修改时禁止 PREPARE。
+
+请在 READ COMMITTED 下退休目标和卸载扩展。扩展在排除并发准入后读取最新已提交的逐票及 dirty 工作，再决定能否退休或卸载。
 
 至少一次投递意味着丢回复或 PG 确认失败后重新读取最新已提交状态、退避并重试。Redis 成功不证明 AOF/副本持久化或当前缓存内容。旧 revision 的 dead 不再阻塞新 revision；`replay_dead_letter` 只重放当前激活 revision，过期版本死信保留供显式退休。
 

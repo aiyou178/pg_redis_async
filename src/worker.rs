@@ -432,6 +432,7 @@ struct Pending {
     keys: HashSet<String>,
     identities: Vec<String>,
     projection_ms: f64,
+    selection_ms: f64,
 }
 struct Peer {
     generation: i64,
@@ -442,6 +443,9 @@ struct Peer {
     jobs: HashMap<u64, TaskHandle>,
     slot: Option<usize>,
     defer: Option<Instant>,
+    next_projection: Option<Instant>,
+    ack_commit_ms: f64,
+    reply_to_commit_ms: f64,
     resolver: Arc<delivery::Resolver>,
 }
 impl Default for Peer {
@@ -455,6 +459,9 @@ impl Default for Peer {
             jobs: HashMap::new(),
             slot: None,
             defer: None,
+            next_projection: None,
+            ack_commit_ms: 0.,
+            reply_to_commit_ms: 0.,
             resolver: Arc::default(),
         }
     }
@@ -474,6 +481,7 @@ impl Peer {
             pending.remove(&id);
         }
         self.resolver.invalidate();
+        self.next_projection = None;
         self.clear_flying();
     }
     fn clear_flying(&self) {
@@ -505,7 +513,11 @@ impl Drop for TimeoutGuard {
         unsafe { pg_sys::disable_timeout(pg_sys::TimeoutId::STATEMENT_TIMEOUT, false) }
     }
 }
-fn project_batch(raw: &[Value], ms: i32) -> Option<Vec<Result<Value, &'static str>>> {
+fn project_batch(
+    raw: &[Value],
+    ms: i32,
+    budget: Duration,
+) -> Option<Vec<Result<Value, &'static str>>> {
     let result = tx(|| {
         let batch_started = Instant::now();
         Spi::run("SET TRANSACTION READ ONLY; SET LOCAL search_path=pg_catalog").unwrap();
@@ -514,7 +526,7 @@ fn project_batch(raw: &[Value], ms: i32) -> Option<Vec<Result<Value, &'static st
                 // Soft dispatch budget: do not start another identity once
                 // exhausted. A started projection retains its configured
                 // per-identity timeout (which may exceed the shared budget).
-                if batch_started.elapsed() > Duration::from_millis(500) {
+                if batch_started.elapsed() > budget {
                     return json!({"error":"batch_deferred"});
                 }
                 let _timer = TimeoutGuard::new(ms);
@@ -563,7 +575,13 @@ fn flying(t: &Target, active: bool) {
         }
     }
 }
-fn ack(t: &Target, p: &Pending, results: Vec<Result<(), Failure>>, rtt: f64) -> bool {
+fn ack(
+    t: &Target,
+    p: &Pending,
+    results: Vec<Result<(), Failure>>,
+    rtt: f64,
+    queued_ms: f64,
+) -> bool {
     let mut j = base(t, p.epoch);
     let target_error = results.iter().find_map(|r| {
         if let Err(Failure::Target(s)) = r {
@@ -577,7 +595,7 @@ fn ack(t: &Target, p: &Pending, results: Vec<Result<(), Failure>>, rtt: f64) -> 
     }
     j["target_error"] = json!(target_error);
     j["units"]=p.work.iter().zip(results).map(|(w,r)|json!({"work":w,"target_failure":matches!(r,Err(Failure::Target(_))),"error":r.err().map(Failure::code),"noop":w.get("_noop").and_then(Value::as_bool).unwrap_or(false)})).collect();
-    j["metrics"] = json!({"last_projection_ms":p.projection_ms,"last_redis_rtt_ms":rtt});
+    j["metrics"] = json!({"last_projection_ms":p.projection_ms,"last_selection_ms":p.selection_ms,"last_batch_keys":p.work.len(),"last_reply_queue_ms":queued_ms,"last_redis_rtt_ms":rtt});
     write("SELECT redis_async._result_batch($1)", &j)
 }
 fn wait_io(io: &mut Io, ms: i64) -> bool {
@@ -680,6 +698,8 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     let mut next_id = 1u64;
     let mut rotation = 0;
     let mut cleaned = Instant::now() - Duration::from_secs(1);
+    let mut clean_interval = Duration::from_secs(1);
+    let mut partitioned = cleaned;
     let mut metered = Instant::now();
     loop {
         if sighup() {
@@ -748,86 +768,11 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 p.slot = Some(t.slot);
             }
         }
-        while let Ok((id, reply)) = io.rx.try_recv() {
-            let Some(job) = pending.remove(&id) else {
-                continue;
-            };
-            if let Some(p) = peers.get_mut(&job.target) {
-                p.jobs.remove(&id);
-                if p.jobs.is_empty() {
-                    p.clear_flying();
-                }
-            }
-            let Some(t) = cfg
-                .targets
-                .iter()
-                .find(|t| t.name == job.target && t.generation == job.generation)
-            else {
-                continue;
-            };
-            let p = peers.entry(t.name.clone()).or_default();
-            p.slot = Some(t.slot);
-            let ok = match reply {
-                Reply::Connected(Ok(pool)) => {
-                    let mut connected = base(t, job.epoch);
-                    connected["bootstrap_witness"] = json!(pool.bootstrap_witness());
-                    if !write("SELECT redis_async._connected($1)", &connected) {
-                        false
-                    } else if !t.active {
-                        write("SELECT redis_async._seal($1)", &base(t, job.epoch))
-                    } else {
-                        let granted = tx(|| {
-                            Spi::get_one_with_args::<bool>(
-                                "SELECT redis_async._grant_session($1)",
-                                &[JsonB(base(t, job.epoch)).into()],
-                            )
-                            .unwrap()
-                        })
-                        .flatten()
-                            == Some(true);
-                        if granted {
-                            p.pool = Some(pool);
-                        }
-                        granted
-                    }
-                }
-                Reply::Connected(Err(e)) => {
-                    warn_target(&t.name, e.code());
-                    p.resolver.invalidate();
-                    p.delay();
-                    let mut j = base(t, job.epoch);
-                    j["err"] = json!(e.code());
-                    write("SELECT redis_async._net($1)", &j)
-                }
-                Reply::Applied(v, rtt) => {
-                    let target_failure = v.iter().any(|r| matches!(r, Err(Failure::Target(_))));
-                    let ok = ack(t, &job, v, rtt);
-                    if target_failure {
-                        p.reset(&mut pending);
-                        p.delay();
-                    }
-                    ok
-                }
-                Reply::Panic => {
-                    p.delay();
-                    let mut j = base(t, job.epoch);
-                    j["err"] = json!("network_task_panic");
-                    p.reset(&mut pending);
-                    write("SELECT redis_async._net($1)", &j)
-                }
-            };
-            if !ok {
-                p.reset(&mut pending);
-                p.delay();
-            }
-            flying(t, !p.jobs.is_empty());
-            progress = true;
-        }
-        peers.retain(|n, p| {
-            if cfg.targets.iter().any(|t| &t.name == n) {
+        peers.retain(|name, peer| {
+            if cfg.targets.iter().any(|target| &target.name == name) {
                 true
             } else {
-                p.reset(&mut pending);
+                peer.reset(&mut pending);
                 false
             }
         });
@@ -839,7 +784,95 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
         let path = SECRETS.get().and_then(|v| v.into_string().ok());
         let mut due_work = false;
         let mut deferred_until: Option<Instant> = None;
-        for t in &cfg.targets {
+        let competing = cfg
+            .targets
+            .iter()
+            .filter(|t| t.active && t.ready)
+            .take(2)
+            .count()
+            == 2;
+        for turn in 0..=cfg.targets.len() {
+            while let Ok((id, reply)) = io.rx.try_recv() {
+                let Some(job) = pending.remove(&id) else {
+                    continue;
+                };
+                if let Some(p) = peers.get_mut(&job.target) {
+                    p.jobs.remove(&id);
+                    if p.jobs.is_empty() {
+                        p.clear_flying();
+                    }
+                }
+                let Some(t) = cfg
+                    .targets
+                    .iter()
+                    .find(|t| t.name == job.target && t.generation == job.generation)
+                else {
+                    continue;
+                };
+                let p = peers.entry(t.name.clone()).or_default();
+                p.slot = Some(t.slot);
+                let ok = match reply {
+                    Reply::Connected(Ok(pool)) => {
+                        let mut connected = base(t, job.epoch);
+                        connected["bootstrap_witness"] = json!(pool.bootstrap_witness());
+                        if !write("SELECT redis_async._connected($1)", &connected) {
+                            false
+                        } else if !t.active {
+                            write("SELECT redis_async._seal($1)", &base(t, job.epoch))
+                        } else {
+                            let granted = tx(|| {
+                                Spi::get_one_with_args::<bool>(
+                                    "SELECT redis_async._grant_session($1)",
+                                    &[JsonB(base(t, job.epoch)).into()],
+                                )
+                                .unwrap()
+                            })
+                            .flatten()
+                                == Some(true);
+                            if granted {
+                                p.pool = Some(pool);
+                            }
+                            granted
+                        }
+                    }
+                    Reply::Connected(Err(e)) => {
+                        warn_target(&t.name, e.code());
+                        p.resolver.invalidate();
+                        p.delay();
+                        let mut j = base(t, job.epoch);
+                        j["err"] = json!(e.code());
+                        write("SELECT redis_async._net($1)", &j)
+                    }
+                    Reply::Applied(v, rtt, received) => {
+                        let target_failure = v.iter().any(|r| matches!(r, Err(Failure::Target(_))));
+                        let started = Instant::now();
+                        let ok = ack(t, &job, v, rtt, received.elapsed().as_secs_f64() * 1000.);
+                        p.ack_commit_ms = started.elapsed().as_secs_f64() * 1000.;
+                        p.reply_to_commit_ms = received.elapsed().as_secs_f64() * 1000.;
+                        if target_failure {
+                            p.reset(&mut pending);
+                            p.delay();
+                        }
+                        ok
+                    }
+                    Reply::Panic => {
+                        p.delay();
+                        let mut j = base(t, job.epoch);
+                        j["err"] = json!("network_task_panic");
+                        p.reset(&mut pending);
+                        write("SELECT redis_async._net($1)", &j)
+                    }
+                };
+                if !ok {
+                    p.reset(&mut pending);
+                    p.delay();
+                }
+                flying(t, !p.jobs.is_empty());
+                progress = true;
+            }
+            let Some(t) = cfg.targets.get(turn) else {
+                break;
+            };
             let p = peers.entry(t.name.clone()).or_default();
             p.slot = Some(t.slot);
             if let Some(at) = p.defer
@@ -953,6 +986,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                                 keys: HashSet::new(),
                                 identities: vec![],
                                 projection_ms: 0.,
+                                selection_ms: 0.,
                             },
                         );
                         p.jobs.insert(id, handle);
@@ -970,6 +1004,14 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             if !t.active || p.jobs.len() >= t.max_inflight_batches {
                 continue;
             }
+            if competing
+                && let Some(at) = p.next_projection
+                && Instant::now() < at
+            {
+                due_work = true;
+                deferred_until = Some(deferred_until.map_or(at, |old| old.min(at)));
+                continue;
+            }
             let pool = p.pool.as_ref().unwrap().clone();
             let epoch = pool.epoch;
             let mut q = base(t, epoch);
@@ -979,6 +1021,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 .flat_map(|j| j.identities.iter())
                 .cloned()
                 .collect();
+            let selecting = Instant::now();
             let raw = json_sql(
                 &format!(
                     "SELECT redis_async._take_batch($1,{}, {})",
@@ -992,17 +1035,23 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 p.delay();
                 continue;
             };
+            let selection_ms = selecting.elapsed().as_secs_f64() * 1000.;
             if raw.is_empty() {
                 continue;
             }
             due_work = true;
             let start = Instant::now();
-            let Some(projections) = project_batch(&raw, t.projection_timeout_ms) else {
+            let budget = Duration::from_millis(if competing { 16 } else { 500 });
+            let Some(projections) = project_batch(&raw, t.projection_timeout_ms, budget) else {
                 warn_target(&t.name, "projection_spi_abort");
                 p.delay();
                 continue;
             };
             let projection_ms = start.elapsed().as_secs_f64() * 1000.;
+            if competing && start.elapsed() > budget {
+                p.next_projection =
+                    Some(Instant::now() + start.elapsed().min(Duration::from_millis(250)));
+            }
             let mut units = vec![];
             let mut work = vec![];
             let mut keys = HashSet::new();
@@ -1097,6 +1146,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                             keys,
                             identities,
                             projection_ms,
+                            selection_ms,
                         },
                     );
                     p.jobs.insert(id, handle);
@@ -1107,11 +1157,21 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 }
             }
         }
-        if cleaned.elapsed() >= Duration::from_secs(1) {
+        if partitioned.elapsed() >= Duration::from_secs(1) {
             let _ = tx(|| Spi::run("SELECT redis_async._maintain_partitions()").unwrap());
-            if tx(|| Spi::run("SELECT redis_async._clean()").unwrap()).is_none() {
+            partitioned = Instant::now();
+        }
+        if cleaned.elapsed() >= clean_interval {
+            let deleted =
+                tx(|| Spi::get_one::<i32>("SELECT redis_async._clean()").unwrap()).flatten();
+            if deleted.is_none() {
                 warn_limited("cleanup transaction failed; bounded retry follows");
             }
+            clean_interval = if deleted.unwrap_or(0) >= super::CLEAN_BATCH.get() / 2 {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_secs(1)
+            };
             cleaned = Instant::now();
         }
         if metered.elapsed() >= Duration::from_secs(1) {
@@ -1119,6 +1179,9 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 if let Some(p) = peers.get(&t.name).and_then(|p| p.pool.as_ref()) {
                     let mut j = base(t, p.epoch);
                     j["metrics"] = p.stats();
+                    j["metrics"]["last_ack_commit_ms"] = json!(peers[&t.name].ack_commit_ms);
+                    j["metrics"]["last_reply_to_commit_ms"] =
+                        json!(peers[&t.name].reply_to_commit_ms);
                     j["metrics"]["total_spi_aborts"] =
                         json!(hot.spi_aborts.load(Ordering::Acquire));
                     let _ = write("SELECT redis_async._metrics($1)", &j);
@@ -1179,6 +1242,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
         }
         let mut wait_ms = if due_work { 50 } else { 250 };
+        wait_ms = wait_ms.min(clean_interval.saturating_sub(cleaned.elapsed()).as_millis() as i64);
         if let Some(at) = deferred_until {
             wait_ms = wait_ms.min(
                 at.saturating_duration_since(Instant::now())
