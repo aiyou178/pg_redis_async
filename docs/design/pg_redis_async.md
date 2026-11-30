@@ -1,6 +1,6 @@
 # pg_redis_async 设计契约
 
-`pg_redis_async` 处于 **early beta，不适合生产使用**。本文定义 **0.0.2** 的通用插件契约，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md) 和 [English README](../../README.md)。[设计评审](../design-review-spec.md) 说明 `F-01`–`F-45` 的修订依据。[验收要求](../acceptance.md) 定义正确性用例和各工作负载下的性能预算。
+`pg_redis_async` 处于 **early beta，不适合生产使用**。本文以 **0.0.2**（SQL schema ABI **2**）为基线。已发布接口示例见[中文 README](../../README.zh-CN.md) 和 [English README](../../README.md)。[第 5.2 节](#database-destinations)是尚未发布的数据库级目标管理提案。[设计评审](../design-review-spec.md) 说明 `F-01`–`F-45` 的修订依据。[验收要求](../acceptance.md) 定义正确性用例和各工作负载下的性能预算。
 
 ## 1. 责任边界与拓扑
 
@@ -70,7 +70,11 @@ outbox 的 `ready`、`oldest_pending`、`identity_order` 和 `receipt_turn` 索�
 
 ## 5. 目标、连接、凭据与缓存模式
 
-`configure_target` 显式名称/host/port/DB/TLS/server name/CA/auth 引用。同名同配置幂等；改 endpoint 使用新名、消费者回填并显式处理旧票。host 及默认 TLS server name 小写；不猜 endpoint/DNS 别名是否相同 keyspace。每库最多 16 个活动目标；池 max 32。
+### 5.1 已发布的多目标配置
+
+每个业务库在自己的 `redis_async.target` 中登记最多 **16 个未退休目标**，已停用的目标也占名额。`redis_async.configure_target(...)` 保存名字、host、port、Redis DB、TLS 身份及凭据引用。`set_target_pool` 和 `set_target_options` 修改同一目标的配置。各目标有自己的连接池、generation、重试和确认状态。`pg_redis_async.databases` 只决定 launcher 可以为哪些 PostgreSQL 数据库启动 sender。目标名字只在当前业务库解析。
+
+同名同配置幂等。改 endpoint 使用新名，消费者回填并显式处理旧票。host 及默认 TLS server name 小写，不猜测 DNS 别名是否指向同一 keyspace。`credentials_ref` 和 `ca_ref` 在 `pg_redis_async.credentials_file` 指定的文件内解析。0.0.2 没有 `add_destination` 或独立的 Redis 用户名、密码 GUC。
 
 凭据绝对路径，跟随 secret symlink 后 fstat：PG OS UID、普通文件、0400/0600、≤1 MiB。密码及原始 secret 字节在析构时覆写；不记录秘密。支持 username/password、单参数 AUTH、mTLS certificate/key、定制/公开根 CA；明文显式配置，不降级。材料摘要/TLS config 按目标缓存，只有 `_secret` 提交后才更新内存 cache；只轮换受影响目标。
 
@@ -81,6 +85,50 @@ outbox 的 `ready`、`oldest_pending`、`identity_order` 和 `receipt_turn` 索�
 `eviction_check` 为 strict / best_effort / disabled；strict 默认要求 CONFIG 成功，持久 fence 接受 noeviction/volatile-*。best_effort 仅将 CONFIG ACL/命令不可用降为可观察警告，已知危险策略仍拒绝。disabled 不证明 fence 安全。
 
 auto_bootstrap_cache 显式弱保证：缺 fence 可 NX 初始化时间戳/UUID/epoch token，另以保留前缀下的 `<fence>:cold` 记录 bootstrap 见证；重连回复携带见证，PG 持久记住最后观察值，安装回复丢失后重试仍能发现同一次冷启动。曾有 writer/已应用工作的目标观察到新见证时置 resync_required；fail_open_resync 也置重建请求。普通重连、轮换和重新启用不置位，acknowledge_resync 清告警但保留见证。当前池 cold 计数与持久 cold 总数分开。切换 fence_mode 要先暂停并确认封印：strict -> cache 可直接替换已封印的 20 位旧 token；cache -> strict 需隔离旧 writer 后显式持久 reseed，否则返回 fence_mode_mismatch。允许临时/allkeys Redis，但完整 keyspace 丢失时不能提供持久模式相同的迟到写保证；消费者完整重建后确认。
+
+<a name="database-destinations"></a>
+
+### 5.2 提案：在业务库内注册 Redis 目标
+
+管理员连接业务库后，用 `redis_async.add_destination(name text, config jsonb) RETURNS void` 一次登记一个 Redis 目标。`destination` 与现有 SQL 中的 `target` 是同一身份。端点、池、投递选项和凭据都归本库的 `redis_async` schema 管理。使用该接口无需配置 Redis GUC、凭据文件或执行 SIGHUP。两个业务库可各自使用 `east` 这个名字。若两库写入同一个 Redis keyspace，消费者仍须隔离业务键前缀。
+
+| `config` 字段 | 契约 |
+| --- | --- |
+| `host`、`port`、`db` | `host` 必填。`port` 默认 6379，`db` 是 Redis 逻辑库号，默认 0。名称、地址和范围沿用 `configure_target` 的校验。 |
+| `tls_mode`、`tls_server_name` | 默认 `verify_full`，按 `host` 验证服务端身份。明文连接须显式选 `disabled`。 |
+| `min_pool_size`、`max_pool_size`、`options` | 池默认 1/1，沿用 `set_target_pool` 的范围 `0 ≤ min ≤ max ≤ 32` 且 `max ≥ 1`。`options` 仅接受 `set_target_options` 已定义的字段，按最终池大小校验并发上限。 |
+| `security` | 必填对象。`auth: "acl"` 要求非空 `username` 和 `password`，发送双参数 AUTH。`auth: "password"` 要求非空密码并省略用户名，发送单参数 AUTH。`auth: "none"` 显式跳过 AUTH。仅在 `verify_full` 下可提供 PEM 格式的 `ca_certificate` 或成对的 `client_certificate`、`client_key`，两者可同时提供。未指定自定义 CA 时使用现有受信根。 |
+
+字段类型错误、未知字段、与模式冲突的字段或不完整的安全材料在写入前拒绝。`credentials_ref` 和 `ca_ref` 仅属于文件接口。注册不访问 Redis。目标行、私有凭据、运行槽与配额在同一个事务内创建，均服从 savepoint 和顶层回滚。新目标以停用状态创建。同名且规范化后的完整配置相同，重复注册成功并保留原启停状态和代次。同名异配置、复用已退休名称，或另一个未退休名称已占用相同 `(host,port,db)` 时，返回冲突。注册不能替换端点或轮换凭据。
+
+下面两条参数化语句在同一业务库执行。客户端分别给各自的 `$1` 绑定该目标的密码。
+
+```sql
+SELECT redis_async.add_destination('east', jsonb_build_object(
+  'host', 'redis-a.example.net', 'db', 2,
+  'security', jsonb_build_object('auth', 'acl', 'username', 'east_writer', 'password', $1::text)));
+
+SELECT redis_async.add_destination('west', jsonb_build_object(
+  'host', 'redis-b.example.net', 'db', 5,
+  'security', jsonb_build_object('auth', 'acl', 'username', 'west_writer', 'password', $1::text)));
+```
+
+注册投影 `product` 并授权两个目标后，管理员按第 5.1 节准备 fence，调用现有的 `set_enabled` 启用各目标，再用 `set_database_delivery(true)` 启用本库投递。业务事务按名字选择目标。下面两次调用可与业务 DML 一起提交。只有 `west` 产生精确回执。
+
+```sql
+SELECT redis_async.mark_dirty('east', 'product', '42');
+SELECT redis_async.enqueue('west', 'product', '42');
+```
+
+**轮换与兼容。** 拟议的 `redis_async.set_destination_security(name text, security jsonb) RETURNS redis_async.control_token` 接受上表中完整的 `security` 对象。管理员可轮换材料，也可用它将指定的文件目标显式切换到库内凭据，保留队列、票和投影策略。未迁移的文件目标继续使用原引用及 `rotate_target_security`。旧接口不得改写已切换目标的凭据来源。修改 host、port、Redis DB、TLS 校验模式或服务名仍须注册新名字并按目标回填。
+
+相同来源和相同材料的重复设置保留原池。实际变更与该目标的 generation 一起提交，回滚保留原认证及连接。返回的控制 token 标识这次配置的目标和代次。提交后 sender 丢弃旧池，旧代次回复不能取得 ACK。此时仍可能有旧请求在途，直到新连接按配置完成认证、SELECT 并安装新 epoch 的 fence，Redis 才会拒绝旧 token 的迟到写。运维方可用新代次一次实际写入的精确回执确认切换，再撤销旧凭据。认证失败只让该目标退避，未确认工作保留，其他目标继续。修正后即使无新业务写入也会重试。缺少材料或 AUTH 失败均不得改走文件、匿名连接或另一目标。
+
+**存储、权限与恢复。** `redis_async.target` 保留可导出的非敏感元数据，包括凭据来源。库内凭据写入以目标为外键的扩展私有表。注册和轮换默认仅扩展所有者可调用，可向受信配置角色授予 EXECUTE。接口只写入材料，不返回密码或私钥。原生 sender 在投影之外，按本库、目标和当前代次取材。消费者投影与 sender 使用同一 SQL 角色，因此不能授予该角色私表 SELECT 或可从 SQL 调用的通用取密函数。`_settings()`、`stats()` 和错误详情只列出允许暴露的字段，不序列化整份输入或私表行。客户端需绑定参数，并在配置连接、代理及审计日志中关闭参数值记录，包括错误日志。
+
+私表是扩展成员，不登记为 `pg_extension_config_dump` 配置表。普通 `pg_dump` 带走端点和凭据来源，逻辑恢复后新库保持暂停、目标停用。管理员须为库内目标重新提交安全配置，准备新安装的 fence 后显式启用，缺失材料时不得发送。目标安全退休时在同一事务删除私有材料，保留名称和已有回执的归属。物理备份、WAL 和副本仍可能保留历史材料，能读取这些数据的管理角色属于凭据信任边界。
+
+**待决定**的是库内凭据是否要求使用外部托管密钥加密，以及采用该方案时密钥如何恢复与轮换。对应的判据见[数据库级目标验收用例](../acceptance.md#destination-cases)。
 
 ## 6. 原生 worker 与调度
 
