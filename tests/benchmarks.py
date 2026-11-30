@@ -162,12 +162,17 @@ def benchmark(
     payload_fingerprint=None,
     extension_first=False,
     offered_rate=None,
+    retention_profile=False,
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
     requested_seconds = seconds
-    if case == "B03" and retention_hours == 24:
-        seconds = min(seconds, 60)
+    if case == "B03":
+        from benchmark_retention import WINDOW, simulate_expiry
+
+        seconds = min(seconds, int(WINDOW.total_seconds()))
+    elif retention_profile:
+        raise ValueError("the retention profile is available only for B03")
     if writers is None:
         writers = {"B04": 100, "B06": 64}.get(case, 32)
     if not 1 <= writers <= (32 if case == "B01" else 100):
@@ -287,6 +292,7 @@ def benchmark(
         admission_only=False,
         debt=0,
         observe_debt=None,
+        release_debt=None,
     ):
         nonlocal phase_number
         phase_id = phase_number
@@ -312,7 +318,6 @@ def benchmark(
         error_samples = []
         time_series = []
         next_sample = time.monotonic()
-        next_relations = time.monotonic()
         writer_locks = []
         next_lock_sample = time.monotonic()
         debt_progress = []
@@ -333,13 +338,7 @@ def benchmark(
                 initial_cpu[pid] = int(fields[11]) + int(fields[12])
             except (OSError, ValueError, IndexError):
                 pass
-        duration = (
-            min(seconds, 15)
-            if admission_only
-            else min(seconds, 60)
-            if (not extended and case == "B03") or debt
-            else seconds
-        )
+        duration = min(seconds, 15) if admission_only else seconds
         deadline = float("inf")
         start_load = 0
 
@@ -651,9 +650,12 @@ def benchmark(
                 begin.set()
                 if debt:
                     release_started = time.time()
-                    measure.execute(
-                        "SELECT redis_async.set_retention(%s,'7 days')", (retain,)
-                    )
+                    if release_debt:
+                        release_debt()
+                    else:
+                        measure.execute(
+                            "SELECT redis_async.set_retention(%s,'7 days')", (retain,)
+                        )
                     released_by = time.time()
                 while time.monotonic() < deadline:
                     if case == "B04" and time.monotonic() >= next_lock_sample:
@@ -732,16 +734,6 @@ def benchmark(
                                 ).fetchone()[0],
                             }
                         )
-                        if case == "B03" and time.monotonic() >= next_relations:
-                            time_series[-1]["relations"] = relations()
-                            next_relations = time.monotonic() + 30
-                            if duration >= 3600:
-                                with Path(str(output) + ".progress.jsonl").open(
-                                    "a"
-                                ) as stream:
-                                    stream.write(
-                                        json.dumps(time_series[-1], default=str) + "\n"
-                                    )
                         next_sample = time.monotonic() + max(1, duration / 4096)
                     # Sample private-cluster PG PIDs. Missing /proc is explicit
                     # (e.g. macOS); this is not an exact process-accounting tool.
@@ -949,14 +941,27 @@ def benchmark(
         healthy_reference = None
         if case == "B05" and not extension_first:
             healthy_reference = phase("queue", True, fault=False)
-        result = phase("queue", True, polling=(case == "B06" and wait_mode == "poll"))
+        simulation = None
+        if case == "B03":
+            result, simulation = simulate_expiry(
+                c,
+                connect,
+                enqueue,
+                lambda debt, census, release: phase(
+                    "queue", True, debt=debt, observe_debt=census, release_debt=release
+                ),
+            )
+        else:
+            result = phase(
+                "queue", True, polling=(case == "B06" and wait_mode == "poll")
+            )
         if case == "B05" and extension_first:
             healthy_reference = phase("queue", True, fault=False)
         if extension_first:
             baseline_result = run_baseline()
         admission = phase("queue", True, admission_only=True) if case == "B01" else None
         retention = None
-        if case == "B03":
+        if retention_profile:
             from benchmark_retention import cleanup_experiment
 
             retention = cleanup_experiment(
@@ -991,12 +996,6 @@ def benchmark(
                 paired[metric] = quantiles(delta)
                 for name, samples in cohorts.items():
                     by_connection_use[name][metric] = quantiles(samples)
-        window_covered = (
-            case == "B03"
-            and retention_hours == 1
-            and seconds >= 3600
-            and result["window_elapsed_seconds"] >= 3600
-        )
         output_data = {
             "case": case,
             "source_commit": source_commit,
@@ -1042,12 +1041,9 @@ def benchmark(
             if case == "B05"
             else None,
             "retention_hours": retention_hours,
-            "retention_measurement": (
-                "natural_window_and_seeded_debt" if window_covered else "seeded_debt"
-            )
-            if case == "B03"
-            else None,
-            "retention_window_covered": window_covered,
+            "retention_measurement": "five_second_simulation" if simulation else None,
+            "retention_simulation": simulation,
+            "retention_window_covered": False,
             "baseline": baseline_result,
             "baseline_topology": "independent postmaster with empty shared_preload_libraries"
             if baseline

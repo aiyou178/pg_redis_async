@@ -869,7 +869,12 @@ if __name__ == "__main__":
     ap.add_argument(
         "--benchmark-case", choices=["B01", "B02", "B03", "B04", "B05", "B06"]
     )
-    ap.add_argument("--benchmark-seconds", type=int, default=60)
+    ap.add_argument(
+        "--benchmark-seconds",
+        type=int,
+        default=60,
+        help="Seconds of load per phase. B03 caps every load phase at five seconds.",
+    )
     ap.add_argument("--benchmark-output", default="benchmark.json")
     ap.add_argument("--benchmark-rtt-ms", type=float, default=0.5)
     ap.add_argument("--benchmark-writers", type=int)
@@ -883,8 +888,12 @@ if __name__ == "__main__":
         type=int,
         choices=[1, 24],
         default=1,
-        help="B03 applied retention in hours. The 24-hour case seeds overdue receipts "
-        "and limits each load phase to 60 seconds.",
+        help="B03 reference policy (hours). Both policies use a five-second expiry simulation.",
+    )
+    ap.add_argument(
+        "--benchmark-retention-profile",
+        action="store_true",
+        help="Also profile indexed cleanup on a million seeded receipts under the B03 reference policy.",
     )
     ap.add_argument(
         "--benchmark-isolation",
@@ -918,6 +927,7 @@ if __name__ == "__main__":
             "writers": args.benchmark_writers,
             "offered_rate": args.benchmark_offered_rate,
             "retention_hours": args.benchmark_retention_hours,
+            "retention_profile": args.benchmark_retention_profile,
             "isolation": args.benchmark_isolation,
             "baseline": not args.benchmark_no_baseline,
             "hold_ms": args.benchmark_hold_ms,

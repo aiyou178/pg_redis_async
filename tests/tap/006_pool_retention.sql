@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(38);
+SELECT plan(42);
 SELECT redis_async.configure_target('pool_test','pool.invalid') \gset
 SELECT is((SELECT min_pool_size FROM redis_async.target WHERE name='pool_test'),1,'minimum idle pool defaults to one');
 SELECT is((SELECT max_pool_size FROM redis_async.target WHERE name='pool_test'),1,'maximum physical pool defaults to one');
@@ -66,24 +66,38 @@ SELECT demo.backdate_receipts(interval '2 hours',array_agg(seq)) FROM redis_asyn
 SELECT is(redis_async._clean(),105,'adaptive cleanup removes a small expired backlog');
 SELECT is((SELECT count(*) FROM redis_async.receipt_terminal WHERE target='a' AND state='applied'),0::bigint,'adaptive cleanup drains eligible rows');
 
-SELECT redis_async.set_retention('24 hours','7 days') \gset
 SELECT (redis_async.enqueue('a','item','cutoff_older')).seq AS older \gset
 SELECT (redis_async.enqueue('a','item','cutoff_equal')).seq AS equal_seq \gset
 SELECT (redis_async.enqueue('a','item','cutoff_newer')).seq AS newer \gset
 SELECT redis_async._finish('a',ARRAY[:older,:equal_seq,:newer]::bigint[],'applied',NULL) \gset
--- All four calls share the same statement_timestamp(), including at UTC midnight.
-CREATE FUNCTION pg_temp.clean_at_cutoff(older bigint, equal_seq bigint, newer bigint)
-RETURNS integer LANGUAGE plpgsql AS $$
+-- Each policy uses one statement clock and the same three exact receipts.
+CREATE FUNCTION pg_temp.clean_at_cutoff(age interval, older bigint, equal_seq bigint, newer bigint)
+RETURNS TABLE(removed integer, older_status text, equal_status text, newer_status text) LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM demo.backdate_receipts(interval '24 hours' + interval '1 microsecond',ARRAY[older]);
-  PERFORM demo.backdate_receipts(interval '24 hours',ARRAY[equal_seq]);
-  PERFORM demo.backdate_receipts(interval '24 hours' - interval '1 microsecond',ARRAY[newer]);
-  RETURN redis_async._clean();
+  PERFORM redis_async.set_retention(age,'7 days');
+  PERFORM demo.backdate_receipts(age + interval '1 microsecond',ARRAY[older]);
+  PERFORM demo.backdate_receipts(age,ARRAY[equal_seq]);
+  PERFORM demo.backdate_receipts(age - interval '1 microsecond',ARRAY[newer]);
+  removed := redis_async._clean();
+  SELECT max(status) FILTER (WHERE seq=older), max(status) FILTER (WHERE seq=equal_seq),
+         max(status) FILTER (WHERE seq=newer) INTO older_status,equal_status,newer_status
+  FROM redis_async.receipt_status(ARRAY[('a',older)::redis_async.receipt,
+                                        ('a',equal_seq)::redis_async.receipt,
+                                        ('a',newer)::redis_async.receipt]);
+  RETURN NEXT;
 END
 $$;
-SELECT is(pg_temp.clean_at_cutoff(:older,:equal_seq,:newer),2,'24-hour cleanup removes the two eligible receipts');
-SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:older)::redis_async.receipt])),'unknown','one microsecond before the cutoff expires');
-SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:equal_seq)::redis_async.receipt])),'unknown','the cutoff itself is inclusive');
-SELECT is((SELECT status FROM redis_async.receipt_status(ARRAY[('a',:newer)::redis_async.receipt])),'applied','one microsecond after the cutoff survives that pass');
+SAVEPOINT cutoff_fixture;
+SELECT * FROM pg_temp.clean_at_cutoff('1 hour',:older,:equal_seq,:newer) \gset hour_
+ROLLBACK TO cutoff_fixture;
+SELECT * FROM pg_temp.clean_at_cutoff('24 hours',:older,:equal_seq,:newer) \gset day_
+SELECT is(:hour_removed,2,'1-hour cleanup removes exactly two proofs');
+SELECT is(:'hour_older_status'::text,'unknown','1-hour cutoff minus one microsecond expires');
+SELECT is(:'hour_equal_status'::text,'unknown','1-hour cutoff is inclusive');
+SELECT is(:'hour_newer_status'::text,'applied','1-hour cutoff plus one microsecond survives');
+SELECT is(:day_removed,2,'24-hour cleanup removes exactly two proofs');
+SELECT is(:'day_older_status'::text,'unknown','24-hour cutoff minus one microsecond expires');
+SELECT is(:'day_equal_status'::text,'unknown','24-hour cutoff is inclusive');
+SELECT is(:'day_newer_status'::text,'applied','24-hour cutoff plus one microsecond survives');
 SELECT * FROM finish();
 ROLLBACK;

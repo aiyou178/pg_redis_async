@@ -1,9 +1,134 @@
-"""Measure indexed expiry and known debt separately from filling a real window."""
+"""Exercise real sender expiry with a five-second window and pre-aged receipts."""
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import time
 from datetime import timedelta
 
 from psycopg import sql
+
+
+WINDOW = timedelta(seconds=5)
+
+
+def seed_receipts(db, count, state, at):
+    with db.transaction():
+        db.execute("SELECT redis_async._ensure_terminal_partition(%s)", (at,))
+        assert db.execute(
+            "SELECT redis_async._reserve_pair('a',0,0,%s)", (count,)
+        ).fetchone()[0] == [0, 0]
+        db.execute(
+            """INSERT INTO redis_async.receipt_terminal(target,seq,owner_role,state,terminal_at,reason)
+            SELECT 'a',nextval(pg_get_serial_sequence('redis_async.outbox_active','seq')),
+            current_user::regrole::oid,%s,%s,'benchmark_debt' FROM generate_series(1,%s)""",
+            (state, at, count),
+        )
+
+
+def watch_expiry(connect, enqueue):
+    # Two real ACKs on B keep probe writes out of the A throughput measurement.
+    # All ages use PostgreSQL time. The client clock only bounds a stalled run.
+    with connect() as db:
+        assert db.execute(
+            "SELECT applied FROM redis_async.retention_policy"
+        ).fetchone() == (WINDOW,)
+        tickets = [enqueue(db, "b", "one")]
+        applied_at = {}
+        last_visible = None
+        deadline = time.monotonic() + WINDOW.total_seconds() + 5
+        while time.monotonic() < deadline:
+            rows = db.execute(
+                """SELECT s.seq,s.status,t.terminal_at,statement_timestamp()
+                   FROM redis_async.receipt_status(ARRAY(
+                       SELECT ('b',n)::redis_async.receipt FROM unnest(%s::bigint[]) n)) s
+                   LEFT JOIN redis_async.receipt_terminal t USING(target,seq)""",
+                (tickets,),
+            ).fetchall()
+            states = {seq: state for seq, state, _, _ in rows}
+            assert states.keys() == set(tickets), states
+            for seq, state, at, _ in rows:
+                if state == "applied" and at is not None:
+                    applied_at.setdefault(seq, at)
+            observed = rows[0][3]
+            older = tickets[0]
+            if states[older] == "unknown":
+                assert older in applied_at and len(tickets) == 2, states
+                newer = tickets[1]
+                assert states[newer] == "applied" and newer in applied_at, states
+                assert (
+                    applied_at[older] + WINDOW <= observed < applied_at[newer] + WINDOW
+                )
+                return {
+                    "target": "b",
+                    "older": older,
+                    "newer": newer,
+                    "terminal_at": applied_at,
+                    "last_seen_applied": last_visible,
+                    "first_seen_unknown": observed,
+                    "older_age_seconds": (observed - applied_at[older]).total_seconds(),
+                    "newer_age_seconds": (observed - applied_at[newer]).total_seconds(),
+                    "final_status": states,
+                }
+            assert states[older] in ("pending", "applied"), states
+            if states[older] == "applied":
+                last_visible = observed
+            if (
+                len(tickets) == 1
+                and older in applied_at
+                and observed >= applied_at[older] + WINDOW / 2
+            ):
+                tickets.append(enqueue(db, "b", "one"))
+            time.sleep(0.05)
+        raise AssertionError(
+            f"sender did not expire the older receipt in time: {tickets}, {states}"
+        )
+
+
+def simulate_expiry(db, connect, enqueue, load):
+    # While the reference policy is active, a minute-old cohort is protected.
+    # Shortening only applied retention during load releases the entire cohort.
+    applied, retired, at = db.execute(
+        """SELECT applied,retired,statement_timestamp()-interval '1 minute'
+           FROM redis_async.retention_policy"""
+    ).fetchone()
+    seeded = 10_000
+    seed_receipts(db, seeded, "applied", at)
+    remaining = {}
+
+    def census(label):
+        observed, count = db.execute(
+            """SELECT statement_timestamp(),count(*) FROM redis_async.receipt_terminal
+               WHERE target='a' AND terminal_at=%s AND reason='benchmark_debt'""",
+            (at,),
+        ).fetchone()
+        remaining[label] = {"at": observed, "remaining": count}
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            probe = None
+
+            def release():
+                nonlocal probe
+                db.execute("SELECT redis_async.set_retention(%s,%s)", (WINDOW, retired))
+                probe = executor.submit(watch_expiry, connect, enqueue)
+
+            result = load(seeded, census, release)
+            census("after_drain")
+            witness = probe.result()
+        assert remaining["before_release"]["remaining"] == seeded, remaining
+        before = remaining["before_release"]
+        at_deadline = remaining["after_deadline"]
+        return result, {
+            "simulated_retention_seconds": int(WINDOW.total_seconds()),
+            "reference_policy_hours": applied.total_seconds() / 3600,
+            "known_seeded_due": seeded,
+            "debt_census": remaining,
+            "seeded_rows_removed_per_second": (seeded - at_deadline["remaining"])
+            / (at_deadline["at"] - before["at"]).total_seconds(),
+            "witness": witness,
+        }
+    finally:
+        db.execute("SELECT redis_async.set_retention(%s,%s)", (applied, retired))
 
 
 def trace_cleanup_passes(db, retain, seed, load):
@@ -158,18 +283,7 @@ def cleanup_experiment(db, retain, load):
 
     db.execute("SELECT redis_async.set_retention('365 days','365 days')")
 
-    def seed(count, state, at):
-        with db.transaction():
-            db.execute("SELECT redis_async._ensure_terminal_partition(%s)", (at,))
-            assert db.execute(
-                "SELECT redis_async._reserve_pair('a',0,0,%s)", (count,)
-            ).fetchone()[0] == [0, 0]
-            db.execute(
-                """INSERT INTO redis_async.receipt_terminal(target,seq,owner_role,state,terminal_at,reason)
-                SELECT 'a',nextval(pg_get_serial_sequence('redis_async.outbox_active','seq')),
-                current_user::regrole::oid,%s,%s,'benchmark_debt' FROM generate_series(1,%s)""",
-                (state, at, count),
-            )
+    seed = partial(seed_receipts, db)
 
     cutoff = db.execute(
         """SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date + 1 + time '12:00')
@@ -213,7 +327,7 @@ def cleanup_experiment(db, retain, load):
         ).fetchone()[0]
 
     original = debt(boundary)
-    # All receipts that can mature during the 60 s debt phase already exist.
+    # All receipts that can mature during this short debt phase already exist.
     # Copy their expiry schedule without holding a snapshot on the live queue.
     horizon = boundary + timedelta(minutes=10)
     db.execute(
