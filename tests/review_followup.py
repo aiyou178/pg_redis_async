@@ -122,7 +122,9 @@ def launcher_startup(connect):
         eventually(lambda: launcher() is not None)
         pid, database = launcher()
         assert database is None
-        c.execute("SET statement_timeout='1500ms'")
+        # Bound lock waits separately from the time PostgreSQL spends copying
+        # and syncing a healthy template database on a busy test machine.
+        c.execute("SET lock_timeout='1500ms'; SET statement_timeout='30s'")
         c.execute("CREATE DATABASE review_launcher_template")
         c.execute("DROP DATABASE review_launcher_template")
         c.execute("ALTER SYSTEM SET pg_redis_async.databases='review_missing_database'")

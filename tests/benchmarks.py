@@ -241,6 +241,21 @@ def benchmark(
                 (hot,),
             )
 
+    def read_hot_values(keys):
+        # redis-cli --raw renders nil as a blank line. Preserve its index even
+        # when only the last few keys have been published during recovery.
+        values = json.loads(
+            redis(
+                1,
+                "EVAL",
+                "return cjson.encode(redis.call('MGET',unpack(KEYS)))",
+                str(len(keys)),
+                *(f"demo:{key}" for key in keys),
+            )
+        )
+        assert isinstance(values, list) and len(values) == len(keys)
+        return values
+
     phase_number = 0
 
     def phase(
@@ -598,9 +613,7 @@ def benchmark(
                         relay.first_success = None
                         relay.online = True
                     if extended and link_up and time.monotonic() >= next_hot_sample:
-                        values = redis(
-                            1, "MGET", *(f"demo:{key}" for key in hot)
-                        ).splitlines()
+                        values = read_hot_values(hot)
                         for key, value in zip(hot, values):
                             if value and last_values.get(key) != value:
                                 hot_progress[key] += 1
@@ -727,17 +740,15 @@ def benchmark(
             expected = measure.execute(
                 "SELECT k,v FROM demo.item WHERE k=ANY(%s) ORDER BY k", (hot,)
             ).fetchall()
-            actual = redis(
-                1, "MGET", *(f"demo:{key}" for key, _ in expected)
-            ).splitlines()
+            actual = read_hot_values([key for key, _ in expected])
             convergence = {
                 "keys": len(expected),
                 "mismatches": [
                     key
                     for index, (key, value) in enumerate(expected)
-                    if index >= len(actual) or actual[index] != value
+                    if actual[index] != value
                 ],
-                "returned_values": len(actual),
+                "returned_values": sum(isinstance(value, str) for value in actual),
                 "distinct_values_seen_per_key_during_recovery": hot_progress,
                 "link_up_seconds": link_up - start_load if link_up else None,
                 "first_observed_application_after_link_seconds": first_progress
