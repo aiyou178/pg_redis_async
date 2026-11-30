@@ -375,10 +375,13 @@ wire budget; 128 plan operations/512 expanded commands/512 arguments per command
 256 KiB projection;
 1,024-byte logical key; up to 1,024 input keys/wait receipts. Target options expose
 `batch_rows`, `batch_keys`, `connect_timeout_ms` (2,000), `command_timeout_ms`
-(2,000), `projection_timeout_ms` (100), `max_event_attempts` (10). A projection
-batch also has a 500 ms soft dispatch budget, checked before starting each
-identity; an already running identity remains bounded by its configured timeout.
-Remaining identities are deferred without incrementing event attempts.
+(2,000), `projection_timeout_ms` (100), `max_event_attempts` (10). The sender
+checks the batch budget before starting each identity. The budget is 500 ms with
+one eligible target and 16 ms when at least two targets are enabled and outside
+network backoff. A running projection has its own timeout. Deferred identities
+keep their attempt counts. Between target turns the sender processes ready Redis
+replies. If a competing target exceeds its budget, its next projection waits for
+the time the batch took, up to 250 ms.
 Deterministic event errors retry to dead; infrastructure/ACL/unknown proxy errors
 back off the target without poisoning healthy work.
 
@@ -442,8 +445,11 @@ remain. Consumers must monitor/rebuild; do not interpret omitted work as applied
 Applied and retired retention default to 24 hours / 7 days; durations must be
 positive, finite and contain no calendar years/months. Shortening affects existing
 terminal rows; increasing cannot restore deleted proofs. Terminal receipts use
-UTC-day partitions. Cleanup grows from 1,000 to 10,000 rows/sweep within a soft
-50 ms budget. Today/tomorrow partitions are prepared with standalone creation
+UTC-day partitions. Cleanup starts at 1,000 rows and may grow to 10,000 per
+batch within a soft 50 ms budget. Each state gets half the batch, ordered by
+expiry. After deleting at least half the initial batch size, the sender schedules
+its next cleanup after 25 ms. The usual interval is one second. Today/tomorrow
+partitions are prepared with standalone creation
 and ATTACH. Whole expired partitions use per-day counts and a separate NOWAIT
 maintenance transaction; active receipt readers/writers defer that DDL while
 bounded row cleanup continues. ACK captures one timestamp for partition routing

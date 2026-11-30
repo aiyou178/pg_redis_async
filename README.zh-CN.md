@@ -229,7 +229,9 @@ expiry 为 `{"kind":"none"}`、`{"kind":"relative","ms":...}` 或 `{"kind":"abso
 
 脚本只允许受限模板，不运行任意 Lua：SET、DEL、UNLINK、PERSIST、PEXPIREAT、PEXPIRE、HSET、HDEL，KEYS/ARGV 下标 1–99，最多 64 行。用 `register_script` 注册，在投影中放行 name@version。编译结果使用扁平 RESP 参数和去重 KEYS。pipeline 减少 RTT，各身份仍是独立的 Lua 原子组；**原子执行不等于出错回滚**，部分写入必须能由幂等重试修复。
 
-默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、每命令 512 参数、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。投影批另有 500 ms 软调度预算，每个身份开始前检查；已开始的身份仍以配置的单次 timeout 为界，余下身份延后且不增加事件尝试次数。确定事件错误达到次数后 dead；基础设施、ACL、未知代理错误按目标退避，不把健康工作判为 poison。
+默认每批从 512 行窗口选 32 身份/128 行，合计 1 MiB wire 预算；每计划 128 操作/512 展开命令、每命令 512 参数、256 KiB 投影、1,024 字节 logical key，入队 batch/等待最多 1,024 张票。目标选项可调 batch_rows、batch_keys、connect_timeout_ms（2,000）、command_timeout_ms（2,000）、projection_timeout_ms（100）、max_event_attempts（10）。
+
+sender 在每个身份开始前检查投影批的软预算。单目标就绪时预算为 500 ms，至少两个目标已启用且未处于网络退避时为 16 ms。已经开始的投影受自身超时约束，延后的身份保留原尝试次数。sender 在目标轮次之间处理已返回的 Redis 回复。多目标就绪时，超预算目标等候本批实际投影时长后再投影，等候上限 250 ms。确定性事件错误达到尝试上限后进入 dead，基础设施、ACL 和未知代理错误触发目标退避。
 
 ## 容量、retention 与运维
 
@@ -249,7 +251,9 @@ backpressure 抛 53000。evict_oldest_applied 仅在终态容量不足、活跃�
 
 仅仍然受限的作用域决定结果：**所有受限作用域**均允许 fail_open_resync 才省略新工作；任一受限作用域选择 backpressure 或淘汰后仍不足，语句就抛 53000。fail_open_resync 单独持久记录每目标最多一行的重建请求，观测合并为 resync_required，省略新工作而不回滚业务。此时 enqueue_batch 返回**空数组**，enqueue 返回 NULL，dirty 模式可省略新出现的不同键；已有义务仍保留。消费者必须监控并重建，不可把遗漏理解为 applied。
 
-applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长不能恢复已删除证明。终态按 UTC 日分区，清理从 1,000 行自适应到 10,000 行/轮、软预算 50 ms；日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP，无需扫描整区；读写忙时推迟 DDL，行级有界清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。插入与删除分别记账，删除项复用 PostgreSQL 固定进程槽，汇总净计数用于重建和整区回收；未提交的业务淘汰不锁住同目标 ACK 使用的插入计数行。两份账本随过期分区移除，不参与逻辑配置 dump。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
+applied/retired 默认保留 24 小时/7 天，支持正、有限且不含日历年月的时长。缩短影响现有终态，延长只影响仍保留的证明。终态按 UTC 日分区。清理从每批 1,000 行开始，可增至 10,000 行，共享 50 ms 软预算。两种状态各分一半额度，最早到期的优先。一次清理删除至少半个初始批量时，约 25 ms 后可再次清理，通常间隔为 1 秒。
+
+日计数由语句 transition table 聚合，完整过期分区在独立 NOWAIT 维护事务中利用日计数 DROP。读写忙时推迟 DDL，行级清理继续。今日/次日分区通过独立建表和 ATTACH 预建，ACK 对分区与 INSERT 使用同一个时间戳。插入与删除分别记账，删除项复用 PostgreSQL 固定进程槽，汇总净计数用于重建和整区回收；未提交的业务淘汰不锁住同目标 ACK 使用的插入计数行。两份账本随过期分区移除，不参与逻辑配置 dump。pending/retry/dead 不会因年龄自动删除。`clean_batch_size` / `clean_budget_ms` 支持 reload。逻辑预算不涵盖 WAL、索引、bloat、临时文件和文件系统空间。
 
 - 暂停：set_enabled(target,false) 或 set_database_delivery(false)，提交后 wait_quiescent(token)。旧 writer 不可联系时可能无法完成屏障；已安全暂停的目标在调整池/凭据后仍保持 sealed。没有未隔离 writer 时，离线 stop 可在 SQL 内封印，无需运行 worker。
 - 停启：request_worker_stop / wait_worker_stopped，然后按需移出 allowlist；显式 request_worker_start 才恢复 stopped 投递。超额库调度为实际 dirty/探测工作平滑排空并轮转，不每 5 秒强杀。

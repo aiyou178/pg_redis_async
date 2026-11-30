@@ -1,6 +1,6 @@
 # pg_redis_async 设计契约
 
-`pg_redis_async` 处于 **early beta，不适合生产使用**。本文定义 **0.0.2** 的通用插件契约，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md) 和 [English README](../../README.md)。[设计评审](../design-review-spec.md) 对照源码说明 `F-01`–`F-38` 的实现，以及仍待解决的性能与测量问题（`F-39`–`F-43`）、管理快照和调度公平性问题（`F-44`、`F-45`）。各项的前置条件和预期结果见[验收要求](../acceptance.md)。
+`pg_redis_async` 处于 **early beta，不适合生产使用**。本文定义 **0.0.2** 的通用插件契约，SQL schema ABI 为 **2**。接口示例见[中文 README](../../README.zh-CN.md) 和 [English README](../../README.md)。[设计评审](../design-review-spec.md) 说明 `F-01`–`F-45` 的修订依据。[验收要求](../acceptance.md) 定义正确性用例和各工作负载下的性能预算。
 
 ## 1. 责任边界与拓扑
 
@@ -64,7 +64,7 @@ flowchart LR
 | dead_letter | 脱敏逐票死信；无原始逻辑键 |
 | dead_letter_detail / dirty_dead_letter | 管理员专用详情 |
 
-实际索引：outbox PK；ready `(target,next_attempt_at,seq)`、oldest_pending `(target,created_at)`、identity_order `(target,projector,logical_key,revision)` 均限定 pending/retry；dead_items `(target,seq)` 限 dead。dirty 主键及部分 ready `(target,next_attempt_at)`。terminal 每分区 PK `(target,seq,terminal_at)`，expiry `(state,terminal_at)`、retained `(target,terminal_at)`。日期分区不能提供跨分区唯一约束；可信状态迁移和全局非循环 identity 保证每票只生成一次终态，消费者不得直接写原表或重设序列。
+outbox 的 `ready`、`oldest_pending`、`identity_order` 和 `receipt_turn` 索引覆盖 pending/retry，`dead_items` 覆盖 dead。dirty 的 `dirty_ready` 定位已到重试时间的工作，`dirty_turn` 按目标、轮次时间、投影和逻辑键排序。terminal 每个日分区有主键 `(target,seq,terminal_at)`、到期索引 `(state,terminal_at)` 和保留时间索引 `(target,terminal_at)`。同一张票只生成一次终态依赖受控的状态迁移和全局非循环序列。消费者不得直接写原表或重设序列。
 
 逻辑 dump **仅**包含 target、retention_policy、quota_policy、access_policy、security_policy、script、projector_version、policy、projector；全新安装与 SQL 升级路径的 `extconfig` 必须完全一致，不得包含终态账本、`terminal_partition_counts` 或 `resync_state`。运行身份、控制意图、runtime、outbox、dirty、回执/分区数据均不作为跨库回执恢复。动态分区登记为扩展成员，避免被当成普通消费者表 dump；清理先移出扩展成员再 DROP。恢复默认 inert、新身份，需显式回填/启用。物理备份/PITR 保留 logged 状态，但仍受 PG WAL/复制/同步提交本身的持久性保证，不能让旧备份回执成为新权威。
 
@@ -92,13 +92,15 @@ SPI 和投影只在 PG 主线程。独立 OS 线程驱动 Tokio、TLS、DNS、�
 
 默认每目标取 32 个身份、128 行。候选窗口最多 512 行，逐票和 dirty 各取最多 256 行。受旧 revision 阻挡的工作和在途身份在各自 LIMIT 之前过滤。每目标 `max_inflight_batches` 默认 1，上限为 `max_pool_size`，在途批次之间的逻辑身份和物理键（含版本键）须互斥。目标各有网络池，共用本库的 PG 投影、ACK、WAL 和磁盘资源。ACK 后可立即再派发。短暂 deferred 的目标仍计入 due_work，sender 按活跃上限 50 ms 和最近截止时间等待，空闲上限为 250 ms。
 
-F-39 要求在目标切换时及时提交已返回的 ACK，并按投影实际耗时给其他目标留出执行机会。若单次同步投影仍使健康目标超出 B05 预算，可把投影交给受总 worker 数约束的 PG 后台进程；每库仍由一个 sender 持有派发与 fencing 权限。F-45 要求同一健康目标内也能持续处理不同身份。旧 dirty 投影成功后若 `dirty_gen` 已改变，保留新义务并轮到其他合格键。已到期的 retry 也须能在持续新增 pending 时被选中。公平选择须跨越两个 256 行窗口，继续遵守同键 revision 顺序、重试截止及物理键互斥。
+sender 在每个目标的轮次前以及最后一个轮次后处理已返回的 Redis 回复。至少两个目标已启用且未处于网络退避时，单批投影的软预算为 16 ms。超预算的目标等候本批实际投影时长后再取下一批，等候上限 250 ms。单次正在执行的投影仍受自身超时约束。健康目标的实际延迟由 B05 测量。
+
+两种来源在各自的 256 行上限之前先按轮次时间排序。逐票工作取创建时间与下次尝试时间的较晚者；dirty 工作还考虑上次取得服务的时间。旧 dirty 投影成功但 `dirty_gen` 已推进时，ACK 只更新 `last_served_at`，使其他已就绪的键得到机会。投影版本顺序、重试截止和在途物理键互斥继续适用。
 
 超额库只为 dirty hint 或周期探测轮转，要求现有 sender 排空已派发 batch 后退出，不用 5 秒 SIGTERM 轮转。提交 hint 防丢唤醒，周期 sweep/30 秒探测保证启动、重启、恢复无新写入也会发现积压。暂停/停止的 sealing 与普通公平 drain 分离，不能用“进程退出”冒充封印。
 
 ## 7. 只读投影与计划
 
-注册要求版本函数 STABLE、invoker、非临时消费者 schema、`(text,jsonb)->jsonb`、固定无 `$user`/pg_temp 的 search_path。sender 执行在 READ ONLY READ COMMITTED，pg_catalog 执行路径，消费者自己的固定 path 负责其引用安全。每身份异常子事务隔离，timeout 由 Drop guard 清除；单次默认 100 ms、批共享 500 ms 软调度预算，每身份开始前检查，已执行身份仍以其单次 timeout 为界，可使整批超过软预算；未执行尾部延后，不计 poison。
+注册要求版本函数 STABLE、invoker、非临时消费者 schema、`(text,jsonb)->jsonb`、固定无 `$user`/pg_temp 的 search_path。sender 执行在 READ ONLY READ COMMITTED，pg_catalog 执行路径，消费者自己的固定 path 负责其引用安全。每个身份单独使用异常子事务和投影超时，默认 100 ms。单目标就绪时批软预算为 500 ms，多目标就绪时为 16 ms。sender 在开始每个身份前检查批预算，已开始的身份可以用完自身超时，延后的身份保留原尝试次数。
 
 context 有 target/version/当次 projection_time，非提交序号或秘密。guard 默认 none；canonical 模式显式散列函数体、语言、签名/返回值和 proconfig，不用 pg_get_functiondef 排版/OID。canonical 仍需验证实际逻辑恢复和 major 迁移的语义兼容性；不宣称任意重写函数仍同摘要。
 
@@ -118,7 +120,7 @@ SQL 更新均检查提交结果。ACK/net/secret/poison 事务失败时不改变
 
 控制 token 精确安装 UUID/DB OID/target/generation/action；旧 token 被新控制 supersede。暂停不再取新 batch，只有有效网络 barrier 隔离旧获准 writer 后才 sealed；已安全 paused 且 writer_epoch=sealed_epoch 的配置变化沿用 sealed。无 worker advisory lock、无尚未封印的 granted writer 时可 SQL 离线 seal。stop 已提交跨重启持久，start 显式恢复。sender 在读取设置前采样独立 start generation，退出置 stopped 时在 REG 锁内复核；并发提交的新 start 不能被旧 stop 快照覆盖。
 
-`retire_receipts`、`retire_dirty` 要求目标已暂停并封印，理由为短审计码。`retire_target` 只有在阻止并发准入且读到此前已提交的逐票和 dirty 工作时，才可判空并释放 slot。固定快照可能早于刚提交的工作。F-44 要求在变更前拒绝此类管理事务，或用等价的并发控制使过期决定安全失败。业务事务仍可在配额初始化后使用固定快照。已退休名称不复用，已有票继续归属原目标。新目标回填和读侧切换由消费者负责。
+`retire_receipts`、`retire_dirty` 要求目标已暂停并封印，理由为短审计码。`retire_target` 要求 READ COMMITTED，在检查队列之前锁定控制行和目标行。两种准入都要取得目标的 `FOR KEY SHARE` 锁，退休操作等到在途写事务结束后，才用新快照核对两张工作表并决定是否释放 slot。REPEATABLE READ 和 SERIALIZABLE 在变更前收到 `25001`。业务事务可在配额初始化后使用固定快照。已退休名称保留给原目标，新目标回填和读侧切换由消费者负责。
 
 ## 9. 原子配额、retention 与清理
 
@@ -130,9 +132,9 @@ SQL 更新均检查提交结果。ACK/net/secret/poison 事务失败时不改变
 
 显式 overflow：backpressure（53000，默认）、evict_oldest_applied（仅当终态不足、双方活跃行/字节可满足且**全部失败作用域**均允许淘汰时，过最短保留 floor 的成功证明可提前 unknown；优先当前目标，仅在目标容量已满足而库级终态仍不足且库级开启淘汰时跨目标回退；合计 64–1,000 行、FOR UPDATE SKIP LOCKED、每行遵守所属目标及库级 floor；淘汰只更新删除账本，不锁 ACK 插入计数行；试探性淘汰在异常子事务内执行，重试不成功即整体回滚，并在回滚后重新尝试容量以决定结果）、fail_open_resync（独立、有界 resync_state 持久请求重建，观测合并为 resync_required；省略新工作，批空票/标量 NULL）。目标无 quota_policy 行时继承库级 overflow 与 `minimum_retention`；已有行保留自身策略，configure_limits 首次创建行时复制当时的有效策略。仅失败作用域参与决策；仅目标不足时显式目标策略优先；多个作用域同时不足时，全部失败作用域均须授权对应退化（全为 evict_oldest_applied 才可淘汰，全为 fail_open_resync 才可省略，任一失败作用域为 backpressure 时抛 53000）。通过的一方不能授权或否决另一方的淘汰或 fail-open；淘汰后仍失败的 evict 作用域按 backpressure 处理。后台 90% 终态水位清理独立于单次准入，库级 sweep 包含退休目标且遵守其 floor；目标级 sweep 只检查本目标水位。pending/dead 不因 overflow 删除；消费者监控/重建，不得伪 ACK。dirty 已有热点行仍更新，新增不同键可在 fail-open 时省略。
 
-applied 默认保留 24h，retired 默认 168h。每库可配置正、有限且无年月的固定时长，天按 24h 计算。缩短立即作用于已有证明，延长只影响仍保留的证明。行清理初始 1,000 行，可增长到 10,000 行，共享默认 50 ms 软预算。F-42 要求在有大量未过期记录时测量实际扫描、锁定行数和 WAL；若代价随历史规模增长，可按状态分开有界选取并验证相应索引，两种状态均须获得清理机会。在 500 票/秒下，24h 仅已确认票就需要 4,320 万个终态槽。目标和数据库都要按行数和每槽 256 逻辑字节配置，并另计容量余量和实际磁盘。
+applied 默认保留 24h，retired 默认 168h。每库可配置正、有限且无年月的固定时长，天按 24h 计算。缩短立即作用于已有证明，延长只影响仍保留的证明。行清理初始 1,000 行，可增长到 10,000 行，共享默认 50 ms 软预算。每批为两种状态各预留一半额度，按各自截止时间从最早到期的记录开始，跳过已被锁定的行。一次清理达到初始批量的一半时，sender 在约 25 ms 后可再次清理，否则间隔约 1 秒。在 500 票/秒下，24h 仅已确认票就需要 4,320 万个终态槽。目标和数据库都要按行数和每槽 256 逻辑字节配置，并另计容量余量和实际磁盘。
 
-F-41 优先对批内成功票按精确 ID 和结果原因一起写 ACK，共用一个分区时间戳，按实际移除的行释放配额。dirty 行仅在代次匹配时删除。纯 pending 入队和状态不变的更新可跳过零增量记账。调整准入锁前应采样锁等待、外键检查和 SQL 耗时。每次写入的授权、投影版本和策略须一致，退休和卸载须同时排除两种准入。现有 DDL 守卫依赖 `outbox_active` 的锁，dirty 写入也会取得该锁。
+同一批次的成功票按精确 ID 生成回执，共用一个分区时间戳，同时保留各自的 `noop` 原因。释放的活跃配额取决于实际移除的行。混合 ACK 和写入端按相同的投影、逻辑键顺序锁定 dirty 行，只有捕获的代次仍相符时才删除。共享配额跳过零状态增量。卸载守卫依次对 `outbox_active` 和 `dirty_set` 取得排他表锁，再用新快照检查两条准入路径。升级旧结构时只锁当时存在的工作表。
 
 `_ensure_terminal_partition` 独立建空表、加已验证范围 CHECK 后 ATTACH。sender 用独立维护事务预建今日/次日分区；整区回收使用 NOWAIT 父/子锁，忙则跳过 DDL、继续有界行清理。维护不进入 ACK/_clean 事务、不使用全库 ACK advisory 锁；独立短维护事务适配 SPI，代价是忙表下整区 DROP 延后。ledger 用 statement transition tables 按 day/target 聚合插入；删除另按 day/target/固定 PGPROC slot 累加，规模受分区、目标与 PostgreSQL 进程容量约束，不按 PID 或事务数无限追加；同一 slot 的后继 backend 只在前驱退出后使用，原事务已结束。净计数视图合并两份账本。完整过期分区按净计数释放共享配额后移出扩展并 DROP，并删除对应的两份账本，不扫描堆行。pending/retry/dead 永不年龄清理。sender 停止后不后台清理，管理员可显式 _clean；_maintain_partitions 是所有者/原生 sender 的维护入口。
 
