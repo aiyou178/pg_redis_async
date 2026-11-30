@@ -513,10 +513,7 @@ Docker, OpenSSL, Perl, pgTAP and uv are test dependencies; pgTAP is not a runtim
 dependency. Linux DNS-failover cases use `libnss-wrapper` only inside the private
 server environment. `--redis-image-b` selects a different B server version;
 `--upgrade-from` adds an offline prior-payload upgrade scenario.
-[Acceptance requirements](docs/acceptance.md) and the
-[review specification](docs/design-review-spec.md) contain cases and measurement
-goals, not passed-result records. The review implementation is awaiting execution
-of this matrix.
+The [acceptance requirements](docs/acceptance.md) and [review specification](docs/design-review-spec.md) define the cases and performance budgets. CI retains the results for each revision.
 
 [Actions](.github/workflows/ci.yml) defines all ten PG/architecture build and test
 combinations. `scripts/package.sh` produces DEB/archive/manifest/checksums; tag

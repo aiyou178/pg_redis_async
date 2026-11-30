@@ -437,8 +437,14 @@ def run(
             redis(0, "INFO", "server").split("run_id:")[1][:40]
             != redis(1, "INFO", "server").split("run_id:")[1][:40]
         )
-        relay = Relay(ports[1])
-        healthy_link = DelayLink(ports[0])
+        if benchmark_case:
+            from benchmark_link import BenchmarkLink
+
+            relay = BenchmarkLink(ports[1])
+            healthy_link = BenchmarkLink(ports[0], tls=True)
+        else:
+            relay = Relay(ports[1])
+            healthy_link = DelayLink(ports[0])
         c = connect()
 
         def q(sql, *p):
@@ -547,10 +553,16 @@ def run(
             )
             c.close()
             return
-        from review_dispatch import lifecycle, targeted_waits, live_fairness
+        from review_dispatch import (
+            lifecycle,
+            targeted_waits,
+            live_fairness,
+            dirty_lock_order,
+        )
 
         targeted_waits(c, connect, q, enqueue, control, quiescent)
         live_fairness(c, q, enqueue, wait, redis, relay, control, quiescent)
+        dirty_lock_order(connect, c, control, quiescent)
         lifecycle(connect)
         from pooling import pooling
 

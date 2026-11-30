@@ -132,6 +132,13 @@ BEGIN
  PERFORM FROM runtime WHERE target=j->>'t' AND generation=(j->>'g')::bigint AND epoch=(j->>'epoch')::bigint FOR UPDATE;
  IF NOT FOUND THEN RETURN;END IF;
  SELECT t.max_event_attempts INTO max_attempts FROM target t WHERE name=j->>'t';
+ IF EXISTS(SELECT FROM jsonb_array_elements(j->'units') unit WHERE (unit->'work'->>'dirty_gen')::bigint>0) THEN
+  PERFORM d.logical_key FROM dirty_set d
+  JOIN jsonb_array_elements(j->'units') u(unit)
+    ON (d.projector,d.logical_key)=(u.unit->'work'->>'projector',u.unit->'work'->>'key')
+  WHERE d.target=batch_target AND (u.unit->'work'->>'dirty_gen')::bigint>0
+  ORDER BY d.projector,d.logical_key FOR UPDATE OF d;
+ END IF;
  IF j->>'target_error' IS NOT NULL THEN PERFORM _net(j||jsonb_build_object('err',j->>'target_error','ids','[]'::jsonb));END IF;
  IF EXISTS(SELECT FROM jsonb_array_elements(j->'units') unit WHERE unit->>'error' IS NULL AND jsonb_array_length(unit->'work'->'ids')>0) THEN
   PERFORM _ensure_terminal_partition(at);

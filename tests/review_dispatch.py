@@ -49,6 +49,24 @@ def targeted_waits(c, connect, q, enqueue, control, quiescent):
         q("SELECT redis_async._finish('a',ARRAY[%s]::bigint[],'applied',NULL)", first)
         assert task.result(timeout=5) == "applied"
     assert counters()["receipt_subscribers"] == 0
+    with c.transaction():
+        many = c.execute(
+            "SELECT redis_async.enqueue_batch('a','item',ARRAY(SELECT 'interest_'||i FROM generate_series(1,1024)i))::text"
+        ).fetchone()[0]
+    assert (
+        q(
+            "SELECT cardinality((redis_async.wait_synced(%s::redis_async.receipt[],1)).items)",
+            many,
+        )
+        == 1024
+    )
+    assert (
+        q(
+            "SELECT redis_async.retire_receipts(%s::redis_async.receipt[],'review')",
+            many,
+        )
+        == 1024
+    )
     control("a", True)
     control("b", True)
     print(
@@ -102,6 +120,55 @@ def live_fairness(c, q, enqueue, wait, redis, relay, control, quiescent):
     q("SELECT redis_async.set_target_options('b','{\"batch_keys\":32}')")
     print(
         "PASS cold receipts and dirty keys progress during continuously superseded hot delivery",
+        flush=True,
+    )
+
+
+def dirty_lock_order(connect, c, control, quiescent):
+    assert quiescent(control("b", False)) == "quiescent"
+    for key in ("lock_z", "lock_a"):
+        c.execute("SELECT redis_async.mark_dirty('b','item',%s)", (key,))
+
+    def acknowledge():
+        with connect() as sender:
+            sender.execute("SET application_name='review_dirty_ack'")
+            sender.execute("""SELECT redis_async._result_batch(jsonb_build_object('t',target,'g',generation,
+                'epoch',epoch,'units','[{"work":{"projector":"item","key":"lock_z","dirty_gen":1,"ids":[]}},
+                {"work":{"projector":"item","key":"lock_a","dirty_gen":1,"ids":[]}}]'::jsonb))
+                FROM redis_async.runtime WHERE target='b'""")
+
+    with (
+        connect(auto=False) as writer,
+        concurrent.futures.ThreadPoolExecutor(1) as executor,
+    ):
+        writer.execute(
+            "SELECT FROM redis_async.dirty_set WHERE target='b' AND logical_key='lock_a' FOR UPDATE"
+        )
+        task = executor.submit(acknowledge)
+        try:
+            eventually(
+                lambda: c.execute(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='review_dirty_ack' AND wait_event_type='Lock')"
+                ).fetchone()[0]
+            )
+            writer.execute(
+                "SELECT FROM redis_async.dirty_set WHERE target='b' AND logical_key='lock_z' FOR UPDATE NOWAIT"
+            )
+            writer.execute(
+                "SELECT redis_async.mark_dirty_batch('b','item',ARRAY['lock_z','lock_a'])"
+            )
+        finally:
+            writer.commit()
+        task.result(timeout=5)
+    assert (
+        c.execute(
+            "SELECT count(*) FROM redis_async.dirty_set WHERE target='b' AND logical_key IN ('lock_a','lock_z') AND dirty_gen=2"
+        ).fetchone()[0]
+        == 2
+    )
+    control("b", True)
+    print(
+        "PASS mixed batch ACKs lock dirty identities in writer order and retain concurrent generations",
         flush=True,
     )
 

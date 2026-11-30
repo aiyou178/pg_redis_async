@@ -269,7 +269,7 @@ uv run --script tests/integration.py --package target/package --redis-image redi
 uv run --script tests/integration.py --package target/package --benchmark-case B01 --benchmark-seconds 60 --benchmark-output /tmp/pgra-b01.json
 ```
 
-pg15–pg19 只选择一个 Cargo feature。harness 复制 PG 到私有安装，以 prove/psql 运行 pgTAP，再启动两个真实独立的一次性 Redis 和故障代理；不接受外部连接串。Docker、OpenSSL、Perl、pgTAP、uv 只是测试依赖，pgTAP 不是运行依赖。Linux DNS 切换用 libnss-wrapper，仅影响一次性 PG 的进程环境；--redis-image-b 可选择不同的 B 服务器版本。--upgrade-from 增加离线旧包升级场景。[验收要求](docs/acceptance.md)和[设计评审](docs/design-review-spec.md)保存用例与测量目标，不是已通过记录；本次评审实现仍待执行矩阵。
+pg15–pg19 只选择一个 Cargo feature。测试程序复制 PG 到私有安装，以 prove/psql 运行 pgTAP，再启动两个独立的一次性 Redis 和故障代理。Docker、OpenSSL、Perl、pgTAP 和 uv 用于测试。Linux DNS 切换通过 libnss-wrapper 作用于一次性 PG 的进程环境。`--redis-image-b` 选择 B 的服务器版本，`--upgrade-from` 增加旧包离线升级场景。[验收要求](docs/acceptance.md)和[设计评审](docs/design-review-spec.md)定义用例与性能预算，每次修订的执行结果保存在 CI 产物中。
 
 [Actions](.github/workflows/ci.yml) 定义十个 PG/架构组合的构建测试。package.sh 生成 DEB、归档、manifest 与校验和；tag 发布使用同一包布局并要求版本与 Cargo 一致。不跨 PG major/CPU 架构复用动态库。Homebrew LLVM 构建可能需要 CLANG_NO_DEFAULT_CONFIG、SDKROOT、LIBCLANG_PATH。
 

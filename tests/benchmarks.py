@@ -107,7 +107,7 @@ def unextended_cluster(pg):
         )
         with (data / "postgresql.conf").open("a") as f:
             f.write(
-                f"\nlisten_addresses=''\nport=5434\nunix_socket_directories='{sock}'\nshared_preload_libraries=''\nmax_connections=220\n"
+                f"\nlisten_addresses=''\nport=5434\nunix_socket_directories='{sock}'\nshared_preload_libraries=''\nmax_connections=220\ntrack_commit_timestamp=on\n"
             )
         command(pg / "pg_ctl", "-D", data, "-l", root / "postgres.log", "-w", "start")
         started = True
@@ -431,27 +431,38 @@ def benchmark(
                     with lock:
                         offered += amount
                     started = time.monotonic()
-                    enqueue_ms = 0.0
+                    enqueue_ms = None
                     try:
                         key = f"bench_{phase_id}_{index}_{counter}"
                         if case == "B03":
                             key = f"retention_{index}_{counter % 128}"
                         if case == "B02":
-                            updated = db.execute(
-                                "WITH locked AS MATERIALIZED (SELECT k FROM demo.item WHERE k=ANY(%s) ORDER BY k FOR UPDATE) UPDATE demo.item i SET v=%s FROM locked WHERE i.k=locked.k",
-                                (shard, key),
+                            capture = (
+                                "redis_async.mark_dirty_batch('b','item',array_agg(k ORDER BY k))"
+                                if extended
+                                else "NULL"
                             )
-                            assert updated.rowcount == amount
-                            enqueue_started = time.monotonic()
-                            if extended:
-                                db.execute(
-                                    "SELECT redis_async.mark_dirty_batch('b','item',%s)",
-                                    (shard,),
-                                )
-                            else:
-                                db.execute("SELECT 1")
-                            enqueue_ms = (time.monotonic() - enqueue_started) * 1000
+                            updated = db.execute(
+                                f"""WITH locked AS MATERIALIZED (SELECT k FROM demo.item WHERE k=ANY(%s) ORDER BY k FOR UPDATE),
+                                changed AS (UPDATE demo.item i SET v=%s FROM locked WHERE i.k=locked.k RETURNING i.k)
+                                SELECT count(*),{capture} FROM changed""",
+                                (shard, key),
+                            ).fetchone()[0]
+                            assert updated == amount
                             ticket = None
+                        elif case == "B01":
+                            capture = (
+                                "(redis_async.enqueue('b','item',k)).seq"
+                                if extended
+                                else "1::bigint"
+                            )
+                            value = db.execute(
+                                f"""WITH changed AS (
+                                INSERT INTO demo.item VALUES(%s,%s) ON CONFLICT(k) DO UPDATE SET v=excluded.v RETURNING k)
+                                SELECT {capture} FROM changed""",
+                                (key, key),
+                            ).fetchone()[0]
+                            ticket = value if extended else None
                         else:
                             db.execute(
                                 "INSERT INTO demo.item VALUES(%s,%s) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -494,7 +505,8 @@ def benchmark(
                             samples["dml_enqueue_ms"].append(
                                 (dml_finished - started) * 1000
                             )
-                            samples["enqueue_statement_ms"].append(enqueue_ms)
+                            if enqueue_ms is not None:
+                                samples["enqueue_statement_ms"].append(enqueue_ms)
                             samples["commit_ms"].append(
                                 (committed - commit_started) * 1000
                             )

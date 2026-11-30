@@ -42,6 +42,8 @@ def cleanup_experiment(db, retain, load):
     for _ in range(5):
         seed(20000, "applied", retain + " 1 minute")
     observed["large_debt"] = plans()
+    db.execute("ANALYZE redis_async.receipt_terminal")
+    observed["large_debt_analyzed"] = plans()
     boundary = db.execute("SELECT clock_timestamp()").fetchone()[0]
 
     def debt(cutoff):

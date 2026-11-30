@@ -488,7 +488,7 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION redis_async.receipt_status (receipts redis_async.receipt[])
+CREATE FUNCTION redis_async._receipt_status (receipts redis_async.receipt[])
   RETURNS SETOF redis_async.receipt_state
   LANGUAGE plpgsql
   SECURITY DEFINER
@@ -507,8 +507,6 @@ DECLARE
     WHERE
       oid = who);
 BEGIN
-  PERFORM
-    _check_receipts ($1);
   PERFORM _receipt_lookup();
   -- A wait can span ATTACH PARTITION. Replan this fixed lookup each time:
   -- a cached empty/older partition tree can otherwise omit a new proof even
@@ -569,12 +567,20 @@ END LOOP;
 END
 $$;
 
+CREATE FUNCTION redis_async.receipt_status(receipts redis_async.receipt[]) RETURNS SETOF redis_async.receipt_state
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+BEGIN
+ PERFORM _check_receipts($1);
+ RETURN QUERY SELECT * FROM _receipt_status($1);
+END
+$$;
+
 CREATE FUNCTION redis_async._wait_begin(ms integer) RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
-DECLARE b int;
+DECLARE b int;first_slot integer:=_ledger_slot()%64;
 BEGIN
  IF ms IS NULL OR ms NOT BETWEEN 0 AND 30000 OR current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN RAISE EXCEPTION 'wait requires READ COMMITTED and timeout 0..30000 ms';END IF;
- FOR b IN 0..63 LOOP IF pg_try_advisory_xact_lock(1970651251,b) THEN RETURN _monotonic_ms();END IF;END LOOP;
+ FOR b IN 0..63 LOOP IF pg_try_advisory_xact_lock(1970651251,(first_slot+b)%64) THEN RETURN _monotonic_ms();END IF;END LOOP;
  RAISE EXCEPTION 'wait slots exhausted';
 END
 $$;
@@ -602,8 +608,8 @@ BEGIN
       JOIN unnest($1) x USING (target, seq)) THEN
   RAISE EXCEPTION 'commit the enqueue transaction before waiting';
 END IF;
+  PERFORM _check_receipts($1);
   IF $2>0 THEN
-    PERFORM _check_receipts($1);
     PERFORM _subscribe_receipts(array_agg(x.target ORDER BY ord),array_agg(x.seq ORDER BY ord))
     FROM unnest($1) WITH ORDINALITY x(target,seq,ord);
   END IF;
@@ -618,7 +624,7 @@ END IF;
       bad,
       ok
     FROM
-      receipt_status ($1) s;
+      _receipt_status ($1) s;
     elapsed := (_monotonic_ms() - started)::integer;
     IF bad OR ok OR elapsed >= $2 THEN
       IF $2>0 THEN PERFORM _unsubscribe_receipts();END IF;
