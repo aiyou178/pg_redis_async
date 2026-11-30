@@ -29,6 +29,11 @@ DO $$ BEGIN
  IF EXISTS(SELECT FROM redis_async.runtime WHERE writer_epoch>sealed_epoch) THEN
    RAISE EXCEPTION 'seal existing writers with the previous version before upgrading';
  END IF;
+ IF EXISTS(SELECT FROM redis_async.projector_version v JOIN pg_proc p ON p.oid=to_regprocedure(v.signature)
+           WHERE NOT EXISTS(SELECT FROM unnest(p.proconfig) c WHERE c LIKE 'search_path=%' AND position('$user' in c)=0 AND position('pg_temp' in c)=0)) THEN
+   RAISE EXCEPTION 'registered projectors require a pinned search_path before upgrade'
+     USING HINT='Use ALTER FUNCTION ... SET search_path with trusted schemas, then retry the upgrade.';
+ END IF;
 END $$;
 DROP FUNCTION redis_async.configure_target(text,text,integer,integer,text,text,text,text) RESTRICT;
 DROP FUNCTION redis_async.rotate_target_security(text,text,text) RESTRICT;

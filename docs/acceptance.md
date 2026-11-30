@@ -96,7 +96,7 @@ D01–D08 对应[设计规格第 5.2 节](design/pg_redis_async.md#database-dest
 | P02 | pgrx 暂存产物与打包脚本 | 生成 DEB、tar.gz、BUILD.json、SHA256SUMS；解包并核对路径和内容 | 文件名与清单版本一致；库/SQL/control 与暂存内容一致；包含适用升级 SQL |
 | P03 | 匹配与不匹配的 PG major/minor、CPU 测试环境 | 先校验 checksum，再执行归档安装器；分别使用过低 minor、错误 major 和错误 CPU | 匹配环境正确安装；不匹配环境在写文件前拒绝；不向宿主现有 PG 安装文件 |
 | P04 | Cargo.toml、Cargo.lock 与版本标签 | 校验一致标签；再尝试不匹配标签 | 一致时允许构建；不匹配时发布流程在构建/上传前失败 |
-| P05 | 旧布局私有安装，已安全封印停止，保留 pending/dead 工作 | 停机替换动态库；重启；执行到当前 ABI 的 SQL 升级；再检查权限和配置 | 目标身份、终态回执、策略、配额保留；池默认 1/1；新接口非 PUBLIC；不会自动恢复投递；新库与 SQL schema ABI 兼容 |
+| P05 | 旧布局私有安装，已安全封印停止，保留 pending/dead 工作 | 停机替换动态库；重启；执行到当前 ABI 的 SQL 升级；再检查权限和配置 | 目标身份、终态回执、策略、配额和既有池配置保留；免 AUTH 恢复规则见 D07；新接口非 PUBLIC；不会自动恢复投递；新库与 SQL schema ABI 兼容 |
 | P06 | CI 提取后的 DEB，真实 A/B 服务 | 以该 DEB payload 执行 SQL 与真实服务用例，再生成发布附件 | 验收加载的是待交付库；附件 checksum、构建清单和 payload 对应；不能用另一产物的结果替代 |
 
 ## 性能与容量要求

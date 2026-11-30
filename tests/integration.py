@@ -562,13 +562,14 @@ def run(
         a = enqueue(c, "a", "one")
         assert wait("a", a, 50) == "timeout"
         if not benchmark_case:
+            log_position = log.stat().st_size
             c.execute(
                 "CREATE ROLE fixture_private_reader NOLOGIN; GRANT SELECT(material) ON redis_async.destination_security TO fixture_private_reader; GRANT fixture_private_reader TO redis_async_sender"
             )
             configure_allow("queue")
             until(
-                lambda: "database qualification failed"
-                in log.read_text(errors="replace")
+                lambda: b"database qualification failed"
+                in log.read_bytes()[log_position:]
             )
             assert status("a", a) == "pending"
             assert q("SELECT worker_pid IS NULL FROM redis_async.stats('a')")

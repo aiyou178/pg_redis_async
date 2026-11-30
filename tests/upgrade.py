@@ -84,12 +84,15 @@ def prepare(connect, pg, socket, peer):
         tickets = c.execute(
             "SELECT target,seq,state FROM redis_async.outbox_active ORDER BY seq"
         ).fetchall()
+        fences = c.execute(
+            "SELECT target,slot,epoch,writer_epoch,sealed_epoch FROM redis_async.runtime ORDER BY target"
+        ).fetchall()
     restore(pg, socket, "legacy_restore", dump(pg, socket, "upgrade_fixture"))
     with connect("upgrade_fixture") as c:
         c.execute(
             "CREATE VIEW demo.legacy_dependency AS SELECT cred FROM redis_async.target"
         )
-    return instance, tickets, receipt
+    return instance, tickets, receipt, fences
 
 
 def allow(c, database):
@@ -147,7 +150,7 @@ def deliver(c, peer, db, ticket, expected, *, existing_fence=False):
 
 
 def verify(pg, socket, connect, pgtap_sql, previous, peer):
-    instance, tickets, receipt = previous
+    instance, tickets, receipt, fences = previous
     with connect("upgrade_fixture") as c:
         try:
             c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.0.3'")
@@ -165,6 +168,14 @@ def verify(pg, socket, connect, pgtap_sql, previous, peer):
             "SELECT to_regclass('redis_async.destination_security') IS NULL"
         ).fetchone()[0]
         c.execute("DROP VIEW demo.legacy_dependency")
+        c.execute("ALTER FUNCTION demo.item_v1(text,jsonb) RESET search_path")
+        try:
+            c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.0.3'")
+        except psycopg.errors.RaiseException as error:
+            assert "pinned search_path" in error.diag.message_primary
+        else:
+            raise AssertionError("upgrade accepted unpinned projection")
+        c.execute("ALTER FUNCTION demo.item_v1(text,jsonb) SET search_path=pg_catalog")
         c.execute("ALTER EXTENSION pg_redis_async UPDATE TO '0.0.3'")
         assert (
             c.execute(
@@ -177,6 +188,12 @@ def verify(pg, socket, connect, pgtap_sql, previous, peer):
                 "SELECT target,seq,state FROM redis_async.outbox_active ORDER BY seq"
             ).fetchall()
             == tickets
+        )
+        assert (
+            c.execute(
+                "SELECT target,slot,epoch,writer_epoch,sealed_epoch FROM redis_async.runtime ORDER BY target"
+            ).fetchall()
+            == fences
         )
         c.execute("SELECT redis_async._quota_init()")
         c.execute(pgtap_sql.read_text() if pgtap_sql else "CREATE EXTENSION pgtap")

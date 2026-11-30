@@ -546,7 +546,20 @@ def mutual_tls(
             assert wait("a", ticket) == "applied"
             assert quiescent(control("a", False)) == "quiescent"
     finally:
-        redis(0, "CONFIG", "SET", "requirepass", security_a["password"])
+        # Restore the ACL modified above. Redis can skip CONFIG SET requirepass
+        # when its configured value is unchanged even though live ACLs changed.
+        assert (
+            redis(
+                0,
+                "ACL",
+                "SETUSER",
+                "default",
+                "resetpass",
+                ">" + security_a["password"],
+                auth=False,
+            )
+            == "OK"
+        )
         redis(0, "CONFIG", "SET", "tls-auth-clients", "no")
         rotate(c, "a", security_a)
         control("a", True)
