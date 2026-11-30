@@ -70,6 +70,8 @@ jobs:
           shared-key: pg${{ matrix.pg }}-${{ matrix.arch }}
       - name: Check source
         run: |
+          python3 scripts/generate_upgrade.py
+          git diff --exit-code -- sql/pg_redis_async--0.0.2--0.0.3.sql
           cargo fmt --all --check
           cargo test --locked --no-default-features --features pg${{ matrix.pg }} --test native -- --test-threads=1
           cargo clippy --locked --no-default-features --features pg${{ matrix.pg }} --all-targets -- -D warnings

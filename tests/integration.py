@@ -987,7 +987,7 @@ if __name__ == "__main__":
     ap.add_argument(
         "--upgrade-from",
         type=Path,
-        help="Previous 0.0.1 package for a private offline binary/SQL upgrade test",
+        help="Released 0.0.2 package for the offline upgrade to the current destination schema",
     )
     ap.add_argument(
         "--benchmark-case", choices=["B01", "B02", "B03", "B04", "B05", "B06"]
