@@ -20,9 +20,9 @@ class Observers:
         ]
         self.ready.wait()
 
-    def offer(self, ticket, committed, prime=False):
+    def offer(self, ticket, committed, committed_wall, prime=False):
         try:
-            self.queue.put_nowait((ticket, committed, prime))
+            self.queue.put_nowait((ticket, committed, committed_wall, prime))
         except queue.Full:
             with self.lock:
                 self.dropped += 1
@@ -31,7 +31,7 @@ class Observers:
         with dial(database) as db:
             self.ready.wait()
             while (entry := self.queue.get()) is not None:
-                ticket, committed, prime = entry
+                ticket, committed, committed_wall, prime = entry
                 start = time.monotonic()
                 started_wall = time.time()
                 with self.lock:
@@ -82,6 +82,9 @@ class Observers:
                                     (confirmed - committed) * 1000
                                 )
                                 if row and row[1]:
+                                    samples["writer_return_to_ack_record_ms"].append(
+                                        (row[1].timestamp() - committed_wall) * 1000
+                                    )
                                     samples["ack_to_wait_return_ms"].append(
                                         (arrived - row[0].timestamp()) * 1000
                                     )

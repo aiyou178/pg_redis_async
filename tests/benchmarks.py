@@ -294,6 +294,7 @@ def benchmark(
             "enqueue_statement_ms": Samples(),
             "commit_ms": Samples(),
             "client_commit_to_confirm_ms": Samples(),
+            "writer_return_to_ack_record_ms": Samples(),
             "ack_to_wait_return_ms": Samples(),
             "visibility_to_return_lower_ms": Samples(),
             "visibility_to_return_upper_ms": Samples(),
@@ -377,9 +378,12 @@ def benchmark(
         ready = threading.Barrier(writers + 1, timeout=60)
         begin = threading.Event()
         fan_in = extended and case == "B06"
+        # B05 samples 50 tickets/s. At its 250 ms budget, at least 13 waits
+        # can overlap. Allow headroom for bursts and measure observer lag.
+        observer_count = writers if fan_in else (32 if case == "B05" else 8)
         observed = (
             Observers(
-                writers if fan_in else 8,
+                observer_count,
                 phase_connect,
                 database,
                 target,
@@ -405,6 +409,7 @@ def benchmark(
                 observed.offer(
                     enqueue(measure, target, f"prime_{phase_id}_{index}"),
                     time.monotonic(),
+                    time.time(),
                     prime=True,
                 )
             until = time.monotonic() + 15
@@ -534,6 +539,7 @@ def benchmark(
                         commit_started = time.monotonic()
                         db.commit()
                         committed = time.monotonic()
+                        committed_wall = time.time()
                         with lock:
                             if case == "B04":
                                 samples["server_enqueue_ms"].append(float(server_ms))
@@ -561,7 +567,7 @@ def benchmark(
                             and committed <= deadline
                             and (counter + index * 17) % stride == 0
                         ):
-                            observed.offer(ticket, committed)
+                            observed.offer(ticket, committed, committed_wall)
                         counter += 1
                     except Exception as error:
                         db.rollback()
@@ -832,6 +838,7 @@ def benchmark(
             "wait_outcomes": outcomes,
             "applied_without_terminal_timestamp": observed.missing if observed else 0,
             "observer_queue_full": observed.dropped if observed else 0,
+            "observer_slots": observer_count if observed else 0,
             "unsampled_commits": submitted - sum(outcomes.values())
             if case != "B02"
             else None,
@@ -885,8 +892,12 @@ def benchmark(
     try:
         baseline_result = None if extension_first else run_baseline()
         setup("queue")
-        healthy_reference = phase("queue", True, fault=False) if case == "B05" else None
+        healthy_reference = None
+        if case == "B05" and not extension_first:
+            healthy_reference = phase("queue", True, fault=False)
         result = phase("queue", True, polling=(case == "B06" and wait_mode == "poll"))
+        if case == "B05" and extension_first:
+            healthy_reference = phase("queue", True, fault=False)
         if extension_first:
             baseline_result = run_baseline()
         admission = phase("queue", True, admission_only=True) if case == "B01" else None
@@ -943,6 +954,7 @@ def benchmark(
             "hold_ms": hold_ms if case == "B04" else 0,
             "isolation": isolation if case == "B05" else None,
             "healthy_reference": healthy_reference,
+            "healthy_reference_first": not extension_first if case == "B05" else None,
             "declared_budgets": {
                 "healthy_ack_p99_ms": 250,
                 "healthy_ack_p99_degradation_ms": 200,
@@ -966,6 +978,7 @@ def benchmark(
                 "Propagation delay is full duplex and non-serializing; it is application-level emulation, not kernel packet RTT.",
                 "CPU ticks are sampled and may miss exited backend time.",
                 "Client confirmation timing starts after commit returns; very fast ACKs can precede that point.",
+                "Writer return to ACK commit record uses both VM wall-clock timestamps independently of when the observer starts. The commit record precedes visibility.",
                 "Latency quantiles use bounded uniform reservoirs; exact observation/sample counts are included.",
                 "Confirmation latency quantiles include applied waits only; wait_outcomes separately counts timeouts and terminal outcomes.",
                 "Relation tuple counts are PostgreSQL statistics estimates; database_bytes also includes the benchmark's business table.",
