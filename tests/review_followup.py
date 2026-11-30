@@ -1,5 +1,7 @@
 """R12–R22 real disposable-cluster regressions. These are testcases, not results."""
 
+from destinations import add
+
 import concurrent.futures
 import json
 import socket
@@ -12,10 +14,11 @@ from boundaries import eventually
 class RedisWire:
     """RESP2 test client; commands/secrets are never printed on failures."""
 
-    def __init__(self, port, password):
+    def __init__(self, port, password=None):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=5)
         self.reader = self.socket.makefile("rb")
-        assert self.command("AUTH", password) == b"OK"
+        if password is not None:
+            assert self.command("AUTH", password) == b"OK"
 
     @staticmethod
     def packed(*args):
@@ -141,9 +144,9 @@ def launcher_startup(connect):
     )
 
 
-def pipeline_delay(relay, creds):
+def pipeline_delay(relay, security_b):
     """R18/B01: a burst of 32 commands pays propagation once, not 32 sleeps."""
-    password = json.loads(creds.read_bytes())["credentials"]["b"]["password"]
+    password = security_b["password"]
     old_delay = relay.delay
     client = RedisWire(relay.port, password)
     try:
@@ -221,9 +224,7 @@ def quotas(c, connect, q, enqueue, wait, control, quiescent):
             enqueue(first, "a", "review_new_scope_1"),
             enqueue(second, "a", "review_new_scope_2"),
         ]
-        c.execute(
-            "SELECT redis_async.configure_target('review_new','review-new.invalid')"
-        )
+        add(c, "review_new", "review-new.invalid")
         c.execute(
             "SELECT redis_async.register_projector('review_new','v1','demo.item_v1(text,jsonb)')"
         )
@@ -232,13 +233,13 @@ def quotas(c, connect, q, enqueue, wait, control, quiescent):
         )
         c.execute("SELECT redis_async.activate_projector('review_new','v1')")
 
-        def add(db):
+        def enqueue_new_scope(db):
             return db.execute(
                 "SELECT (redis_async.enqueue('review_new','review_new','key')).seq"
             ).fetchone()[0]
 
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            futures = [pool.submit(add, db) for db in (first, second)]
+            futures = [pool.submit(enqueue_new_scope, db) for db in (first, second)]
             new_tickets = [future.result(2) for future in futures]
         first.commit()
         second.commit()
@@ -290,9 +291,7 @@ def quotas(c, connect, q, enqueue, wait, control, quiescent):
     assert wait("a", held) == "applied"
 
     # Use a fresh disabled scope so a small terminal quota is deterministic.
-    c.execute(
-        "SELECT redis_async.configure_target('review_trim','review-trim.invalid')"
-    )
+    add(c, "review_trim", "review-trim.invalid")
     c.execute(
         "SELECT redis_async.configure_projector_policy('review_new',ARRAY['postgres']::regrole[],ARRAY['review_trim'],ARRAY['demo:'])"
     )
@@ -607,7 +606,7 @@ def cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiesce
     assert wait("a", enqueue(c, "a", "one")) == "applied"
 
 
-def dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss):
+def dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss, security_b):
     """R17: private nss_wrapper DNS map, never host-wide resolver configuration."""
     if not nss:
         print(
@@ -615,17 +614,20 @@ def dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss):
             flush=True,
         )
         return
-    c.execute(
-        "SELECT redis_async.configure_target('review_dns','pgra-cache.invalid',%s,3,'disabled',NULL,NULL,'b')",
-        (relay.port,),
+    add(
+        c,
+        "review_dns",
+        "pgra-cache.invalid",
+        security_b,
+        port=relay.port,
+        db=3,
+        tls_mode="disabled",
     )
     c.execute(
         "SELECT redis_async.configure_projector_policy('review_wire',ARRAY['postgres']::regrole[],ARRAY['review_dns'],ARRAY['demo:'])"
     )
     fence = q("SELECT fence_key FROM redis_async.stats('review_dns')")
-    password = json.loads((dns_hosts.parent / "credentials.json").read_bytes())[
-        "credentials"
-    ]["b"]["password"]
+    password = security_b["password"]
     admin = RedisWire(relay.upstream, password)
     try:
         admin.command("SELECT", 3)
@@ -660,18 +662,18 @@ def run(
     relay,
     control,
     quiescent,
-    creds,
+    security_b,
     dns_hosts,
     nss,
 ):
-    pipeline_delay(relay, creds)
+    pipeline_delay(relay, security_b)
     partitions(c, connect, q, enqueue, wait, control, quiescent)
     quotas(c, connect, q, enqueue, wait, control, quiescent)
     runtime(c, connect, q, enqueue, wait, relay, control, quiescent)
     wire_plans(c, q, enqueue, wait, redis, relay, control, quiescent)
     cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiescent)
-    dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss)
-    on_demand_pool(c, q, enqueue, wait, relay, creds, control, quiescent)
+    dns_failover(c, q, wait, control, quiescent, relay, dns_hosts, nss, security_b)
+    on_demand_pool(c, q, enqueue, wait, relay, security_b, control, quiescent)
     from review_second_round import run as second_round
 
     second_round(c, connect, q, enqueue, wait, relay, control, quiescent)
@@ -693,9 +695,7 @@ def resource_lifetime(c, connect, q):
         with connect("review_recreate") as db:
             for _ in range(4):
                 db.execute("CREATE EXTENSION pg_redis_async")
-                db.execute(
-                    "SELECT redis_async.configure_target('scope','scope.invalid')"
-                )
+                add(db, "scope", "scope.invalid")
                 assert (
                     db.execute(
                         "SELECT (redis_async._shared_capacity()->>'database_quota_scopes_used')::int"
@@ -713,9 +713,9 @@ def resource_lifetime(c, connect, q):
     )
 
 
-def on_demand_pool(c, q, enqueue, wait, relay, creds, control, quiescent):
+def on_demand_pool(c, q, enqueue, wait, relay, security_b, control, quiescent):
     """R17/R19: an extra on-demand socket preserves auth/fenced, with no idle wait."""
-    password = json.loads(creds.read_bytes())["credentials"]["b"]["password"]
+    password = security_b["password"]
     admin = RedisWire(relay.upstream, password)
     admin.command("SELECT", 3)
     fence = q("SELECT fence_key FROM redis_async.stats('b')")

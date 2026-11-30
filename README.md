@@ -151,28 +151,19 @@ replacement endpoints require new names. Redis DB 0 is supported; a separate
 Redis logical database is not required, but prefixes/fences must be isolated.
 
 ```sql
-SELECT redis_async.configure_target('cache', 'redis.example.internal',
-  redis_port => 6379, redis_db => 0, tls_mode => 'verify_full',
-  credentials_ref => 'cache_auth');
-SELECT redis_async.set_target_pool('cache', 1, 4);
-SELECT redis_async.set_target_options('cache',
-  '{"max_inflight_batches":4,"batch_keys":32,"batch_rows":128}');
+SELECT redis_async.add_destination('cache', '{"host":"redis.example.internal",
+  "security":{"auth":"none"},"min_pool_size":1,"max_pool_size":4,
+  "options":{"max_inflight_batches":4}}');
+SELECT redis_async.add_destination('private_cache', jsonb_build_object(
+  'host','redis-b.example.internal','db',2,'security',$1::jsonb));
+SELECT redis_async.set_destination_security('private_cache', $1::jsonb);
 ```
 
-Configure an absolute `pg_redis_async.credentials_file` path and reload. The
-opened file must be regular, owned by the PostgreSQL OS user, mode **0400 or
-0600**, at most 1 MiB. Mounted secret symlinks are followed; checks use the opened
-inode. Only referenced secrets enter a target's material:
+Each destination owns its pool and authentication in the current PostgreSQL database. Bind the complete security object to `$1` in the last two examples. Set `security.auth` to `acl` with both `username` and `password`, `password` with only `password`, or `none` to skip Redis AUTH. TLS defaults to `verify_full`. Supply `ca_certificate` for a private CA and both `client_certificate` and `client_key` for mTLS. A certificate-only destination uses `auth: "none"`. Plain TCP requires `tls_mode: "disabled"`.
 
-```json
-{"credentials":{"cache_auth":{"username":"cache_writer","password":"secret"}},"cas":{"private_ca":"-----BEGIN CERTIFICATE-----\n..."}}
-```
+A logical restore starts paused. An explicit `none` destination using public roots or plain TCP can be enabled as soon as its new fence is ready. A `none` destination using private TLS material retains that mode and needs its PEM material again. Password and ACL destinations need their credentials again. During a direct upgrade, empty legacy references identify a ready no-AUTH destination. A CA-only reference retains no-AUTH pending TLS provisioning. Any credential reference requires an explicit security object. The `limits` field of `stats(target)` reports `auth_mode`, `requires_tls_material` and `security_configured`.
 
-Omit `username` for password-only AUTH. A credentials entry may include PEM
-`client_certificate` and `client_key` for mTLS; password may be omitted for a
-certificate-only TLS endpoint. Client certificates/keys are rejected with plain TCP. TLS checks the configured server name and CA
-(`ca_ref`, or system WebPKI roots). Plain TCP requires explicit `tls_mode =>
-'disabled'`; there is no verification downgrade or target fallback.
+Send secrets as bound parameters and disable parameter-value logging on that connection, including `log_parameter_max_length` and `log_parameter_max_length_on_error` (both `0`), and in proxies and audit tools. The private table is excluded from logical dumps. Privileged database readers can access it. Protect the data volume, WAL, replicas and physical backups with encryption and access controls.
 
 `min_pool_size` is minimum idle, best effort; `max_pool_size` includes borrowed
 connections. Defaults 1/1, bounds `0 <= min <= max <= 32`, max at least 1. Idle

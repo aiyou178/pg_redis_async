@@ -97,21 +97,19 @@ appdb
 新安装默认暂停，目标默认禁用。名称绑定 endpoint 身份，替换 endpoint 使用新名称。Redis DB 0 可直接使用，无需专门新建逻辑 DB，但业务前缀与 fence 必须隔离。
 
 ```sql
-SELECT redis_async.configure_target('cache','redis.example.internal',
-  redis_port => 6379, redis_db => 0, tls_mode => 'verify_full',
-  credentials_ref => 'cache_auth');
-SELECT redis_async.set_target_pool('cache',1,4);
-SELECT redis_async.set_target_options('cache',
-  '{"max_inflight_batches":4,"batch_keys":32,"batch_rows":128}');
+SELECT redis_async.add_destination('cache', '{"host":"redis.example.internal",
+  "security":{"auth":"none"},"min_pool_size":1,"max_pool_size":4,
+  "options":{"max_inflight_batches":4}}');
+SELECT redis_async.add_destination('private_cache', jsonb_build_object(
+  'host','redis-b.example.internal','db',2,'security',$1::jsonb));
+SELECT redis_async.set_destination_security('private_cache', $1::jsonb);
 ```
 
-设置绝对路径 `pg_redis_async.credentials_file` 后 reload。打开后的文件必须是 PG OS 用户拥有的普通文件，权限 **0400 或 0600**，不超过 1 MiB。允许 Kubernetes 等挂载的 secret 符号链接，以实际打开的 inode 做检查。只读取目标引用的材料：
+每个目标的连接池和认证配置属于当前 PostgreSQL 业务库。后两条例子用客户端参数绑定完整 `security` 对象到 `$1`。`security.auth` 取 `acl` 时同时提供 `username` 和 `password`，取 `password` 时仅提供 `password`，取 `none` 时跳过 Redis AUTH。TLS 默认 `verify_full`。私有 CA 用 `ca_certificate`，mTLS 同时提供 `client_certificate` 与 `client_key`。仅用证书认证的目标选择 `auth: "none"`。明文连接须显式设置 `tls_mode: "disabled"`。
 
-```json
-{"credentials":{"cache_auth":{"username":"cache_writer","password":"secret"}},"cas":{"private_ca":"-----BEGIN CERTIFICATE-----\n..."}}
-```
+逻辑恢复后默认暂停。使用公共根证书或明文的免 AUTH 目标，在新 fence 就绪后可直接显式启用。使用私有 TLS 材料的免 AUTH 目标保留免认证模式，只需补齐 PEM。密码和 ACL 目标须补录凭据。原地升级时，旧目标两个文件引用均为空即可直接启用；只有 CA 引用时保留免 AUTH、等待补齐 TLS。已有凭据引用的目标须显式提供安全配置。`stats(target)` 的 `limits` 字段显示 `auth_mode`、`requires_tls_material` 和 `security_configured`。
 
-省略 username 使用单参数 AUTH；凭据项可提供 PEM `client_certificate` / `client_key` 用于 mTLS，纯证书 endpoint 可省略 password。TLS 校验目标服务名和 CA（`ca_ref` 或 WebPKI 根）；明文必须显式选择 `tls_mode => 'disabled'`，不暗中降级或回退。
+通过绑定参数传递材料，配置连接将 `log_parameter_max_length` 和 `log_parameter_max_length_on_error` 均设为 `0`，并关闭代理和审计工具的参数值记录。逻辑备份排除私表。数据库特权读者可读取材料，数据卷、WAL、副本和物理备份都需加密和访问控制。
 
 池默认 min/max 为 1/1，范围 `0 <= min <= max <= 32` 且 max 至少 1。min 是尽力维持的空闲数，max 包括借出连接；超出 min 的空闲连接 60 秒后回收，每 5 秒检查。每库每目标独立池。补建连接只校验当前 fence，不安装旧 epoch；借用时不增加一次 fence RTT，实际写入 Lua 原子校验。命令能力按连接缓存。
 

@@ -1,5 +1,7 @@
 """Private PostgreSQL installation and standard pgTAP execution."""
 
+from destinations import add
+
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import errno
@@ -41,16 +43,11 @@ def installation(root, package, previous=None):
         # Homebrew's shared files are links into its Cellar. Materialize them so
         # the relocated installation has no links back into the host install.
         shutil.copytree(source, private[name], symlinks=False)
-    control = next(package.rglob("pg_redis_async.control"))
+    control = next((previous or package).rglob("pg_redis_async.control"))
     extensions = private["sharedir"] / "extension"
     extensions.mkdir(exist_ok=True)
     for source in control.parent.glob("pg_redis_async*"):
         shutil.copy2(source, extensions / source.name)
-    if previous:
-        for source in next(previous.rglob("pg_redis_async.control")).parent.glob(
-            "pg_redis_async--*.sql"
-        ):
-            shutil.copy2(source, extensions / source.name)
     library = next(
         path
         for path in (previous or package).rglob("pg_redis_async.*")
@@ -79,10 +76,7 @@ def contracts(pg, socket, pgtap_sql=None):
                 else:
                     connection.execute("CREATE EXTENSION pgtap")
                 for target in ("a", "b"):
-                    connection.execute(
-                        "SELECT redis_async.configure_target(%s,%s)",
-                        (target, f"tap-{target}.invalid"),
-                    )
+                    add(connection, target, f"tap-{target}.invalid")
                 connection.execute((tests / "consumer.sql").read_text())
             try:
                 tap(pg, socket, "contracts", [file])
@@ -91,6 +85,48 @@ def contracts(pg, socket, pgtap_sql=None):
     if failures:
         raise RuntimeError("pgTAP failed: " + ", ".join(failures))
     receipt_partition_visibility(options)
+    concurrent_registration(options)
+
+
+def concurrent_registration(options):
+    from threading import Barrier
+
+    barrier = Barrier(4, timeout=5)
+
+    def register(_):
+        with psycopg.connect(dbname="contracts", **options) as conn:
+            barrier.wait()
+            add(
+                conn,
+                "concurrent",
+                "SAME.invalid",
+                {"auth": "password", "password": "fixture"},
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(4) as executor:
+        list(executor.map(register, range(4)))
+    with psycopg.connect(dbname="contracts", **options) as conn:
+        assert conn.execute(
+            "SELECT count(*)=1 AND min(generation)=1 FROM redis_async.runtime JOIN redis_async.destination_security USING(target) WHERE target='concurrent'"
+        ).fetchone()[0]
+        try:
+            with conn.transaction():
+                add(
+                    conn,
+                    "rollback",
+                    "discard.invalid",
+                    {"auth": "password", "password": "fixture"},
+                )
+                raise ValueError("abort fixture")
+        except ValueError:
+            pass
+        assert not conn.execute(
+            "SELECT EXISTS(SELECT FROM redis_async.runtime WHERE target='rollback')"
+        ).fetchone()[0]
+    print(
+        "PASS concurrent identical destination registration and transactional rollback",
+        flush=True,
+    )
 
 
 def receipt_partition_visibility(options):

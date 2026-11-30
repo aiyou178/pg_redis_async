@@ -11,6 +11,6 @@ SELECT ok((SELECT bool_and(NOT enabled AND epoch=0) FROM redis_async.runtime), '
 SELECT is((SELECT count(*) FROM redis_async.outbox_active), 0::bigint, 'installation has no active receipts');
 SELECT is((SELECT count(DISTINCT fence_key) FROM redis_async.stats()), 2::bigint, 'targets have independent fence identities');
 SELECT ok(NOT has_table_privilege('app','redis_async.outbox_active','SELECT'), 'application cannot read queue payloads');
-SELECT ok(NOT has_function_privilege('app','redis_async.configure_target(text,text,integer,integer,text,text,text,text)','EXECUTE'), 'application cannot administer targets');
+SELECT ok(NOT has_function_privilege('app','redis_async.add_destination(text,jsonb)','EXECUTE'), 'application cannot administer targets');
 SELECT * FROM finish();
 ROLLBACK;

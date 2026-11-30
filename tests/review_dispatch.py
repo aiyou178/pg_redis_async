@@ -1,5 +1,7 @@
 """Concurrency regressions for R23–R25 on the private PG/Redis fixture."""
 
+from destinations import add
+
 import concurrent.futures
 from pathlib import Path
 from queue import Queue
@@ -182,7 +184,7 @@ def lifecycle(connect):
     ):
         writer.execute("CREATE EXTENSION pg_redis_async")
         for name in ("a", "b"):
-            writer.execute("SELECT redis_async.configure_target(%s,%s)", (name, name))
+            add(writer, name, name)
         writer.execute(Path(__file__).with_name("consumer.sql").read_text())
         writer.execute("SELECT redis_async.request_worker_stop()")
         writer.execute("SELECT redis_async._quota_init()")

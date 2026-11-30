@@ -1,5 +1,7 @@
 """Real-service regressions for the architecture review; never a result record."""
 
+from destinations import add, rotate
+
 import concurrent.futures
 import threading
 import time
@@ -154,12 +156,14 @@ def sql_faults_and_projection(c, connect, q, enqueue, wait, redis, control, quie
       CREATE FUNCTION demo.review_null(text,jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT NULL::jsonb$$;
       CREATE FUNCTION demo.review_large(text,jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT jsonb_build_object('payload',repeat('x',270000))$$;
       CREATE FUNCTION demo.review_denied(text,jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT '{"operations":[],"noop":true}'::jsonb$$;
+      CREATE FUNCTION demo.review_private(text,jsonb) RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$SELECT to_jsonb(material) FROM redis_async.destination_security WHERE target='a'$$;
       REVOKE EXECUTE ON FUNCTION demo.review_denied(text,jsonb) FROM PUBLIC;""")
     for name, expected in (
         ("ro", "projector_sql_error"),
         ("null", "projector_null_output"),
         ("large", "projector_output_too_large"),
         ("denied", "projector_permission_denied"),
+        ("private", "projector_permission_denied"),
     ):
         c.execute(
             "SELECT redis_async.register_projector(%s,'v1',%s::regprocedure)",
@@ -192,59 +196,31 @@ def sql_faults_and_projection(c, connect, q, enqueue, wait, redis, control, quie
     )  # timeout/RO settings did not leak.
 
 
-def managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds):
-    # R10 uses a real mounted symlink and password-only AUTH. Restore the fixture
-    # in finally even if the new handshake fails, so teardown remains reliable.
-    import json
+def managed_cache(c, q, enqueue, wait, redis, control, quiescent, security_b):
+    # An aborted credential rotation cannot change the committed pool generation.
+    import psycopg
 
-    original = creds.read_bytes()
-    secret = creds.with_name("review-secret.json")
+    generation = q("SELECT generation FROM redis_async.stats('b')")
+    password_only = {"auth": "password", "password": security_b["password"]}
+    c.execute("""CREATE FUNCTION demo.abort_review_secret() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'injected rotation abort'; END$$;
+      CREATE TRIGGER review_secret_abort BEFORE UPDATE ON redis_async.destination_security FOR EACH ROW EXECUTE FUNCTION demo.abort_review_secret()""")
     try:
-        document = json.loads(original)
-        old_digest = q("SELECT secret_digest FROM redis_async.runtime WHERE target='b'")
-        old_aborts = q(
-            "SELECT (redis_async.database_stats()#>>'{worker_clock,total_spi_aborts}')::bigint"
-        )
-        c.execute("""CREATE FUNCTION demo.abort_review_secret() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF NEW.target='b' AND NEW.secret_digest IS DISTINCT FROM OLD.secret_digest THEN RAISE EXCEPTION 'review injected secret abort';END IF;RETURN NEW;END$$;
-          CREATE TRIGGER review_secret_abort BEFORE UPDATE ON redis_async.runtime FOR EACH ROW EXECUTE FUNCTION demo.abort_review_secret();""")
-        document["credentials"]["b"].pop("username")
-        secret.write_text(json.dumps(document))
-        secret.chmod(0o400)
-        creds.unlink()
-        creds.symlink_to(secret.name)
-        c.execute("SELECT redis_async.reload_credentials()")
-        eventually(
-            lambda: q(
-                "SELECT (redis_async.database_stats()#>>'{worker_clock,total_spi_aborts}')::bigint"
-            )
-            > old_aborts
-        )
-        assert (
-            q("SELECT secret_digest FROM redis_async.runtime WHERE target='b'")
-            == old_digest
-        )
-        c.execute(
-            "DROP TRIGGER review_secret_abort ON redis_async.runtime;DROP FUNCTION demo.abort_review_secret()"
-        )
-        assert wait("b", enqueue(c, "b", "one")) == "applied"
+        with c.transaction():
+            rotate(c, "b", password_only)
+    except psycopg.errors.RaiseException as error:
+        assert error.diag.message_primary == "injected rotation abort"
+    else:
+        raise AssertionError("rotation should have rolled back")
     finally:
         c.execute(
-            "DROP TRIGGER IF EXISTS review_secret_abort ON redis_async.runtime;DROP FUNCTION IF EXISTS demo.abort_review_secret()"
+            "DROP TRIGGER review_secret_abort ON redis_async.destination_security; DROP FUNCTION demo.abort_review_secret()"
         )
-        if creds.is_symlink():
-            creds.unlink()
-        creds.write_bytes(original)
-        creds.chmod(0o600)
-        secret.unlink(missing_ok=True)
-        c.execute("SELECT redis_async.reload_credentials()")
-        # Reload observes the file asynchronously and may supersede a control
-        # token while committing its digest/generation. Finish restoration
-        # before issuing the next pause whose generation this case will await.
-        eventually(
-            lambda: q("SELECT secret_digest FROM redis_async.runtime WHERE target='b'")
-            == old_digest
-        )
-        assert wait("b", enqueue(c, "b", "one")) == "applied"
+    assert q("SELECT generation FROM redis_async.stats('b')") == generation
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
+    assert rotate(c, "b", password_only) == generation + 1
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
+    assert rotate(c, "b", security_b) == generation + 2
+    assert wait("b", enqueue(c, "b", "one")) == "applied"
 
     assert quiescent(control("b", False)) == "quiescent"
     c.execute(
@@ -292,7 +268,7 @@ def managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds):
     assert wait("b", enqueue(c, "b", "one")) == "applied"
 
 
-def many_databases(c, connect, redis, relay):
+def many_databases(c, connect, redis, relay, security_b):
     """R11: six databases, two senders, idle siblings then three busy DBs."""
     from pathlib import Path
     from psycopg import sql
@@ -304,14 +280,16 @@ def many_databases(c, connect, redis, relay):
             c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
             with connect(name) as db:
                 db.execute("CREATE EXTENSION pg_redis_async")
-                db.execute(
-                    "SELECT redis_async.configure_target('a','localhost',%s,%s,'disabled',NULL,NULL,'b')",
-                    (relay.port, 8 + index),
+                add(
+                    db,
+                    "a",
+                    "localhost",
+                    security_b,
+                    port=relay.port,
+                    db=8 + index,
+                    tls_mode="disabled",
                 )
-                db.execute(
-                    "SELECT redis_async.configure_target('b',%s,6379,0,'disabled')",
-                    (name + ".invalid",),
-                )
+                add(db, "b", name + ".invalid", tls_mode="disabled")
                 db.execute(Path(__file__).with_name("consumer.sql").read_text())
                 fence = db.execute(
                     "SELECT fence_key FROM redis_async.stats('a')"
@@ -506,22 +484,31 @@ def projection_diagnostics(c, q, enqueue, wait, control, quiescent):
     assert wait("a", enqueue(c, "a", "one")) == "applied"
 
 
-def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls):
-    """R10: a real TLS endpoint requires the configured client cert/key."""
-    import json
+def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, security_a, tls):
+    """A certificate-only target skips AUTH but still requires verified mTLS."""
+    from psycopg.errors import CheckViolation
 
-    original = creds.read_bytes()
+    material = {
+        "auth": "none",
+        "ca_certificate": security_a["ca_certificate"],
+        "client_certificate": (tls / "client.crt").read_text(),
+        "client_key": (tls / "client.key").read_text(),
+    }
+    assert quiescent(control("a", False)) == "quiescent"
+    redis(0, "CONFIG", "SET", "tls-auth-clients", "yes")
     try:
-        assert quiescent(control("a", False)) == "quiescent"
-        redis(0, "CONFIG", "SET", "tls-auth-clients", "yes")
-        document = json.loads(original)
-        document["credentials"]["a"]["client_certificate"] = (
-            tls / "client.crt"
-        ).read_text()
-        document["credentials"]["a"]["client_key"] = (tls / "client.key").read_text()
-        creds.write_text(json.dumps(document))
-        creds.chmod(0o600)
-        c.execute("SELECT redis_async.reload_credentials()")
+        redis(0, "ACL", "SETUSER", "default", "nopass")
+        try:
+            rotate(
+                c,
+                "a",
+                {**material, "client_key": (tls / "wrong-client.key").read_text()},
+            )
+        except CheckViolation:
+            pass
+        else:
+            raise AssertionError("accepted a mismatched client key")
+        rotate(c, "a", material)
         control("a", True)
         assert wait("a", enqueue(c, "a", "one")) == "applied"
         assert quiescent(control("a", False)) == "quiescent"
@@ -530,16 +517,13 @@ def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls):
             ("expired-client.crt", "client.key"),
             ("wrong-client.crt", "wrong-client.key"),
         ):
-            bad = json.loads(json.dumps(document))
+            bad = {"auth": "none", "ca_certificate": security_a["ca_certificate"]}
             if cert:
-                bad["credentials"]["a"]["client_certificate"] = (tls / cert).read_text()
-                bad["credentials"]["a"]["client_key"] = (tls / key).read_text()
-            else:
-                bad["credentials"]["a"].pop("client_certificate", None)
-                bad["credentials"]["a"].pop("client_key", None)
-            creds.write_text(json.dumps(bad))
-            creds.chmod(0o600)
-            c.execute("SELECT redis_async.reload_credentials()")
+                bad.update(
+                    client_certificate=(tls / cert).read_text(),
+                    client_key=(tls / key).read_text(),
+                )
+            rotate(c, "a", bad)
             control("a", True)
             ticket = enqueue(c, "a", "one")
             eventually(lambda: q("SELECT failures FROM redis_async.stats('a')") > 0)
@@ -552,16 +536,13 @@ def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls):
             )
             assert wait("b", enqueue(c, "b", "one")) == "applied"
             assert quiescent(control("a", False)) == "quiescent"
-            creds.write_text(json.dumps(document))
-            creds.chmod(0o600)
-            c.execute("SELECT redis_async.reload_credentials()")
+            rotate(c, "a", material)
             control("a", True)
             assert wait("a", ticket) == "applied"
             assert quiescent(control("a", False)) == "quiescent"
     finally:
+        redis(0, "CONFIG", "SET", "requirepass", security_a["password"])
         redis(0, "CONFIG", "SET", "tls-auth-clients", "no")
-        creds.write_bytes(original)
-        creds.chmod(0o600)
-        c.execute("SELECT redis_async.reload_credentials()")
+        rotate(c, "a", security_a)
         control("a", True)
     assert wait("a", enqueue(c, "a", "one")) == "applied"

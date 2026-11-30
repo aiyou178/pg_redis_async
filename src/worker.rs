@@ -1,4 +1,4 @@
-use super::{DATABASES, REG, SECRETS, Slot, WORKERS, db_oid, proc_slot};
+use super::{DATABASES, REG, Slot, WORKERS, db_oid, proc_slot};
 use crate::{
     delivery::{self, Failure, Material, Pool, Target},
     io::{Io, Job, Reply, TaskHandle},
@@ -421,7 +421,6 @@ struct Settings {
     desired: String,
     generation: i64,
     sealed: i64,
-    reload: i64,
     targets: Vec<Target>,
 }
 struct Pending {
@@ -436,8 +435,6 @@ struct Pending {
 }
 struct Peer {
     generation: i64,
-    reload: i64,
-    digest: String,
     material: Result<Material, ()>,
     pool: Option<Pool>,
     jobs: HashMap<u64, TaskHandle>,
@@ -452,8 +449,6 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             generation: -1,
-            reload: -1,
-            digest: String::new(),
             material: Err(()),
             pool: None,
             jobs: HashMap::new(),
@@ -664,7 +659,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     if exists != Some(true) {
         return;
     }
-    let valid=tx(||Spi::get_one::<bool>("SELECT (redis_async._settings()->>'schema_abi')::integer=2 AND NOT EXISTS(SELECT FROM pg_roles r WHERE (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication) AND pg_has_role(current_user,r.oid,'MEMBER')) AND pg_try_advisory_lock(1970651250,0)").unwrap()).flatten();
+    let valid=tx(||Spi::get_one::<bool>("SELECT (redis_async._settings()->>'schema_abi')::integer=3 AND NOT EXISTS(SELECT FROM pg_catalog.pg_roles r WHERE pg_has_role(current_user,r.oid,'MEMBER') AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR has_any_column_privilege(r.oid,to_regclass('redis_async.destination_security'),'SELECT'))) AND pg_try_advisory_lock(1970651250,0)").unwrap()).flatten();
     if valid != Some(true) {
         warn_limited(
             "database qualification failed: schema ABI, role privileges or sender ownership",
@@ -702,11 +697,7 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
     let mut partitioned = cleaned;
     let mut metered = Instant::now();
     loop {
-        if sighup() {
-            for p in peers.values_mut() {
-                p.reload = -1;
-            }
-        }
+        sighup();
         if io.is_finished() {
             hot.qualified.store(false, Ordering::Release);
             warn_limited("network runtime stopped; sender exits with unconfirmed work queued");
@@ -731,12 +722,11 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             }
             continue;
         };
-        if cfg.schema_abi != 2
+        if cfg.schema_abi != 3
             || cfg.targets.len() > 16
             || !matches!(cfg.desired.as_str(), "active" | "paused" | "stopped")
             || cfg.generation < 1
             || !(0..=cfg.generation).contains(&cfg.sealed)
-            || cfg.reload < 0
             || cfg.targets.iter().any(|t| !t.valid())
             || cfg
                 .targets
@@ -781,7 +771,6 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             cfg.targets.rotate_left(rotation % count);
             rotation = rotation.wrapping_add(1);
         }
-        let path = SECRETS.get().and_then(|v| v.into_string().ok());
         let mut due_work = false;
         let mut deferred_until: Option<Instant> = None;
         let competing = cfg
@@ -875,6 +864,12 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             };
             let p = peers.entry(t.name.clone()).or_default();
             p.slot = Some(t.slot);
+            if p.generation != t.generation || (!t.security_configured && p.material.is_ok()) {
+                p.reset(&mut pending);
+                p.defer = None;
+                p.material = Err(());
+                p.generation = t.generation;
+            }
             if let Some(at) = p.defer
                 && Instant::now() < at
             {
@@ -883,42 +878,6 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
                 continue;
             }
             p.defer = None;
-            if p.generation != t.generation || p.reload != cfg.reload {
-                let (m, digest) = match delivery::material(t, path.as_deref()) {
-                    Ok((m, d)) => (Ok(m), d),
-                    Err(_) => (Err(()), "invalid".into()),
-                };
-                if p.generation != t.generation || digest != p.digest {
-                    p.reset(&mut pending);
-                }
-                if digest != p.digest && (t.cred.is_some() || t.ca.is_some()) {
-                    let updated = tx(|| {
-                        Spi::get_one_with_args::<bool>(
-                            "SELECT redis_async._secret_update($1)",
-                            &[JsonB(json!({"t":t.name,"g":t.generation,"digest":digest})).into()],
-                        )
-                        .unwrap()
-                    })
-                    .flatten()
-                        == Some(true);
-                    if !updated {
-                        warn_target(&t.name, "secret_commit_deferred");
-                        p.delay();
-                        continue;
-                    }
-                    // Cache only after the PG generation/digest update committed.
-                    p.digest = digest;
-                    p.material = m;
-                    p.reload = cfg.reload;
-                    p.generation = -1;
-                    progress = true;
-                    continue;
-                }
-                p.material = m;
-                p.digest = digest;
-                p.reload = cfg.reload;
-                p.generation = t.generation;
-            }
             if !t.active && t.sealed == t.generation {
                 p.reset(&mut pending);
                 flying(t, false);
@@ -953,6 +912,11 @@ pub extern "C-unwind" fn redis_async_sender(arg: pg_sys::Datum) {
             if p.pool.is_none() {
                 if !p.jobs.is_empty() {
                     continue;
+                }
+                if t.security_configured && p.material.is_err() {
+                    p.material = tx(|| crate::destination::read_material(t))
+                        .flatten()
+                        .ok_or(());
                 }
                 let Ok(m) = p.material.clone() else {
                     let mut j = base(t, 0);

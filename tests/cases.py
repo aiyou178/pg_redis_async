@@ -23,6 +23,7 @@ def extra(
     q,
     configure_allow,
     pgctl,
+    security_b,
 ):
     for k in ("script", "expired", "json"):
         put(k, "value")
@@ -218,4 +219,4 @@ def extra(
         )
         from topology import topology
 
-        topology(fresh, connect, redis, relay, pgctl)
+        topology(fresh, connect, redis, relay, pgctl, security_b)

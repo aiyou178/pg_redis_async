@@ -1,5 +1,7 @@
 """R22 transaction races in a private, unallowlisted database. Not test results."""
 
+from destinations import add
+
 import concurrent.futures
 from pathlib import Path
 
@@ -149,10 +151,7 @@ def run(connect):
         with isolated() as c:
             c.execute("CREATE EXTENSION pg_redis_async")
             for name in ("a", "b"):
-                c.execute(
-                    "SELECT redis_async.configure_target(%s,%s)",
-                    (name, name + ".invalid"),
-                )
+                add(c, name, name + ".invalid")
             c.execute(Path(__file__).with_name("consumer.sql").read_text())
             speculative_eviction(c, isolated)
             final_limits(c, isolated)

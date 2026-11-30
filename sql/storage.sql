@@ -46,9 +46,8 @@ CREATE TABLE redis_async.database_control (
   desired text NOT NULL DEFAULT 'paused' CHECK (desired IN ('active', 'paused', 'stopped')),
   generation bigint NOT NULL DEFAULT 1,
   sealed bigint NOT NULL DEFAULT 0,
-  schema_abi integer NOT NULL DEFAULT 2,
-  fence_started text NOT NULL DEFAULT lpad((extract(epoch FROM clock_timestamp())*1000000)::bigint::text,20,'0') || ':' || gen_random_uuid()::text,
-  reload_generation bigint NOT NULL DEFAULT 0
+  schema_abi integer NOT NULL DEFAULT 3,
+  fence_started text NOT NULL DEFAULT lpad((extract(epoch FROM clock_timestamp())*1000000)::bigint::text,20,'0') || ':' || gen_random_uuid()::text
 );
 
 INSERT INTO redis_async.database_control DEFAULT VALUES; CREATE TABLE redis_async.target (
@@ -58,8 +57,8 @@ INSERT INTO redis_async.database_control DEFAULT VALUES; CREATE TABLE redis_asyn
   db integer NOT NULL CHECK (db >= 0),
   tls text NOT NULL CHECK (tls IN ('verify_full', 'disabled')),
   server_name text NOT NULL,
-  cred text CHECK (cred ~ '^[A-Za-z0-9_.-]{1,64}$'),
-  ca text CHECK (ca ~ '^[A-Za-z0-9_.-]{1,64}$'),
+  auth_mode text NOT NULL CHECK (auth_mode IN ('none','acl','password','unresolved')),
+  requires_tls_material boolean NOT NULL,
   retired boolean NOT NULL DEFAULT FALSE,
   retirement_reason text,
   min_pool_size integer NOT NULL DEFAULT 1,
@@ -75,7 +74,14 @@ INSERT INTO redis_async.database_control DEFAULT VALUES; CREATE TABLE redis_asyn
   batch_keys integer NOT NULL DEFAULT 32 CHECK(batch_keys BETWEEN 1 AND 128 AND batch_keys<=batch_rows),
   noop_verify_fence boolean NOT NULL DEFAULT false,
   CHECK (min_pool_size >= 0 AND max_pool_size BETWEEN 1 AND 32 AND min_pool_size <= max_pool_size),
-  CHECK (tls != 'disabled' OR ca IS NULL)
+  CHECK (tls != 'disabled' OR NOT requires_tls_material)
+);
+
+-- Only nonsecret requirements are dumpable. An explicit bare `none` can be
+-- reconstructed by the target trigger without inventing a password or CA.
+CREATE TABLE redis_async.destination_security (
+  target text PRIMARY KEY REFERENCES redis_async.target(name),
+  material text COLLATE "C" NOT NULL
 );
 
 -- Empty means defaults; only explicit policy rows are dumped, avoiding a
@@ -106,7 +112,6 @@ CREATE TABLE redis_async.runtime (
   last_ack timestamptz,
   last_dispatch timestamptz,
   event_errors bigint NOT NULL DEFAULT 0,
-  secret_digest text,
   resync_required boolean NOT NULL DEFAULT false,
   cache_bootstrap text,
   config_errors bigint NOT NULL DEFAULT 0,
@@ -331,6 +336,9 @@ BEGIN
         target = NEW.name) THEN
       RAISE EXCEPTION 'active target limit (16) exceeded';
     END IF;
+  END IF;
+  IF NOT NEW.retired AND NEW.auth_mode='none' AND NOT NEW.requires_tls_material THEN
+    INSERT INTO destination_security(target,material) VALUES(NEW.name,'{"auth": "none"}');
   END IF;
   PERFORM
     _init_budget (NEW.name, 65536);

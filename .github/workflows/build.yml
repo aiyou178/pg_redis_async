@@ -93,8 +93,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/previous
-          gh release download v0.0.1 --repo "$GITHUB_REPOSITORY" \
-            --pattern 'postgresql-${{ matrix.pg }}-pg-redis-async_0.0.1_${{ matrix.arch }}.deb' \
+          gh release download v0.0.2 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'postgresql-${{ matrix.pg }}-pg-redis-async_0.0.2_${{ matrix.arch }}.deb' \
             --dir target/previous
           dpkg-deb --extract target/previous/*.deb target/previous-payload
       - name: Test the DEB payload with disposable services

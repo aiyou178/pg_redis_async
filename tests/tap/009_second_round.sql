@@ -4,7 +4,7 @@ SELECT no_plan();
 SELECT redis_async._quota_init() \gset
 SELECT (redis_async._shared_capacity()->>'database_quota_scopes_used')::int AS scopes \gset
 SAVEPOINT scope_created;
-SELECT redis_async.configure_target('rolled_scope','rolled-scope.invalid') \gset
+SELECT redis_async.add_destination('rolled_scope','{"host":"rolled-scope.invalid","security":{"auth":"none"}}') \gset
 SELECT is((redis_async._shared_capacity()->>'database_quota_scopes_used')::int,:scopes+1,'a new target owns one provisional quota scope');
 SELECT ok(redis_async._quota_ready('rolled_scope'),'same-transaction admission can use the initialized scope');
 ROLLBACK TO scope_created;
@@ -13,7 +13,7 @@ DO $$
 BEGIN
  FOR i IN 1..64 LOOP
   BEGIN
-   PERFORM redis_async.configure_target('scope_abort_'||i,'scope-abort-'||i||'.invalid');
+   PERFORM redis_async.add_destination('scope_abort_'||i,jsonb_build_object('host','scope-abort-'||i||'.invalid','security','{"auth":"none"}'::jsonb));
    RAISE EXCEPTION 'scope rollback fixture' USING ERRCODE='ZX001';
   EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL;
   END;
@@ -21,7 +21,7 @@ BEGIN
 END
 $$;
 SELECT is((redis_async._shared_capacity()->>'database_quota_scopes_used')::int,:scopes,'repeated aborted names do not consume shared quota capacity');
-SELECT redis_async.configure_target('ledger','ledger.invalid') \gset
+SELECT redis_async.add_destination('ledger','{"host":"ledger.invalid","security":{"auth":"none"}}') \gset
 SELECT redis_async.register_projector('ledger','v1','demo.item_v1(text,jsonb)') \gset
 SELECT redis_async.configure_projector_policy('ledger',ARRAY[session_user]::regrole[],ARRAY['ledger'],ARRAY['demo:']) \gset
 SELECT redis_async.activate_projector('ledger','v1') \gset

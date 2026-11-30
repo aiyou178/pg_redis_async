@@ -1,7 +1,7 @@
 BEGIN;
 SELECT no_plan();
 SELECT is((SELECT array_agg(c::regclass::text ORDER BY c::regclass::text) FROM pg_extension,unnest(extconfig)c WHERE extname='pg_redis_async'),ARRAY['redis_async.access_policy','redis_async.policy','redis_async.projector','redis_async.projector_version','redis_async.quota_policy','redis_async.retention_policy','redis_async.script','redis_async.security_policy','redis_async.target'],'logical dump includes exactly portable configuration');
-SELECT redis_async.configure_target('accounting','accounting.invalid') \gset
+SELECT redis_async.add_destination('accounting','{"host":"accounting.invalid","security":{"auth":"none"}}') \gset
 SELECT ok(redis_async._quota_ready('accounting'),'configuration initializes a new scope before business DML');
 SELECT is((SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation IN('redis_async.outbox_active'::regclass,'redis_async.dirty_set'::regclass,'redis_async.receipt_terminal'::regclass) AND mode='ShareRowExclusiveLock'),0::bigint,'initialization holds no transaction-long queue write barrier');
 SELECT redis_async.register_projector('accounting','v1','demo.item_v1(text,jsonb)') \gset
