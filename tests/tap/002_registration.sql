@@ -18,9 +18,9 @@ SELECT throws_ok($$SELECT redis_async.activate_projector('item','missing')$$, '2
 SELECT throws_ok($$SELECT redis_async.configure_projector_policy('item',ARRAY['app']::regrole[],ARRAY['missing'],ARRAY['demo:'])$$, 'P0001', NULL, 'admission policy requires explicit known targets');
 SELECT throws_ok($$SELECT redis_async.configure_projector_policy('item',ARRAY['app']::regrole[],ARRAY['a'],ARRAY['__pg_redis_async:'])$$, 'P0001', NULL, 'policy cannot admit reserved fence keys');
 SELECT throws_ok($$SELECT redis_async.enqueue('missing','item','key')$$, 'P0001', 'unknown or retired target', 'enqueue never falls back to a different target');
-SELECT throws_ok($$SELECT redis_async.enqueue_batch('a','item','{}')$$, 'P0001', 'expected 1..1024 keys', 'batch requires at least one key');
-SELECT throws_ok($$SELECT redis_async.enqueue_batch('a','item',ARRAY[NULL]::text[])$$, 'P0001', 'invalid logical key size', 'null key is rejected');
-SELECT throws_ok($$SELECT redis_async.enqueue('a','item',repeat('x',1025))$$, 'P0001', 'invalid logical key size', 'logical key size is bounded');
+SELECT throws_ok($$SELECT redis_async.enqueue_batch('a','item','{}')$$, 'P0001', 'expected 1..1024 valid keys', 'batch requires at least one key');
+SELECT throws_ok($$SELECT redis_async.enqueue_batch('a','item',ARRAY[NULL]::text[])$$, 'P0001', 'expected 1..1024 valid keys', 'null key is rejected');
+SELECT throws_ok($$SELECT redis_async.enqueue('a','item',repeat('x',1025))$$, 'P0001', 'expected 1..1024 valid keys', 'logical key size is bounded');
 SELECT throws_ok($$SELECT redis_async.configure_limits('[]')$$, 'P0001', NULL, 'limits must be an object');
 SELECT throws_ok($$SELECT redis_async.configure_limits('{"active_rows":0}')$$, 'P0001', NULL, 'hard limits must be positive');
 SELECT throws_ok($$SELECT redis_async.configure_limits('{"unknown":1}')$$, 'P0001', NULL, 'unknown limit keys are rejected');

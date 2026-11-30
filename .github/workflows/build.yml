@@ -54,7 +54,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-client-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
             postgresql-${{ matrix.pg }}-pgtap \
-            build-essential pkg-config clang-18 libclang-18-dev llvm-18-dev openssl
+            build-essential pkg-config clang-18 libclang-18-dev llvm-18-dev openssl libnss-wrapper
           echo '/usr/lib/postgresql/${{ matrix.pg }}/bin' >> "$GITHUB_PATH"
           "$PG_CONFIG" --version
           python3 scripts/postgres.py "$PG_CONFIG"
@@ -71,6 +71,7 @@ jobs:
       - name: Check source
         run: |
           cargo fmt --all --check
+          cargo test --locked --no-default-features --features pg${{ matrix.pg }} --test native -- --test-threads=1
           cargo clippy --locked --no-default-features --features pg${{ matrix.pg }} --all-targets -- -D warnings
           uvx --from ruff==0.14.6 ruff check tests scripts
           uvx --from ruff==0.14.6 ruff format --check tests scripts
@@ -86,6 +87,16 @@ jobs:
           scripts/package.sh target/package dist
           # Check DEB installation paths and metadata without modifying the host.
           dpkg-deb --contents dist/*.deb
+      - name: Fetch the previous package for offline upgrade acceptance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p target/previous
+          gh release download v0.0.1 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'postgresql-${{ matrix.pg }}-pg-redis-async_0.0.1_${{ matrix.arch }}.deb' \
+            --dir target/previous
+          dpkg-deb --extract target/previous/*.deb target/previous-payload
       - name: Test the DEB payload with disposable services
         shell: bash
         run: |
@@ -93,7 +104,14 @@ jobs:
           dpkg-deb --extract dist/*.deb target/deb-payload
           set -o pipefail
           uv run --script tests/integration.py --package target/deb-payload \
-            --redis-image redis:8.12.0-alpine 2>&1 | tee acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
+            --redis-image redis:8.12.0-alpine --upgrade-from target/previous-payload 2>&1 | tee acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
+      - name: Exercise Redis 6.0 command compatibility
+        if: matrix.pg == 18 && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -o pipefail
+          uv run --script tests/integration.py --package target/deb-payload \
+            --redis-image redis:8.12.0-alpine --redis-image-b redis:6.0.20-alpine 2>&1 | tee acceptance-redis60.log
       - name: Upload packages and target bundle
         uses: actions/upload-artifact@v7
         with:
@@ -108,4 +126,6 @@ jobs:
         with:
           name: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}
           if-no-files-found: ignore
-          path: acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
+          path: |
+            acceptance-pg${{ matrix.pg }}-${{ matrix.arch }}.log
+            acceptance-redis60.log

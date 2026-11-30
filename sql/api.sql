@@ -6,6 +6,7 @@ CREATE FUNCTION redis_async.configure_target (name text, redis_host text, redis_
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   t redis_async.target;
 BEGIN
@@ -34,97 +35,38 @@ BEGIN
     $3,
     $4,
     $5,
-    coalesce($6, $2),
+    coalesce($6, lower($2)),
     $7,
     $8) THEN
       RAISE EXCEPTION 'target name already bound; use rotation or a new target';
     END IF;
     RETURN;
   END IF;
+  PERFORM _quota_init();
   INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
-    VALUES ($1, lower($2), $3, $4, $5, coalesce($6, $2), $7, $8);
+    VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
+  PERFORM _quota_scope_created($1);
+  PERFORM _quota_init($1);
 END
 $$;
 
-CREATE FUNCTION redis_async._control (t text, a text)
-  RETURNS redis_async.control_token
-  LANGUAGE plpgsql
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  d database_control;
-  g bigint;
+CREATE FUNCTION redis_async._control(t text,a text) RETURNS redis_async.control_token LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE d database_control; g bigint; offline boolean;
 BEGIN
-  PERFORM
-    _track (
-      CASE WHEN a = 'start' THEN
-        '@start'
-      ELSE
-        '@control'
-      END, 0);
-  SELECT
-    *
-  INTO
-    d
-  FROM
-    database_control
-  FOR UPDATE;
-  IF t IS NULL THEN
-    IF a = 'enable' AND d.desired = 'stopped' THEN
-      RAISE EXCEPTION 'use request_worker_start';
-    END IF;
-    UPDATE
-      database_control
-    SET
-      desired = CASE a
-      WHEN 'stop' THEN
-        'stopped'
-      WHEN 'pause' THEN
-        'paused'
-      ELSE
-        'active'
-      END,
-      generation = generation + 1
-    RETURNING
-      generation
-    INTO
-      g;
-    UPDATE
-      runtime r
-    SET
-      generation = generation + 1,
-      retry_at = NULL
-    WHERE
-      slot IS NOT NULL;
-  ELSE
-    UPDATE
-      runtime r
-    SET
-      enabled = CASE a
-      WHEN 'enable' THEN
-        TRUE
-      WHEN 'pause' THEN
-        FALSE
-      ELSE
-        enabled
-      END,
-      generation = generation + 1,
-      retry_at = NULL
-    WHERE
-      r.target = t
-      AND slot IS NOT NULL
-    RETURNING
-      generation
-    INTO
-      g;
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'unknown or retired target';
-    END IF;
-  END IF;
-  RETURN (d.instance, _database_oid(),
-    t,
-    g,
-    a);
+ PERFORM _track(CASE WHEN a='start' THEN '@start' ELSE '@control' END,0);
+ SELECT * INTO d FROM database_control FOR UPDATE;
+ offline:=NOT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND database=_database_oid() AND classid=1970651250::oid AND objid=0 AND objsubid=2 AND granted);
+ IF t IS NULL THEN
+  IF a='enable' AND d.desired='stopped' THEN RAISE EXCEPTION 'use request_worker_start';END IF;
+  UPDATE database_control SET desired=CASE a WHEN 'stop' THEN 'stopped' WHEN 'pause' THEN 'paused' ELSE 'active' END,generation=generation+1 RETURNING generation INTO g;
+  UPDATE runtime SET sealed=CASE WHEN a IN ('stop','pause') AND writer_epoch=sealed_epoch AND (sealed=generation OR offline) THEN generation+1 ELSE sealed END,generation=generation+1,retry_at=NULL WHERE slot IS NOT NULL;
+  IF a IN ('stop','pause') AND NOT EXISTS(SELECT FROM runtime WHERE sealed<>generation) THEN UPDATE database_control SET sealed=g;END IF;
+ ELSE
+  UPDATE runtime SET sealed=CASE WHEN a<>'enable' AND writer_epoch=sealed_epoch AND (sealed=generation OR offline) AND (NOT enabled OR a='pause') THEN generation+1 ELSE sealed END, enabled=CASE a WHEN 'enable' THEN true WHEN 'pause' THEN false ELSE enabled END,generation=generation+1,retry_at=NULL WHERE target=t AND slot IS NOT NULL RETURNING generation INTO g;
+  IF NOT FOUND THEN RAISE EXCEPTION 'unknown or retired target';END IF;
+ END IF;
+ RETURN ROW(d.instance,_database_oid(),t,g,a)::control_token;
 END
 $$;
 
@@ -184,6 +126,7 @@ CREATE FUNCTION redis_async.rotate_target_security (target text, credentials_ref
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   c control_token;
 BEGIN
@@ -208,6 +151,7 @@ CREATE FUNCTION redis_async.reload_credentials ()
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   g bigint;
 BEGIN
@@ -222,6 +166,51 @@ BEGIN
   INTO
     g;
   RETURN g;
+END
+$$;
+
+-- Pool bounds are mutable settings, separate from immutable endpoint identity.
+CREATE FUNCTION redis_async.set_target_pool (target text, min_pool_size integer, max_pool_size integer)
+  RETURNS redis_async.control_token
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, redis_async, pg_temp
+  AS $$
+#variable_conflict use_column
+DECLARE
+  t redis_async.target;
+  d database_control;
+BEGIN
+  IF $1 IS NULL OR $2 IS NULL OR $3 IS NULL OR $2 < 0 OR $3 NOT BETWEEN 1 AND 32 OR $2 > $3 THEN
+    RAISE EXCEPTION 'pool bounds require 0 <= min <= max <= 32 and max >= 1';
+  END IF;
+  PERFORM _track ('@control', 0);
+  SELECT * INTO d FROM database_control FOR UPDATE;
+  SELECT * INTO t FROM redis_async.target a WHERE a.name=$1 AND NOT a.retired;
+  IF NOT FOUND THEN RAISE EXCEPTION 'unknown or retired target'; END IF;
+  IF t.min_pool_size=$2 AND t.max_pool_size=$3 THEN
+    RETURN ROW(d.instance, _database_oid(), $1, (SELECT generation FROM runtime r WHERE r.target=$1), 'pool')::redis_async.control_token;
+  END IF;
+  UPDATE redis_async.target a SET max_inflight_batches=least(max_inflight_batches,$3), min_pool_size=$2, max_pool_size=$3 WHERE a.name=$1;
+  RETURN _control ($1, 'pool');
+END
+$$;
+
+CREATE FUNCTION redis_async.set_retention (applied interval, retired interval)
+  RETURNS void
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, redis_async, pg_temp
+  AS $$
+#variable_conflict use_column
+BEGIN
+  IF $1 IS NULL OR $2 IS NULL OR NOT isfinite($1) OR NOT isfinite($2) OR $1 <= interval '0' OR $2 <= interval '0' OR extract(year FROM $1) <> 0 OR extract(month FROM $1) <> 0 OR extract(year FROM $2) <> 0 OR extract(month FROM $2) <> 0 THEN
+    RAISE EXCEPTION 'retention intervals must be positive, finite and have no calendar months';
+  END IF;
+  PERFORM _track ('@control', 0);
+  PERFORM FROM database_control FOR UPDATE;
+  INSERT INTO retention_policy (singleton, applied, retired) VALUES (TRUE, make_interval(secs => extract(epoch FROM $1)::double precision), make_interval(secs => extract(epoch FROM $2)::double precision))
+    ON CONFLICT (singleton) DO UPDATE SET applied=EXCLUDED.applied, retired=EXCLUDED.retired;
 END
 $$;
 
@@ -249,6 +238,7 @@ CREATE FUNCTION redis_async.register_script (name text, version text, source tex
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   h text;
 BEGIN
@@ -270,6 +260,7 @@ CREATE FUNCTION redis_async.register_projector (name text, version text, functio
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   f record;
 BEGIN
@@ -285,7 +276,7 @@ BEGIN
     JOIN pg_namespace n ON n.oid = p.pronamespace
   WHERE
     p.oid = $3;
-  IF $1 IS NULL OR $1 !~ '^[a-z][a-z0-9_]{0,47}$' OR $2 IS NULL OR $2 !~ '^[[:alnum:]_.-]{1,48}$' OR NOT pg_has_role(SESSION_USER, f.proowner, 'USAGE') OR f.prokind != 'f' OR f.provolatile != 's' OR f.prosecdef OR f.proretset OR f.proargtypes != '25 3802'::oidvector OR f.prorettype != 'jsonb'::regtype OR f.nspname LIKE 'pg_temp%' OR f.nspname IN ('pg_catalog', 'redis_async') THEN
+  IF $1 IS NULL OR $1 !~ '^[a-z][a-z0-9_]{0,47}$' OR $2 IS NULL OR $2 !~ '^[[:alnum:]_.-]{1,48}$' OR NOT pg_has_role(SESSION_USER, f.proowner, 'USAGE') OR f.prokind != 'f' OR f.provolatile != 's' OR f.prosecdef OR f.proretset OR f.proargtypes != '25 3802'::oidvector OR f.prorettype != 'jsonb'::regtype OR f.nspname LIKE 'pg_temp%' OR f.nspname IN ('pg_catalog', 'redis_async') OR NOT EXISTS(SELECT FROM unnest(f.proconfig) c WHERE c LIKE 'search_path=%' AND c !~ '(\$user|pg_temp)') THEN
     RAISE EXCEPTION 'expected versioned STABLE invoker (text,jsonb) -> jsonb function in a consumer schema';
   END IF;
   IF $4 IS NULL OR cardinality($4) > 32 OR EXISTS (
@@ -306,8 +297,8 @@ BEGIN
       s.name || '@' || s.version = i)) THEN
     RAISE EXCEPTION 'invalid capability or script reference';
   END IF;
-  INSERT INTO projector_version
-    VALUES ($1, $2, format('%I.%I(text,jsonb)', f.nspname, f.proname), encode(sha256 (convert_to(pg_get_functiondef($3), 'UTF8')), 'hex'), $4, $5);
+  INSERT INTO projector_version(name,version,signature,digest,capabilities,scripts)
+    VALUES ($1, $2, format('%I.%I(text,jsonb)', f.nspname, f.proname), _projector_digest($3), $4, $5);
   INSERT INTO projector (name)
     VALUES ($1)
   ON CONFLICT
@@ -321,6 +312,7 @@ CREATE FUNCTION redis_async.configure_projector_policy (name text, allowed_roles
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   pid uuid;
 BEGIN
@@ -342,7 +334,7 @@ BEGIN
   PERFORM
     _track ('@control', 0);
   INSERT INTO POLICY (projector, roles, targets, prefixes)
-    VALUES ($1, $2, $3, $4)
+    VALUES ($1, ARRAY(SELECT r.rolname::text FROM unnest($2) x JOIN pg_roles r ON r.oid=x::oid), $3, $4)
   RETURNING
     id
   INTO
@@ -365,6 +357,7 @@ CREATE FUNCTION redis_async.activate_projector (name text, version text)
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 BEGIN
   PERFORM
     _track ('@control', 0);
@@ -383,165 +376,42 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION redis_async.configure_limits (limits jsonb, target text DEFAULT NULL)
-  RETURNS void
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  k text;
-  n bigint;
-  col text;
+CREATE FUNCTION redis_async.configure_limits(limits jsonb,target text DEFAULT NULL) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE q quota_policy;
 BEGIN
-  IF jsonb_typeof($1) IS DISTINCT FROM 'object' OR $1 = '{}' OR ($2 IS NOT NULL AND NOT EXISTS (
-    SELECT
-    FROM
-      target t
-    WHERE
-      t.name = $2 AND NOT retired)) THEN
-    RAISE EXCEPTION 'invalid budget scope or limits';
-  END IF;
-  PERFORM
-    _track ('@control', 0);
-  FOR k IN
-  SELECT
-    jsonb_object_keys($1)
-    LOOP
-      col := CASE k
-      WHEN 'active_rows' THEN
-        'max_rows'
-      WHEN 'active_bytes' THEN
-        'max_bytes'
-      WHEN 'terminal_rows' THEN
-        'max_terminal'
-      WHEN 'terminal_bytes' THEN
-        'max_terminal_bytes'
-      END;
-      IF col IS NULL OR jsonb_typeof($1 -> k) != 'number' OR ($1 ->> k) !~ '^[1-9][0-9]{0,14}$' THEN
-        RAISE EXCEPTION 'unknown or invalid hard limit';
-      END IF;
-      n := ($1 ->> k)::bigint;
-      EXECUTE format('UPDATE redis_async.budget SET %I=$1/16+CASE WHEN bucket<$1%%16 THEN 1 ELSE 0 END WHERE scope=$2', col)
-      USING n, coalesce($2, '');
-    END LOOP;
+ IF $1 IS NULL OR jsonb_typeof($1)<>'object' OR $1='{}'::jsonb OR EXISTS(SELECT FROM jsonb_each($1) e WHERE key NOT IN ('active_rows','active_bytes','terminal_rows','terminal_bytes') OR value::text !~ '^[1-9][0-9]{0,14}$') THEN RAISE EXCEPTION 'unknown or invalid hard limit';END IF;
+ IF $1 ? 'terminal_bytes' AND ($1->>'terminal_bytes')::bigint<256 THEN RAISE EXCEPTION 'terminal_bytes must be at least 256';END IF;
+ -- Serialize before reading/merging, including a previously absent policy.
+ -- An UPSERT alone can overwrite a concurrent update to another field using
+ -- the stale _limits snapshot. Ordinary admission never takes this row lock.
+ PERFORM FROM database_control FOR UPDATE;
+ IF $2 IS NOT NULL AND NOT EXISTS(SELECT FROM redis_async.target t WHERE t.name=$2 AND NOT retired) THEN RAISE EXCEPTION 'unknown target';END IF;
+ PERFORM _quota_init(coalesce($2,''));
+ SELECT * INTO q FROM _limits(coalesce($2,''));
+ INSERT INTO quota_policy(scope,active_rows,active_bytes,terminal_rows,terminal_bytes,overflow,minimum_retention)
+ VALUES(q.scope,coalesce(($1->>'active_rows')::bigint,q.active_rows),coalesce(($1->>'active_bytes')::bigint,q.active_bytes),coalesce(($1->>'terminal_rows')::bigint,q.terminal_rows),coalesce(($1->>'terminal_bytes')::bigint,q.terminal_bytes),q.overflow,q.minimum_retention)
+ ON CONFLICT(scope) DO UPDATE SET active_rows=excluded.active_rows,active_bytes=excluded.active_bytes,terminal_rows=excluded.terminal_rows,terminal_bytes=excluded.terminal_bytes RETURNING * INTO q;
+ PERFORM _quota_limits(q.scope,q.active_rows,q.active_bytes,least(q.terminal_rows,q.terminal_bytes/256));
 END
 $$;
 
-CREATE FUNCTION redis_async._reserve (s text, c integer)
-  RETURNS integer
-  LANGUAGE plpgsql
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  b integer;
-BEGIN
-  SELECT
-    q.bucket
-  INTO
-    b
-  FROM
-    budget q
-  WHERE
-    q.scope = s
-    AND active < max_rows
-    AND bytes + c <= max_bytes
-    AND reserved < max_terminal
-    AND (reserved + 1) * 256 <= max_terminal_bytes
-  ORDER BY
-    ((q.bucket - (pg_backend_pid() % 16) + 16) % 16)
-  LIMIT 1
-  FOR UPDATE
-    SKIP LOCKED;
-  IF b IS NULL THEN
-    RAISE EXCEPTION 'queue budget exhausted or reserved by concurrent writers'
-      USING ERRCODE = '53000';
-  END IF;
-  UPDATE
-    budget
-  SET
-    active = active + 1,
-    bytes = bytes + c,
-    reserved = reserved + 1
-  WHERE
-    scope = s
-    AND bucket = b;
-  RETURN b;
-END
-$$;
 
-CREATE FUNCTION redis_async.enqueue_batch (target text, projector text, logical_keys text[])
-  RETURNS redis_async.receipt[]
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-DECLARE
-  p redis_async.projector;
-  k text;
-  n bigint;
-  c integer;
-  d integer;
-  b integer;
-  result receipt[] := '{}';
-  who oid := SESSION_USER::regrole;
+
+CREATE FUNCTION redis_async.enqueue_batch(target text,projector text,logical_keys text[]) RETURNS redis_async.receipt[] LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE p redis_async.projector; who oid:=_actor(); result receipt[]; r receipt; c bigint;
 BEGIN
-  IF coalesce(cardinality($3), 0)
-    NOT BETWEEN 1 AND 1024 OR array_ndims($3) != 1 THEN
-    RAISE EXCEPTION 'expected 1..1024 keys';
-  END IF;
-  PERFORM
-  FROM
-    target t
-  WHERE
-    t.name = $1
-    AND NOT retired
-  FOR KEY SHARE;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'unknown or retired target';
-  END IF;
-  SELECT
-    v.*
-  INTO
-    p
-  FROM
-    projector v
-    JOIN POLICY z ON z.id = v.policy
-  WHERE
-    v.name = $2
-    AND v.version IS NOT NULL
-    AND $1 = ANY (z.targets)
-    AND EXISTS (
-      SELECT
-      FROM
-        pg_roles r
-      WHERE
-        r.oid = ANY (z.roles::oid[])
-        AND pg_has_role(who, r.oid, 'USAGE'))
-          FOR SHARE OF v;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'projector or target not authorized'
-      USING ERRCODE = '42501';
-  END IF;
-  FOREACH k IN ARRAY $3 LOOP
-    IF k IS NULL OR octet_length(k)
-      NOT BETWEEN 1 AND 1024 THEN
-      RAISE EXCEPTION 'invalid logical key size';
-    END IF;
-    c := 512 + octet_length(k);
-    d := _reserve ('', c);
-    b := _reserve ($1, c);
-    INSERT INTO outbox_active (target, projector, version, revision, policy, logical_key, owner_role, cost, db_bucket, target_bucket)
-        VALUES ($1, $2, p.version, p.revision, p.policy, k, who, c, d, b)
-      RETURNING
-        seq
-      INTO
-        n;
-    PERFORM
-      _track ($1, n);
-    result := array_append(result, ROW ($1, n)::receipt);
-  END LOOP;
-  RETURN result;
+ IF coalesce(cardinality($3),0) NOT BETWEEN 1 AND 1024 OR array_ndims($3)<>1 OR EXISTS(SELECT FROM unnest($3) k WHERE k IS NULL OR octet_length(k) NOT BETWEEN 1 AND 1024) THEN RAISE EXCEPTION 'expected 1..1024 valid keys';END IF;
+ LOCK TABLE outbox_active,dirty_set IN ROW EXCLUSIVE MODE;
+ SELECT * INTO p FROM _admission($1,$2,who);
+ PERFORM _quota_init($1);
+ SELECT sum(512+octet_length(k)) INTO c FROM unnest($3) k;
+ IF NOT _admit($1,cardinality($3),c,cardinality($3)) THEN RETURN '{}'::receipt[];END IF;
+ WITH added AS(INSERT INTO outbox_active(target,projector,version,revision,policy,logical_key,owner_role,cost)
+ SELECT $1,$2,p.version,p.revision,p.policy,k,who,512+octet_length(k) FROM unnest($3) WITH ORDINALITY x(k,n) ORDER BY n RETURNING target,seq)
+ SELECT array_agg(ROW(target,seq)::receipt ORDER BY seq) INTO result FROM added;
+ FOREACH r IN ARRAY result LOOP PERFORM _track(r.target,r.seq);END LOOP;RETURN result;
 END
 $$;
 
@@ -561,6 +431,7 @@ CREATE FUNCTION redis_async.transaction_receipts (targets text[])
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 BEGIN
   IF coalesce(cardinality($1), 0)
     NOT BETWEEN 1 AND 1024 OR EXISTS (
@@ -597,6 +468,7 @@ CREATE FUNCTION redis_async._check_receipts (r redis_async.receipt[])
   LANGUAGE plpgsql
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 BEGIN
   IF coalesce(cardinality(r), 0)
     NOT BETWEEN 1 AND 1024 OR array_ndims(r) != 1 OR EXISTS (
@@ -616,16 +488,17 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION redis_async.receipt_status (receipts redis_async.receipt[])
+CREATE FUNCTION redis_async._receipt_status (receipts redis_async.receipt[])
   RETURNS SETOF redis_async.receipt_state
   LANGUAGE plpgsql
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   item record;
-  who oid := SESSION_USER::regrole;
-  can_read boolean := coalesce(pg_has_role(who, to_regrole('redis_async_reader'), 'USAGE'), FALSE)
+  who oid := _actor();
+  can_read boolean := EXISTS(SELECT FROM access_policy p JOIN pg_roles r ON r.rolname=p.role_name WHERE p.read_all AND pg_has_role(who,r.oid,'USAGE'))
   OR (
     SELECT
       rolsuper
@@ -634,9 +507,11 @@ DECLARE
     WHERE
       oid = who);
 BEGIN
-  PERFORM
-    _check_receipts ($1);
-  FOR item IN
+  PERFORM _receipt_lookup();
+  -- A wait can span ATTACH PARTITION. Replan this fixed lookup each time:
+  -- a cached empty/older partition tree can otherwise omit a new proof even
+  -- after the same snapshot sees its outbox deletion. Values stay bound.
+  FOR item IN EXECUTE $receipt_lookup$
   SELECT
     x.target,
     x.seq,
@@ -678,9 +553,10 @@ BEGIN
     x.seq)
 ORDER BY
   x.target,
-  x.seq LOOP
+  x.seq $receipt_lookup$ USING $1 LOOP
     IF item.owner_role IS NOT NULL AND item.owner_role <> who AND NOT can_read THEN
-      RAISE EXCEPTION 'receipt belongs to another role' USING ERRCODE = '42501';
+      IF coalesce((SELECT receipt_privacy FROM security_policy),'unknown')='error' THEN RAISE EXCEPTION 'receipt unavailable' USING ERRCODE='42501'; END IF;
+      item.status:='unknown';item.reason:='not_found';item.next_attempt_at:=NULL;
 END IF;
   RETURN NEXT ROW (item.target,
     item.seq,
@@ -691,26 +567,21 @@ END LOOP;
 END
 $$;
 
-CREATE FUNCTION redis_async._wait_begin (ms int)
-  RETURNS bigint
-  LANGUAGE plpgsql
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
+CREATE FUNCTION redis_async.receipt_status(receipts redis_async.receipt[]) RETURNS SETOF redis_async.receipt_state
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,redis_async,pg_temp AS $$
 BEGIN
-  IF ms IS NULL OR ms NOT BETWEEN 0 AND 30000 OR current_setting('transaction_isolation')
-    NOT IN ('read committed', 'read uncommitted') THEN
-    RAISE EXCEPTION 'wait requires READ COMMITTED and timeout 0..30000 ms';
-  END IF;
-  IF NOT EXISTS (
-    SELECT
-    FROM
-      generate_series(0, 63) b
-    WHERE
-      pg_try_advisory_xact_lock(1970651251, b)
-    LIMIT 1) THEN
-RAISE EXCEPTION 'wait slots exhausted';
-END IF;
-  RETURN _monotonic_ms();
+ PERFORM _check_receipts($1);
+ RETURN QUERY SELECT * FROM _receipt_status($1);
+END
+$$;
+
+CREATE FUNCTION redis_async._wait_begin(ms integer) RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
+#variable_conflict use_column
+DECLARE b int;first_slot integer:=_ledger_slot()%64;
+BEGIN
+ IF ms IS NULL OR ms NOT BETWEEN 0 AND 30000 OR current_setting('transaction_isolation') NOT IN ('read committed','read uncommitted') THEN RAISE EXCEPTION 'wait requires READ COMMITTED and timeout 0..30000 ms';END IF;
+ FOR b IN 0..63 LOOP IF pg_try_advisory_xact_lock(1970651251,(first_slot+b)%64) THEN RETURN _monotonic_ms();END IF;END LOOP;
+ RAISE EXCEPTION 'wait slots exhausted';
 END
 $$;
 
@@ -720,8 +591,10 @@ CREATE FUNCTION redis_async.wait_synced (receipts redis_async.receipt[], timeout
   SECURITY DEFINER
   SET search_path = pg_catalog, redis_async, pg_temp
   AS $$
+#variable_conflict use_column
 DECLARE
   started bigint := _wait_begin ($2);
+  observed bigint;
   elapsed int;
   items receipt_state[];
   bad boolean;
@@ -735,7 +608,13 @@ BEGIN
       JOIN unnest($1) x USING (target, seq)) THEN
   RAISE EXCEPTION 'commit the enqueue transaction before waiting';
 END IF;
+  PERFORM _check_receipts($1);
+  IF $2>0 THEN
+    PERFORM _subscribe_receipts(array_agg(x.target ORDER BY ord),array_agg(x.seq ORDER BY ord))
+    FROM unnest($1) WITH ORDINALITY x(target,seq,ord);
+  END IF;
   LOOP
+    observed:=_receipt_generation();
     SELECT
       array_agg(s ORDER BY s.target, s.seq),
       bool_or(s.status IN ('dead', 'unknown', 'retired')),
@@ -745,9 +624,10 @@ END IF;
       bad,
       ok
     FROM
-      receipt_status ($1) s;
+      _receipt_status ($1) s;
     elapsed := (_monotonic_ms() - started)::integer;
     IF bad OR ok OR elapsed >= $2 THEN
+      IF $2>0 THEN PERFORM _unsubscribe_receipts();END IF;
       RETURN (
         CASE WHEN bad THEN
           'terminal'
@@ -760,7 +640,7 @@ END IF;
         elapsed);
     END IF;
     PERFORM
-      pg_sleep(least (10, $2 - elapsed) / 1000.0);
+      _wait_receipts(observed,least(1000,$2-elapsed));
   END LOOP;
 END
 $$;

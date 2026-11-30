@@ -20,7 +20,7 @@ BEGIN;
 SELECT redis_async.set_enabled('a',false)::text AS paused \gset
 SELECT throws_ok(format('SELECT redis_async.wait_quiescent(%L,0)',:'paused'), 'P0001', 'commit a matching pause/stop request first', 'pause confirmation must follow commit');
 COMMIT;
-SELECT is((redis_async.wait_quiescent(:'paused',0)).outcome, 'timeout', 'pause without a sender acknowledgement is pending');
+SELECT is((redis_async.wait_quiescent(:'paused',0)).outcome, 'quiescent', 'already sealed target stays paused without a sender');
 SELECT redis_async.set_enabled('a',true) \gset
 SELECT is((redis_async.wait_quiescent(:'paused',0)).outcome, 'superseded', 'new control generation supersedes an old token');
 SELECT redis_async.request_worker_stop()::text AS stopped \gset

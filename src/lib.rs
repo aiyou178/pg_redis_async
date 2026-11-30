@@ -8,18 +8,27 @@ use std::{
     time::Duration,
 };
 
+mod admission;
 mod delivery;
+mod io;
 mod plan;
+mod quota;
+mod receipts;
+mod shared;
 mod utility;
 mod worker;
 pgrx::pg_module_magic!(name, version);
 pgrx::extension_sql_file!("../sql/storage.sql", name = "storage", bootstrap);
-pgrx::extension_sql_file!("../sql/api.sql", name = "api", requires = ["storage"]);
+pgrx::extension_sql_file!("../sql/config.sql", name = "config", requires = ["storage"]);
+pgrx::extension_sql_file!("../sql/api.sql", name = "api", requires = ["config"]);
 pgrx::extension_sql_file!("../sql/sender.sql", name = "sender", requires = ["api"]);
 pgrx::extension_sql_file!("../sql/grants.sql", name = "grants", finalize);
 
 static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SECRETS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static SENDER_ROLE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static CLEAN_BATCH: GucSetting<i32> = GucSetting::<i32>::new(1000);
+static CLEAN_BUDGET: GucSetting<i32> = GucSetting::<i32>::new(50);
 static WORKERS: GucSetting<i32> = GucSetting::<i32>::new(4);
 static PRELOADED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, Default)]
@@ -27,11 +36,8 @@ struct Slot {
     db: u32,
     proc_slot: i32,
     stopped: bool,
-    change: u64,
-    flying: u32,
     requested_us: i64,
     started_us: i64,
-    sweep_us: i64,
 }
 #[derive(Clone, Copy)]
 struct Registry {
@@ -77,6 +83,37 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Sighup,
         GucFlags::default(),
     );
+    GucRegistry::define_string_guc(
+        c"pg_redis_async.sender_role",
+        c"Restricted NOLOGIN sender role.",
+        c"Default redis_async_sender; installation and worker must agree.",
+        &SENDER_ROLE,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_redis_async.clean_batch_size",
+        c"Initial terminal cleanup batch size.",
+        c"Adaptively grows to 10000.",
+        &CLEAN_BATCH,
+        1000,
+        10000,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_redis_async.clean_budget_ms",
+        c"Cleanup soft time budget per sweep.",
+        c"A single SQL statement can exceed the soft budget.",
+        &CLEAN_BUDGET,
+        1,
+        1000,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    shared::init();
+    receipts::init();
+    quota::init();
     pgrx::pg_shmem_init!(
         REG = Registry {
             launcher: 0,
@@ -116,6 +153,7 @@ fn proc_slot() -> i32 {
 struct Changes {
     registered: bool,
     rows: Vec<(u32, String, i64)>,
+    notices: Vec<receipts::Notice>,
 }
 thread_local! {static TX: RefCell<Changes> = RefCell::new(Changes::default());}
 #[pg_guard]
@@ -127,8 +165,20 @@ unsafe extern "C-unwind" fn at_sub(
 ) {
     use pg_sys::SubXactEvent::*;
     TX.with_borrow_mut(|s| match event {
-        SUBXACT_EVENT_ABORT_SUB => s.rows.retain(|x| x.0 != child),
+        SUBXACT_EVENT_ABORT_SUB => {
+            quota::subevent(true, child, parent);
+            receipts::subevent(true, child, parent);
+            s.notices.retain(|notice| notice.sub != child);
+            s.rows.retain(|x| x.0 != child);
+        }
         SUBXACT_EVENT_COMMIT_SUB => {
+            quota::subevent(false, child, parent);
+            receipts::subevent(false, child, parent);
+            for notice in &mut s.notices {
+                if notice.sub == child {
+                    notice.sub = parent;
+                }
+            }
             for x in &mut s.rows {
                 if x.0 == child {
                     x.0 = parent;
@@ -142,32 +192,64 @@ unsafe extern "C-unwind" fn at_sub(
 unsafe extern "C-unwind" fn at_xact(event: pg_sys::XactEvent::Type, _arg: *mut libc::c_void) {
     use pg_sys::XactEvent::*;
     TX.with_borrow_mut(|s| match event {
-        XACT_EVENT_PRE_PREPARE if !s.rows.is_empty() => {
+        XACT_EVENT_PRE_PREPARE if !s.rows.is_empty() || !s.notices.is_empty() => {
             error!("pg_redis_async does not support PREPARE with surviving changes")
         }
         XACT_EVENT_COMMIT | XACT_EVENT_ABORT | XACT_EVENT_PREPARE => {
-            if event == XACT_EVENT_COMMIT && !s.rows.is_empty() {
+            quota::end(event == XACT_EVENT_COMMIT);
+            receipts::unsubscribe_receipts();
+            if event == XACT_EVENT_COMMIT {
+                receipts::publish(&s.notices);
+                if let Some(hot) = shared::current() {
+                    for (_, kind, amount) in &s.rows {
+                        let index = match kind.as_str() {
+                            "@row_expiry" => 0,
+                            "@partition_expiry" => 1,
+                            "@eviction" => 2,
+                            _ => continue,
+                        };
+                        hot.cleanup_counts[index]
+                            .fetch_add(amount.unsigned_abs(), Ordering::Relaxed);
+                    }
+                }
+            }
+            if event == XACT_EVENT_COMMIT
+                && s.rows.iter().any(|row| {
+                    !row.1.starts_with('@') || matches!(row.1.as_str(), "@control" | "@start")
+                })
+            {
+                if s.rows
+                    .iter()
+                    .any(|row| matches!(row.1.as_str(), "@control" | "@start"))
+                {
+                    shared::changed();
+                }
+                if let Some(h) = shared::allocate(db_oid()) {
+                    h.change.fetch_add(1, Ordering::Release);
+                    h.dirty.store(true, Ordering::Release);
+                }
                 let restart = s.rows.iter().any(|r| r.1 == "@start");
                 if restart {
+                    if let Some(h) = shared::current() {
+                        h.start.fetch_add(1, Ordering::Release);
+                    }
                     let mut g = REG.exclusive();
                     if let Some(x) = g.slots.iter_mut().find(|x| x.db == db_oid()) {
                         x.stopped = false;
-                        x.change = x.change.wrapping_add(1);
                     }
                     wake(g.launcher);
                 }
-                let g = REG.share();
-                if let Some(x) = g.slots.iter().find(|x| x.db == db_oid()) {
-                    wake(x.proc_slot);
+                if let Some(h) = shared::current() {
+                    wake(h.sender.load(Ordering::Acquire));
                 }
             }
             s.rows.clear();
+            s.notices.clear();
         }
         _ => (),
     });
 }
-#[pg_extern(sql = false)]
-fn track(target: &str, seq: i64) {
+fn register_callbacks() {
     if !PRELOADED.load(Ordering::Relaxed) {
         error!("add pg_redis_async to shared_preload_libraries and restart PostgreSQL");
     }
@@ -178,6 +260,35 @@ fn track(target: &str, seq: i64) {
                 pg_sys::RegisterSubXactCallback(Some(at_sub), std::ptr::null_mut());
             }
             s.registered = true;
+        }
+    });
+}
+#[pg_extern(sql = false)]
+fn receipt_notice(target: &str, mut ids: Vec<i64>) {
+    if target.len() > 48 {
+        error!("invalid target name");
+    }
+    register_callbacks();
+    ids.sort_unstable();
+    TX.with_borrow_mut(|changes| {
+        changes.notices.push(receipts::Notice {
+            sub: unsafe { pg_sys::GetCurrentSubTransactionId() },
+            target: target.to_owned(),
+            ids,
+        })
+    });
+}
+#[pg_extern(sql = false)]
+fn track(target: &str, seq: i64) {
+    register_callbacks();
+    TX.with_borrow_mut(|s| {
+        let sub = unsafe { pg_sys::GetCurrentSubTransactionId() };
+        if seq == 0
+            && s.rows
+                .iter()
+                .any(|r| r.0 == sub && r.1 == target && r.2 == 0)
+        {
+            return;
         }
         if s.rows.len() >= 65536 {
             error!("transaction receipt limit exceeded");
@@ -211,11 +322,7 @@ fn compile_script(source: &str) -> pgrx::JsonB {
 fn in_flight(slot: i32) -> bool {
     PRELOADED.load(Ordering::Relaxed)
         && (0..16).contains(&slot)
-        && REG
-            .share()
-            .slots
-            .iter()
-            .any(|s| s.db == db_oid() && s.flying & (1 << slot) != 0)
+        && shared::current().is_some_and(|h| h.flying.load(Ordering::Acquire) & (1 << slot) != 0)
 }
 
 #[pg_extern(sql = false)]
@@ -232,8 +339,44 @@ fn worker_clock() -> pgrx::JsonB {
         && let Some(s) = REG.share().slots.iter().find(|s| s.db == db_oid()).copied()
     {
         return pgrx::JsonB(
-            serde_json::json!({"last_sweep_unix_ms":(s.sweep_us>0).then_some(s.sweep_us/1000+946684800000),"spawn_latency_ms":(s.started_us>=s.requested_us && s.requested_us>0).then_some((s.started_us-s.requested_us)/1000)}),
+            serde_json::json!({"last_sweep_unix_ms":shared::current().map(|h|h.sweep.load(Ordering::Acquire)/1000+946684800000),"total_spi_aborts":shared::current().map(|h|h.spi_aborts.load(Ordering::Acquire)),"spawn_latency_ms":(s.started_us>=s.requested_us && s.requested_us>0).then_some((s.started_us-s.requested_us)/1000)}),
         );
     }
     pgrx::JsonB(serde_json::Value::Null)
+}
+
+#[pg_extern(sql = false)]
+fn caller_role() -> pg_sys::Oid {
+    unsafe { pg_sys::GetOuterUserId() }
+}
+
+#[pg_extern(sql = false)]
+fn ledger_slot() -> i32 {
+    proc_slot()
+}
+
+// Owner-only diagnostics for resource-lifetime regression tests and capacity.
+#[pg_extern(sql = false)]
+fn shared_capacity() -> pgrx::JsonB {
+    let mut value = quota::capacity();
+    if let Some(hot) = shared::current() {
+        value["receipt_wakes"] = hot.receipt_wakes.load(Ordering::Acquire).into();
+        value["receipt_lookups"] = hot.receipt_checks.load(Ordering::Acquire).into();
+        value["receipt_subscribers"] = hot.subscribers.load(Ordering::Acquire).into();
+        for (name, count) in ["row_expiry", "partition_expiry", "early_eviction"]
+            .iter()
+            .zip(&hot.cleanup_counts)
+        {
+            value[*name] = count.load(Ordering::Acquire).into();
+        }
+    }
+    value["database_slots_used"] = serde_json::json!(
+        shared::HOT
+            .get()
+            .iter()
+            .filter(|h| h.db.load(Ordering::Acquire) != 0)
+            .count()
+    );
+    value["database_slots_capacity"] = serde_json::json!(shared::DBS);
+    pgrx::JsonB(value)
 }

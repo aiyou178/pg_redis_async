@@ -22,7 +22,7 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/$name/lib" "$stage/$name/extension"
 cp "$package_dir$libdir/pg_redis_async.so" "$stage/$name/lib/"
 cp "$package_dir$sharedir/extension/pg_redis_async.control" \
-   "$package_dir$sharedir/extension/pg_redis_async--${version}.sql" "$stage/$name/extension/"
+   "$package_dir$sharedir/extension/"pg_redis_async--*.sql "$stage/$name/extension/"
 cp LICENSE CHANGELOG.md README.md README.zh-CN.md "$stage/$name/"
 cp -R docs "$stage/$name/"
 cp scripts/install.sh scripts/postgres.py "$stage/$name/"

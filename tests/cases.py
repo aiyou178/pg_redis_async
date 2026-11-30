@@ -155,6 +155,7 @@ def extra(
         )
         socket_dir = scalar("SHOW unix_socket_directories")
         port = scalar("SHOW port")
+        fresh.execute("SELECT redis_async.set_retention('48 hours','9 days')")
         fresh.execute("CREATE DATABASE clone")
         dump = subprocess.check_output(
             [
@@ -187,6 +188,12 @@ def extra(
             check=True,
         )
         with connect("clone") as restored:
+            assert restored.execute(
+                "SELECT applied=interval '48 hours' AND retired=interval '216 hours' FROM redis_async.retention_policy"
+            ).fetchone()[0]
+            assert restored.execute(
+                "SELECT min_pool_size=2 AND max_pool_size=3 FROM redis_async.target WHERE name='a'"
+            ).fetchone()[0]
             assert restored.execute(
                 "SELECT desired='paused' FROM redis_async.database_control"
             ).fetchone()[0]
