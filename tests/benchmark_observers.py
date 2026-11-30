@@ -5,6 +5,30 @@ import threading
 import time
 
 
+def admission_locks(db):
+    # Include ungranted transaction/tuple locks even when PostgreSQL cannot name
+    # their relation. A granted lock on an FK relation alone is not a blockage.
+    return db.execute(
+        """WITH writers AS MATERIALIZED (
+             SELECT pid,state,wait_event_type,wait_event FROM pg_stat_activity
+              WHERE datname=current_database() AND application_name='pgra-b04-writer'
+                AND state IN ('active','idle in transaction')),
+           waits AS (
+             SELECT state,wait_event_type,wait_event,count(*) AS writers
+               FROM writers GROUP BY state,wait_event_type,wait_event),
+           locks AS (
+             SELECT w.state,l.locktype,l.mode,l.granted,c.relname,count(*) AS locks
+               FROM pg_locks l JOIN writers w USING(pid)
+               LEFT JOIN pg_class c ON l.relation=c.oid
+               LEFT JOIN pg_namespace n ON n.oid=c.relnamespace
+              WHERE NOT l.granted OR (n.nspname='redis_async' AND
+                    c.relname IN ('target','projector','policy','projector_version'))
+              GROUP BY w.state,l.locktype,l.mode,l.granted,c.relname)
+           SELECT jsonb_build_object('waits',coalesce((SELECT jsonb_agg(w) FROM waits w),'[]'),
+                                     'locks',coalesce((SELECT jsonb_agg(l) FROM locks l),'[]'))"""
+    ).fetchone()[0]
+
+
 class Observers:
     def __init__(self, count, dial, database, target, poll, samples, lock):
         self.queue = queue.Queue(maxsize=count * 4)

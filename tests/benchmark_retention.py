@@ -6,6 +6,61 @@ from datetime import timedelta
 from psycopg import sql
 
 
+def trace_cleanup_passes(db, retain, seed, load):
+    # The throughput phase already finished. Observe a separate debt load via
+    # the existing aggregated deletion ledger, once per target/day/chunk.
+    count = 40_000
+    db.execute("SELECT redis_async.set_retention('365 days','365 days')")
+    (at,) = db.execute(
+        "SELECT now()-%s::interval-interval '1 minute'", (retain,)
+    ).fetchone()
+    seed(count, "applied", at)
+    with db.transaction():
+        db.execute(
+            """CREATE UNLOGGED TABLE demo.bench_clean_pass
+               (xid xid8, pid integer, started timestamptz, applied bigint, retired bigint);
+               CREATE FUNCTION demo.log_clean_chunk() RETURNS trigger LANGUAGE plpgsql
+               SET search_path=pg_catalog AS $$
+               DECLARE a bigint:=NEW.applied; r bigint:=NEW.retired;
+               BEGIN
+                 IF TG_OP='UPDATE' THEN a:=a-OLD.applied; r:=r-OLD.retired; END IF;
+                 INSERT INTO demo.bench_clean_pass VALUES
+                     (pg_current_xact_id(),pg_backend_pid(),transaction_timestamp(),a,r);
+                 RETURN NULL;
+               END $$;
+               CREATE TRIGGER bench_clean_chunk AFTER INSERT OR UPDATE
+               ON redis_async.terminal_partition_deletes FOR EACH ROW
+               EXECUTE FUNCTION demo.log_clean_chunk()"""
+        )
+    try:
+        phase = load(count)
+        passes = db.execute(
+            """WITH passes AS (
+                 SELECT xid,pid,started,max(pg_xact_commit_timestamp(xmin)) AS recorded,
+                        sum(applied)::bigint AS applied,sum(retired)::bigint AS retired
+                 FROM demo.bench_clean_pass GROUP BY xid,pid,started)
+               SELECT jsonb_build_object(
+                     'xid',xid::text,'pid',pid,'start',started,'commit_record',recorded,
+                     'applied',applied,'retired',retired,
+                     'start_to_commit_record_ms',extract(epoch FROM recorded-started)*1000,
+                     'start_to_start_ms',extract(epoch FROM started-lag(started)
+                          OVER (ORDER BY started,xid))*1000)
+               FROM passes ORDER BY started,xid"""
+        ).fetchall()
+        return {
+            "seeded_applied": count,
+            "nonempty_passes": [row[0] for row in passes],
+            "concurrent_load": phase,
+        }
+    finally:
+        with db.transaction():
+            db.execute(
+                """DROP TRIGGER bench_clean_chunk ON redis_async.terminal_partition_deletes;
+                   DROP FUNCTION demo.log_clean_chunk(); DROP TABLE demo.bench_clean_pass"""
+            )
+            db.execute("SELECT redis_async.set_retention(%s,'7 days')", (retain,))
+
+
 def same_partition_plans(db, cutoff, retained_at, seed):
     # All three populations occupy the same attached child. Resolve it from real
     # tuples so a parent plan that prunes the million rows cannot satisfy the probe.
@@ -153,7 +208,7 @@ def cleanup_experiment(db, retain, load):
     result = load(original)
     remaining_original = debt(boundary)
     gross = result["receipt_counter_delta"]
-    return {
+    experiment = {
         "selection_plans": observed,
         "same_partition_plans": child_probe,
         "known_seeded_due": 100200,
@@ -168,3 +223,5 @@ def cleanup_experiment(db, retain, load):
         "elapsed_including_setup_and_drain": time.monotonic() - start,
         "concurrent_load": result,
     }
+    experiment["pass_trace"] = trace_cleanup_passes(db, retain, seed, load)
+    return experiment

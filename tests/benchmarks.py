@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from benchmark_observers import Observers
+from benchmark_observers import Observers, admission_locks
 
 
 class Samples:
@@ -309,6 +309,8 @@ def benchmark(
         time_series = []
         next_sample = time.monotonic()
         next_relations = time.monotonic()
+        writer_locks = []
+        next_lock_sample = time.monotonic()
         cpu_before = [redis(i, "INFO", "cpu") for i in range(2)]
         submitted = 0
         committed_after_window = 0
@@ -443,6 +445,9 @@ def benchmark(
             nonlocal submitted, committed_after_window, scheduled, attempted
             counter = 0
             with phase_connect(database, auto=False) as db:
+                if case == "B04":
+                    db.execute("SET application_name='pgra-b04-writer'")
+                    db.commit()
                 ready.wait()
                 if not begin.wait(60):
                     raise TimeoutError("phase did not start")
@@ -633,6 +638,14 @@ def benchmark(
                 deadline = start_load + duration
                 begin.set()
                 while time.monotonic() < deadline:
+                    if case == "B04" and time.monotonic() >= next_lock_sample:
+                        writer_locks.append(
+                            {
+                                "at_seconds": time.monotonic() - start_load,
+                                **admission_locks(measure),
+                            }
+                        )
+                        next_lock_sample = time.monotonic() + max(1, duration / 4096)
                     if (
                         extended
                         and case == "B02"
@@ -846,6 +859,7 @@ def benchmark(
             if observed
             else 0,
             "error_samples": error_samples,
+            "writer_lock_samples": writer_locks,
             "time_series": time_series,
             "redis_cpu_before": cpu_before,
             "redis_cpu_after": [redis(i, "INFO", "cpu") for i in range(2)],

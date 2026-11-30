@@ -178,6 +178,8 @@ uv run --script tests/integration.py --package target/package \
 
 可用 `--benchmark-writers` 和 `--benchmark-offered-rate` 校准 B02、B03 的供压。报告中保留验收目标、完整窗口的计划到达数、实际尝试数和提交数。B02 的速率单位为业务行更新/s，B03 为票/s。B04 按写入者和计划到达序号配对。
 
+B03 另向测试库加入 40,000 条已到期的 applied 证明。在该阶段按事务归并删除账本的增量，记录每个有行删除的后台事务的行数、事务开始至提交记录的时长，以及相邻两次开始的间隔。吞吐预算取此前未安装观测触发器的独立阶段。B04 在基线与扩展库以相同频率采样活跃 writer 的等待事件和未获准的锁，并记录 target、projector、policy、projector_version 上已获准的锁。用提交、语句配对耗时及 SLRU 增量追查锁竞争，单次采样中的持锁关系不足以归因。
+
 B05 交换 A-only 与故障阶段的先后顺序。每秒采样约 50 张票，在 250 ms 预算内可同时有 13 张票在等。配置 32 个观察者，报告启动延迟、漏采及各目标的起止积压。用同一虚拟机时钟单独记录写入客户端收到 COMMIT 到 ACK 事务提交记录的间隔。提交记录是 ACK 可见时刻的下界，可能早于客户端收到 COMMIT。B06 的客户端返回预算包括传输和客户端调度。对观察开始后才提交的 ACK，另记提交记录时间至服务端确认查询返回前取时的间隔。
 
 其他参数包括 `--benchmark-rtt-ms`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。`PGRA_BENCH_DATA_DIR` 可为扩展库及独立基线库指定同一磁盘，各自的数据目录随测试清理。默认执行无扩展基线，使用 `--benchmark-no-baseline` 时须标记缺失的对照。
