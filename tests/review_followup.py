@@ -521,7 +521,13 @@ def cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiesce
         "SELECT (limits->>'resync_required')::bool FROM redis_async.stats('b')"
     )
 
-    # Gate only the fence handshake, so timing excludes dispatcher polling.
+    # Keep the xid of the exact seal. Later metrics updates can replace runtime.xmin.
+    c.execute("""CREATE TABLE demo.review_seal_commit(generation bigint PRIMARY KEY);
+        CREATE FUNCTION demo.record_review_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO demo.review_seal_commit VALUES(NEW.sealed); RETURN NULL; END $$;
+        CREATE TRIGGER review_seal_commit AFTER UPDATE OF sealed ON redis_async.runtime
+        FOR EACH ROW WHEN (NEW.target='b' AND NEW.sealed=NEW.generation AND OLD.sealed<>NEW.sealed)
+        EXECUTE FUNCTION demo.record_review_seal()""")
     relay.fault("late_install")
     token = control("b", False)
     assert relay.hit.wait(10)
@@ -532,8 +538,11 @@ def cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiesce
                 pid = db.info.backend_pid
                 future_pid.append(pid)
                 return db.execute(
-                    "SELECT (redis_async.wait_quiescent(%s,5000)).outcome", (token,)
-                ).fetchone()[0], time.monotonic()
+                    """WITH wake AS MATERIALIZED (
+                         SELECT (redis_async.wait_quiescent(%s,5000)).outcome)
+                       SELECT outcome,clock_timestamp() FROM wake""",
+                    (token,),
+                ).fetchone()
 
         future_pid = []
         future = pool.submit(waiter)
@@ -544,10 +553,18 @@ def cache_and_waits(c, connect, q, enqueue, wait, redis, relay, control, quiesce
                 future_pid[0],
             )
         )
-        released = time.monotonic()
         relay.release.set()
         outcome, finished = future.result(5)
-        assert outcome == "quiescent" and finished - released < 0.05
+        sealed = q(
+            """SELECT pg_xact_commit_timestamp(xmin) FROM demo.review_seal_commit
+               WHERE generation=(%s::redis_async.control_token).generation""",
+            token,
+        )
+        wake_ms = (finished - sealed).total_seconds() * 1000
+        assert outcome == "quiescent" and 0 <= wake_ms < 50, (outcome, wake_ms)
+        print(f"R16 seal commit record to PostgreSQL waiter return: {wake_ms:.3f} ms")
+    c.execute("""DROP TRIGGER review_seal_commit ON redis_async.runtime;
+        DROP FUNCTION demo.record_review_seal(); DROP TABLE demo.review_seal_commit""")
     redis(1, "SET", fence, "0" * 20)
     redis(1, "DEL", fence + ":cold")
     c.execute(

@@ -180,7 +180,7 @@ def run(
                 "max_worker_processes": "8",
                 "log_min_messages": "warning",
                 "max_connections": "220",
-                "track_commit_timestamp": "on" if benchmark_case else "off",
+                "track_commit_timestamp": "on",
             }.items():
                 conf.write(f"\n{k} = {literal(v)}\n")
         pgctl("start")
