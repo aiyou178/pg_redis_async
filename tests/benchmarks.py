@@ -64,7 +64,14 @@ def unextended_cluster(pg):
 
     pg = Path(pg).resolve()
     root = Path(tempfile.mkdtemp(prefix="pgra-baseline-"))
-    data = root / "pg"
+    data_parent = os.environ.get("PGRA_BENCH_DATA_DIR")
+    # Keep the reference and workload WAL on the same storage. The socket and
+    # small fixture files can remain on a Linux filesystem that supports chmod.
+    data = (
+        Path(tempfile.mkdtemp(prefix="pgra-baseline-data-", dir=data_parent))
+        if data_parent
+        else root / "pg"
+    )
     sock = root / "socket"
     sock.mkdir()
     started = False
@@ -127,6 +134,8 @@ def unextended_cluster(pg):
                 env=environment,
             )
         shutil.rmtree(root)
+        if data_parent:
+            shutil.rmtree(data)
 
 
 def benchmark(

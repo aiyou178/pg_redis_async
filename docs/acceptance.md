@@ -177,4 +177,4 @@ uv run --script tests/integration.py --package target/package \
 
 可用 `--benchmark-writers` 和 `--benchmark-offered-rate` 校准 B02、B03 的供压。报告中保留验收目标、完整窗口的计划到达数、实际尝试数和提交数。B02 的速率单位为业务行更新/s，B03 为票/s。B04 按写入者和计划到达序号配对。B06 的客户端返回预算包括传输和客户端调度；对观察开始后才提交的 ACK，另记提交记录时间至服务端确认查询返回前取时的间隔。
 
-其他参数包括 `--benchmark-rtt-ms`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。默认执行无扩展基线，使用 `--benchmark-no-baseline` 时须标记缺失的对照。
+其他参数包括 `--benchmark-rtt-ms`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。`PGRA_BENCH_DATA_DIR` 可为扩展库及独立基线库指定同一磁盘，各自的数据目录随测试清理。默认执行无扩展基线，使用 `--benchmark-no-baseline` 时须标记缺失的对照。
