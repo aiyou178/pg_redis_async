@@ -311,6 +311,9 @@ def benchmark(
         next_relations = time.monotonic()
         writer_locks = []
         next_lock_sample = time.monotonic()
+        debt_progress = []
+        intake_bins = Counter()
+        release_started = released_by = None
         cpu_before = [redis(i, "INFO", "cpu") for i in range(2)]
         submitted = 0
         committed_after_window = 0
@@ -563,6 +566,8 @@ def benchmark(
                             )
                             if committed <= deadline:
                                 submitted += amount
+                                if debt:
+                                    intake_bins[int(committed_wall * 50) * 20] += amount
                             else:
                                 committed_after_window += amount
                         stride = {"B06": 1, "B05": 4}.get(case, 128)
@@ -628,15 +633,21 @@ def benchmark(
                     except (OSError, ValueError, IndexError):
                         pass
                 if debt:
-                    measure.execute(
-                        "SELECT redis_async.set_retention(%s,'7 days')", (retain,)
-                    )
+                    cleaned_before = measure.execute(
+                        "SELECT (redis_async._quota_usage('')->>'total_clean_deleted')::bigint"
+                    ).fetchone()[0]
                 wal_before = measure.execute(
                     "SELECT pg_current_wal_insert_lsn()::text"
                 ).fetchone()[0]
                 start_load = time.monotonic()
                 deadline = start_load + duration
                 begin.set()
+                if debt:
+                    release_started = time.time()
+                    measure.execute(
+                        "SELECT redis_async.set_retention(%s,'7 days')", (retain,)
+                    )
+                    released_by = time.time()
                 while time.monotonic() < deadline:
                     if case == "B04" and time.monotonic() >= next_lock_sample:
                         writer_locks.append(
@@ -670,9 +681,21 @@ def benchmark(
                             max_waiters,
                             observed.occupied if observed else 0,
                         )
+                        read_started = time.time()
                         usage = measure.execute(
                             "SELECT redis_async.database_stats()"
                         ).fetchone()[0]
+                        if debt and (
+                            not debt_progress or debt_progress[-1]["removed"] < debt
+                        ):
+                            debt_progress.append(
+                                {
+                                    "from": read_started,
+                                    "by": time.time(),
+                                    "removed": usage["quota"]["total_clean_deleted"]
+                                    - cleaned_before,
+                                }
+                            )
                         for name, value in (
                             ("active", usage["quota"]["active_rows"]),
                             ("terminal", usage["quota"]["reserved_terminal_rows"]),
@@ -835,6 +858,14 @@ def benchmark(
             "deadline_snapshot_lag_ms": (window_elapsed - duration) * 1000,
             "admission_drain": admission_drain,
             "injected_debt": debt,
+            "debt_overlap": {
+                "release_from_unix_s": release_started,
+                "release_by_unix_s": released_by,
+                "removed_observations_unix_s": debt_progress,
+                "writer_commits_by_20ms_unix_ms": dict(intake_bins),
+            }
+            if debt
+            else None,
             "commands_in_window": dict(
                 Counter(commands_end) - Counter(commands_before)
             ),
