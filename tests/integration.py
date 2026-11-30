@@ -873,6 +873,11 @@ if __name__ == "__main__":
     ap.add_argument("--benchmark-output", default="benchmark.json")
     ap.add_argument("--benchmark-rtt-ms", type=float, default=0.5)
     ap.add_argument("--benchmark-writers", type=int)
+    ap.add_argument(
+        "--benchmark-offered-rate",
+        type=int,
+        help="Scheduled updates/s (B02) or tickets/s (B03) for load calibration",
+    )
     ap.add_argument("--benchmark-retention-hours", type=int, choices=[1, 24], default=1)
     ap.add_argument(
         "--benchmark-isolation",
@@ -904,6 +909,7 @@ if __name__ == "__main__":
         benchmark_options={
             "rtt_ms": args.benchmark_rtt_ms,
             "writers": args.benchmark_writers,
+            "offered_rate": args.benchmark_offered_rate,
             "retention_hours": args.benchmark_retention_hours,
             "isolation": args.benchmark_isolation,
             "baseline": not args.benchmark_no_baseline,

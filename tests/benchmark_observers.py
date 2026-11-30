@@ -95,6 +95,11 @@ class Observers:
                                         samples[
                                             "fresh_visibility_to_return_upper_ms"
                                         ].append((arrived - row[1].timestamp()) * 1000)
+                                        samples[
+                                            "fresh_commit_record_to_server_observation_ms"
+                                        ].append(
+                                            (visible_by - row[1]).total_seconds() * 1000
+                                        )
                                     else:
                                         self.already += 1
                                 else:

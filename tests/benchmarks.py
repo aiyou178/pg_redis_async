@@ -152,12 +152,16 @@ def benchmark(
     pg=None,
     payload_fingerprint=None,
     extension_first=False,
+    offered_rate=None,
 ):
     if seconds < 1 or rtt_ms < 0 or retention_hours not in (1, 24):
         raise ValueError("invalid benchmark duration/RTT/retention")
-    writers = writers or {"B04": 100, "B06": 64}.get(case, 32)
+    if writers is None:
+        writers = {"B04": 100, "B06": 64}.get(case, 32)
     if not 1 <= writers <= (32 if case == "B01" else 100):
         raise ValueError("writer count outside the case limit")
+    if offered_rate is not None and (case not in ("B02", "B03") or offered_rate < 1):
+        raise ValueError("offered rate must be positive and is available for B02/B03")
     source_paths = [
         "Cargo.toml",
         "Cargo.lock",
@@ -202,7 +206,10 @@ def benchmark(
     lock = threading.Lock()
     hot = [f"bench_hot_{i}" for i in range(100)]
     target = "b" if case in ("B01", "B02") else "a"
-    rate = {"B02": 10000, "B03": 500, "B04": 150, "B05": 200, "B06": 200}.get(case)
+    target_rate = {"B02": 10000, "B03": 500, "B04": 150, "B05": 200, "B06": 200}.get(
+        case
+    )
+    rate = offered_rate or target_rate
     retain = f"{retention_hours} hours"
     c.execute(
         'SELECT redis_async.configure_limits(\'{"terminal_rows":100000000,"terminal_bytes":25600000000}\')'
@@ -282,6 +289,7 @@ def benchmark(
             "visibility_to_return_lower_ms": Samples(),
             "visibility_to_return_upper_ms": Samples(),
             "fresh_visibility_to_return_upper_ms": Samples(),
+            "fresh_commit_record_to_server_observation_ms": Samples(),
             "observer_lag_ms": Samples(),
             "server_enqueue_ms": Samples(),
             "arrival_lateness_ms": Samples(),
@@ -294,7 +302,7 @@ def benchmark(
         cpu_before = [redis(i, "INFO", "cpu") for i in range(2)]
         submitted = 0
         committed_after_window = 0
-        offered = skipped = other_submitted = other_after = 0
+        scheduled = attempted = other_submitted = other_after = 0
         paired_samples = {}
         max_storage = {"active": 0, "dirty": 0, "terminal": 0}
         max_waiters = 0
@@ -418,33 +426,40 @@ def benchmark(
                     stop.wait(0.05)
 
         def work(index):
-            nonlocal submitted, committed_after_window, offered, skipped
+            nonlocal submitted, committed_after_window, scheduled, attempted
             counter = 0
             with phase_connect(database, auto=False) as db:
                 ready.wait()
                 if not begin.wait(60):
                     raise TimeoutError("phase did not start")
-                shard = hot[index % 4 :: 4] if case == "B02" else []
+                shard_count = min(writers, 4)
+                shard = hot[index % shard_count :: shard_count] if case == "B02" else []
                 amount = len(shard) if shard else 1
-                interval = writers * amount / rate if rate else 0
-                due = start_load + index * amount / rate if rate else start_load
+                slot = index * amount
+                step = writers * amount
+                if rate:
+                    # Account for the entire arrival schedule even if a writer
+                    # is still blocked in COMMIT when the window ends.
+                    with lock:
+                        scheduled += len(range(slot, duration * rate, step)) * amount
                 while time.monotonic() < deadline:
                     if rate:
+                        due = start_load + slot / rate
                         if due >= deadline:
                             break
                         time.sleep(max(0, due - time.monotonic()))
-                        missed = max(
-                            0, int((min(deadline, time.monotonic()) - due) / interval)
+                        now = time.monotonic()
+                        if now >= deadline:
+                            break
+                        arrival_slot = (
+                            slot + max(0, int((now - due) * rate / step)) * step
                         )
-                        due += missed * interval
+                        due = start_load + arrival_slot / rate
                         with lock:
-                            skipped += missed * amount
-                            samples["arrival_lateness_ms"].append(
-                                (time.monotonic() - due) * 1000
-                            )
-                        due += interval
+                            samples["arrival_lateness_ms"].append((now - due) * 1000)
+                        slot = arrival_slot + step
                     with lock:
-                        offered += amount
+                        attempted += amount
                     started = time.monotonic()
                     enqueue_ms = None
                     try:
@@ -514,9 +529,10 @@ def benchmark(
                             if case == "B04":
                                 samples["server_enqueue_ms"].append(float(server_ms))
                                 if len(paired_samples) < 65536:
-                                    paired_samples[
-                                        f"{index}/{round((due - start_load) / interval, 3)}"
-                                    ] = [float(server_ms), enqueue_ms]
+                                    paired_samples[f"{index}/{arrival_slot}"] = [
+                                        float(server_ms),
+                                        enqueue_ms,
+                                    ]
                             samples["dml_enqueue_ms"].append(
                                 (dml_finished - started) * 1000
                             )
@@ -784,8 +800,9 @@ def benchmark(
             "per_target": per_target,
             "applied_in_window": completed,
             "applied_per_second": completed / window_elapsed,
-            "offered": offered + skipped,
-            "missed_arrivals": skipped,
+            "offered": scheduled if rate else attempted,
+            "attempted": attempted,
+            "missed_arrivals": scheduled - attempted if rate else 0,
             "sibling_committed_after_window": other_after,
             "deadline_snapshot_lag_ms": (window_elapsed - duration) * 1000,
             "admission_drain": admission_drain,
@@ -906,7 +923,8 @@ def benchmark(
             "cpu_count": os.cpu_count(),
             "seconds_per_phase": seconds,
             "writers": writers,
-            "target_rate": rate,
+            "target_rate": target_rate,
+            "offered_rate": rate,
             "outage_seconds": min(30, seconds) if case == "B02" else None,
             "proxy_application_rtt_ms": relay.delay * 2000,
             "healthy_target_application_rtt_ms": healthy_link.delay * 2000

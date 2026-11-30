@@ -175,4 +175,6 @@ uv run --script tests/integration.py --package target/package \
 | B05 | A 为 1 ms RTT，持续 200 票/s。在相同 A 负载下分别测 A-only、B 黑洞、B 投影用时 100 ms，阶段间使用独立键 | A 的确认 p99 ≤250 ms，相对各自 A-only 增加 ≤200 ms，且 A 能跟上到达。按目标报告提交、完成、积压与超时，记录 A 的 Redis 回复至 PG ACK 可见耗时。确认 B 的注入确实生效，单独收集 B 生产线程错误。保留足够独立样本和重复窗口以判定 p99。 |
 | B06 | 64 个等待者，200 tx/s；latch 与 10 ms 轮询从等价的洁净库开始，交替顺序，在注册就绪并恢复投递后开启计时 | 真正从 ACK 提交可见至 waiter 返回的额外延迟 p99 <5 ms，匹配完成量时 PG CPU 低于轮询。按精确票关联同一时钟上的提交后标记或给出可见性时刻的上下界和计时误差。两条路径使用相同的返回边界，记录占用、查询/唤醒数与每次完成等待的 CPU，并区分注册前已完成的票。 |
 
-基准参数包括 `--benchmark-rtt-ms`、`--benchmark-writers`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。默认执行无扩展基线，若使用 `--benchmark-no-baseline`，应标记缺失的对照。上表要求的额外观测和负载控制须单独交付。
+可用 `--benchmark-writers` 和 `--benchmark-offered-rate` 校准 B02、B03 的供压。报告中保留验收目标、完整窗口的计划到达数、实际尝试数和提交数。B02 的速率单位为业务行更新/s，B03 为票/s。B04 按写入者和计划到达序号配对。B06 的客户端返回预算包括传输和客户端调度；对观察开始后才提交的 ACK，另记提交记录时间至服务端确认查询返回前取时的间隔。
+
+其他参数包括 `--benchmark-rtt-ms`、`--benchmark-retention-hours`、`--benchmark-isolation`、`--benchmark-hold-ms`、`--benchmark-healthy-rtt-ms`、`--benchmark-execution-mode` 和 `--benchmark-wait-mode`。默认执行无扩展基线，使用 `--benchmark-no-baseline` 时须标记缺失的对照。
