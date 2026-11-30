@@ -2,6 +2,7 @@
 
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
+import errno
 import shlex
 import shutil
 import subprocess
@@ -9,6 +10,18 @@ import time
 from pathlib import Path
 
 import psycopg
+
+
+def remove_fixture_tree(path):
+    """Remove a disposable directory even if a host indexer adds a file during cleanup."""
+    for attempt in range(3):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or attempt == 2:
+                raise
+            time.sleep(0.05)
 
 
 def installation(root, package, previous=None):

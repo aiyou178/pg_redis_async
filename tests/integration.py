@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 import psycopg
-from database import contracts, installation
+from database import contracts, installation, remove_fixture_tree
 from proxy import DelayLink, Relay
 
 
@@ -839,9 +839,9 @@ def run(
             subprocess.run(
                 ["docker", "network", "rm", tag], check=False, stdout=subprocess.DEVNULL
             )
-        shutil.rmtree(root)
+        remove_fixture_tree(root)
         if data_parent:
-            shutil.rmtree(data)
+            remove_fixture_tree(data)
         os.environ["PATH"] = original_path
 
 

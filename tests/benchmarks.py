@@ -14,12 +14,12 @@ import os
 import platform
 import random
 import subprocess
-import shutil
 import tempfile
 import threading
 import time
 from pathlib import Path
 from benchmark_observers import Observers, admission_locks
+from database import remove_fixture_tree
 
 
 class Samples:
@@ -133,9 +133,9 @@ def unextended_cluster(pg):
                 stderr=subprocess.DEVNULL,
                 env=environment,
             )
-        shutil.rmtree(root)
+        remove_fixture_tree(root)
         if data_parent:
-            shutil.rmtree(data)
+            remove_fixture_tree(data)
 
 
 def benchmark(
