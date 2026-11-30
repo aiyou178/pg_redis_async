@@ -484,7 +484,9 @@ def projection_diagnostics(c, q, enqueue, wait, control, quiescent):
     assert wait("a", enqueue(c, "a", "one")) == "applied"
 
 
-def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, security_a, tls):
+def mutual_tls(
+    c, connect, q, enqueue, wait, redis, control, quiescent, security_a, tls
+):
     """A certificate-only target skips AUTH but still requires verified mTLS."""
     from psycopg.errors import CheckViolation
 
@@ -512,6 +514,9 @@ def mutual_tls(c, q, enqueue, wait, redis, control, quiescent, security_a, tls):
         control("a", True)
         assert wait("a", enqueue(c, "a", "one")) == "applied"
         assert quiescent(control("a", False)) == "quiescent"
+        from destinations import restored_mtls
+
+        restored_mtls(c, connect, redis, material)
         for cert, key in (
             (None, None),
             ("expired-client.crt", "client.key"),

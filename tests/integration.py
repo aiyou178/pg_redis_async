@@ -5,7 +5,7 @@
 # ///
 """Real PostgreSQL + two disposable Redis hosts. No connection string or existing service accepted."""
 
-from destinations import add, rotate
+from destinations import FileOpenProbe, add, rotate
 
 import argparse
 import contextlib
@@ -132,6 +132,7 @@ def run(
         os.utime(old_file, (946684800, old_file.stat().st_mtime))
         return old_file.stat().st_atime_ns
 
+    file_probe = None
     file_stamp = arm_file_probe()
 
     server_environment = os.environ.copy()
@@ -203,6 +204,9 @@ def run(
                 "track_commit_timestamp": "on",
             }.items():
                 conf.write(f"\n{k} = {literal(v)}\n")
+        if not upgrade_from:
+            file_probe = FileOpenProbe(old_file)
+            file_stamp = arm_file_probe()
         pgctl("start")
         started = True
         with connect("postgres") as c:
@@ -256,6 +260,7 @@ def run(
             control_file = next(package.rglob("pg_redis_async.control"))
             for extension_file in control_file.parent.glob("pg_redis_async*"):
                 shutil.copy2(extension_file, extensions / extension_file.name)
+            file_probe = FileOpenProbe(old_file)
             file_stamp = arm_file_probe()
             pgctl("start")
             verify(pg, sock, connect, pgtap_sql, previous, upgrade_peer)
@@ -463,12 +468,11 @@ def run(
                 int(cmd("docker", "port", name, f"{inner}/tcp").split(":")[-1])
             )
 
-        def redis(i, *args, db=None):
+        def redis(i, *args, db=None, auth=True):
             return cmd(
                 "docker",
                 "exec",
-                "-e",
-                "REDISCLI_AUTH=" + passwords[i],
+                *(["-e", "REDISCLI_AUTH=" + passwords[i]] if auth else []),
                 hosts[i],
                 "redis-cli",
                 "--raw",
@@ -655,7 +659,9 @@ def run(
         )
         managed_cache(c, q, enqueue, wait, redis, control, quiescent, security_b)
         projection_diagnostics(c, q, enqueue, wait, control, quiescent)
-        mutual_tls(c, q, enqueue, wait, redis, control, quiescent, security_a, tls)
+        mutual_tls(
+            c, connect, q, enqueue, wait, redis, control, quiescent, security_a, tls
+        )
         many_databases(c, connect, redis, relay, security_b)
         from review_followup import run as review_followup
 
@@ -799,6 +805,7 @@ def run(
         until(lambda: status("b", hold) == "unknown")
         control("b", True)
         aepoch = q("SELECT epoch FROM redis_async.stats('a')")
+        assert not file_probe.opened()
         assert old_file.stat().st_atime_ns == file_stamp
         old_file.write_text(
             json.dumps(
@@ -809,6 +816,8 @@ def run(
                 }
             )
         )
+        if file_probe.fd is not None:
+            assert file_probe.opened()  # The fixture writer just opened the file.
         file_stamp = arm_file_probe()
         c.execute("SELECT pg_reload_conf()")
         rotate(c, "b", {**security_b, "password": "wrong-fixture-password"})
@@ -892,6 +901,7 @@ def run(
             security_b,
         )
         assert old_file.stat().st_atime_ns == file_stamp
+        assert not file_probe.opened()
         assert all(
             password not in log.read_text(errors="replace") for password in passwords
         )
@@ -925,6 +935,8 @@ def run(
             )
         raise
     finally:
+        if file_probe:
+            file_probe.close()
         if upgrade_peer:
             upgrade_peer.close()
         if started:
