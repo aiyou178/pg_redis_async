@@ -1,5 +1,7 @@
 """R20–R21 on the harness's disposable PostgreSQL/Redis only. Not test results."""
 
+from destinations import add
+
 import concurrent.futures
 import json
 import time
@@ -8,7 +10,7 @@ from boundaries import eventually
 
 
 def fixture(c, name):
-    c.execute("SELECT redis_async.configure_target(%s,%s)", (name, name + ".invalid"))
+    add(c, name, name + ".invalid")
     c.execute(
         "SELECT redis_async.register_projector(%s,'v1','demo.item_v1(text,jsonb)')",
         (name,),
@@ -319,10 +321,7 @@ def scope_rollback(c, connect, q):
     )
     with connect(auto=False) as tx:
         for n in range(32):
-            tx.execute(
-                "SELECT redis_async.configure_target(%s,%s)",
-                (f"review_abort_{n}", f"review-abort-{n}.invalid"),
-            )
+            add(tx, f"review_abort_{n}", f"review-abort-{n}.invalid")
             tx.rollback()
             assert (
                 q(

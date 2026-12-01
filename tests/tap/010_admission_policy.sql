@@ -2,8 +2,8 @@
 -- Requirements only; execute through the disposable PostgreSQL harness.
 BEGIN;
 SELECT no_plan();
-SELECT redis_async.configure_target('admit','admit.invalid') \gset
-SELECT redis_async.configure_target('admit_other','admit-other.invalid') \gset
+SELECT redis_async.add_destination('admit','{"host":"admit.invalid","security":{"auth":"none"}}') \gset
+SELECT redis_async.add_destination('admit_other','{"host":"admit-other.invalid","security":{"auth":"none"}}') \gset
 SELECT redis_async.register_projector('admit','v1','demo.item_v1(text,jsonb)') \gset
 SELECT redis_async.configure_projector_policy('admit',ARRAY[session_user]::regrole[],ARRAY['admit','admit_other'],ARRAY['demo:']) \gset
 SELECT redis_async.activate_projector('admit','v1') \gset

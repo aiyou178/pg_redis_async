@@ -1,5 +1,7 @@
 """Never inherit a sender or revive a missing fence when identity changes."""
 
+from destinations import add
+
 import socket
 import threading
 import time
@@ -8,14 +10,23 @@ from boundaries import eventually, expect_error
 
 
 def identities(
-    c, connect, enqueue, wait, status, redis, relay, control, quiescent, put, q
+    c,
+    connect,
+    enqueue,
+    wait,
+    status,
+    redis,
+    relay,
+    control,
+    quiescent,
+    put,
+    q,
+    security_b,
 ):
     c.execute("CREATE DATABASE fixture_template")
     with connect("fixture_template") as template:
         template.execute("CREATE EXTENSION pg_redis_async")
-        template.execute(
-            "SELECT redis_async.configure_target('sample','localhost',12345,0,'disabled')"
-        )
+        add(template, "sample", "localhost", port=12345, tls_mode="disabled")
         token = template.execute(
             "SELECT redis_async.set_enabled('sample',false)::text"
         ).fetchone()[0]
@@ -63,10 +74,7 @@ def identities(
 
         thread = threading.Thread(target=stall, daemon=True)
         thread.start()
-        q(
-            "SELECT redis_async.configure_target('stall','127.0.0.1',%s,0,'verify_full')",
-            listener.getsockname()[1],
-        )
+        add(c, "stall", "127.0.0.1", port=listener.getsockname()[1])
         control("stall", True)
         assert connected.wait(5)
         n = enqueue(c, "a", "one")
@@ -92,10 +100,8 @@ def identities(
 
     # Redis loses its reserved key. Historical applied remains, new obligations cannot pass the fence.
     def create(name):
-        q(
-            "SELECT redis_async.configure_target(%s,'127.0.0.1',%s,6,'disabled',NULL,NULL,'b')",
-            name,
-            relay.port,
+        add(
+            c, name, "127.0.0.1", security_b, port=relay.port, db=6, tls_mode="disabled"
         )
         assert (
             redis(

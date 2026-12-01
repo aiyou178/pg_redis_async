@@ -2,22 +2,22 @@
 -- execution is delegated to the disposable-cluster harness.
 BEGIN;
 SELECT no_plan();
-SELECT is((SELECT schema_abi FROM redis_async.database_control),2,'worker qualification uses schema ABI');
+SELECT is((SELECT schema_abi FROM redis_async.database_control),3,'worker qualification uses schema ABI');
 SET SESSION AUTHORIZATION redis_async_sender;
-SELECT is((redis_async._settings()->>'schema_abi')::integer,2,'the restricted sender can qualify through its definer configuration API');
+SELECT is((redis_async._settings()->>'schema_abi')::integer,3,'the restricted sender can qualify through its definer configuration API');
 SELECT throws_ok($$SELECT schema_abi FROM redis_async.database_control$$,'42501',NULL,'sender qualification does not grant direct control-table access');
 RESET SESSION AUTHORIZATION;
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.receipt_terminal'::regclass),'p','terminal history uses time partitions');
 SELECT is((SELECT pg_typeof(roles)::text FROM redis_async.policy LIMIT 1),'text[]','role policies survive dumps as names');
 SELECT is((SELECT relkind::text FROM pg_class WHERE oid='redis_async.budget'::regclass),'v','budget is monitoring only, no MVCC escrow');
-SELECT redis_async.configure_target('review','UPPER.invalid') \gset
+SELECT redis_async.add_destination('review','{"host":"UPPER.invalid","security":{"auth":"none"}}') \gset
 SELECT is((SELECT server_name FROM redis_async.target WHERE name='review'),'upper.invalid','default TLS name is normalized');
 SELECT redis_async.set_target_pool('review',2,4) \gset
 SELECT ok((SELECT sealed=generation FROM redis_async.runtime WHERE target='review'),'pool change preserves an already safe seal');
-SELECT redis_async.rotate_target_security('review',NULL,NULL) \gset
+SELECT redis_async.set_destination_security('review','{"auth":"password","password":"fixture"}') \gset
 SELECT ok((SELECT sealed=generation FROM redis_async.runtime WHERE target='review'),'security rotation preserves an already safe seal');
-SELECT redis_async._secret(jsonb_build_object('t','review','g',generation,'digest','fixture')) FROM redis_async.runtime WHERE target='review' \gset
-SELECT ok((SELECT sealed=generation FROM redis_async.runtime WHERE target='review'),'credential digest change preserves a safe seal');
+SELECT redis_async.set_destination_security('review','{"auth":"none"}') \gset
+SELECT ok((SELECT sealed=generation FROM redis_async.runtime WHERE target='review'),'returning to no AUTH preserves a safe seal');
 SELECT redis_async.set_target_options('review','{"max_inflight_batches":3,"eviction_check":"best_effort","fence_mode":"auto_bootstrap_cache"}') \gset
 SELECT is((SELECT max_inflight_batches FROM redis_async.target WHERE name='review'),3,'bounded concurrency is configurable');
 SELECT throws_ok($$SELECT redis_async.set_target_options('review','{"max_inflight_batches":5}')$$,'23514',NULL,'concurrency cannot exceed physical pool size');

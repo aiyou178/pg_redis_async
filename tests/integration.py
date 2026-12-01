@@ -5,6 +5,8 @@
 # ///
 """Real PostgreSQL + two disposable Redis hosts. No connection string or existing service accepted."""
 
+from destinations import FileOpenProbe, add, rotate
+
 import argparse
 import contextlib
 import hashlib
@@ -114,7 +116,24 @@ def run(
     started = False
     net = False
     passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
-    creds = root / "credentials.json"
+    upgrade_peer = None
+    upgrade_host = None
+    # A legacy GUC may survive in the host configuration. An aged access time
+    # also detects opens for reading on the Linux relatime fixture filesystem.
+    old_file = root / "retired-credentials.json"
+    old_file.write_text(
+        json.dumps(
+            {"credentials": {"b": {"username": "default", "password": passwords[1]}}}
+        )
+    )
+    old_file.chmod(0o600)
+
+    def arm_file_probe():
+        os.utime(old_file, (946684800, old_file.stat().st_mtime))
+        return old_file.stat().st_atime_ns
+
+    file_probe = None
+    file_stamp = arm_file_probe()
 
     server_environment = os.environ.copy()
     dns_hosts = root / "dns-hosts"
@@ -174,7 +193,9 @@ def run(
                 "port": "5432",
                 "unix_socket_directories": sock,
                 "shared_preload_libraries": "pg_redis_async",
-                "pg_redis_async.credentials_file": creds,
+                "pg_redis_async.credentials_file": old_file,
+                "log_parameter_max_length": 0,
+                "log_parameter_max_length_on_error": 0,
                 "pg_redis_async.databases": "",
                 "max_prepared_transactions": "8",
                 "max_worker_processes": "8",
@@ -183,6 +204,9 @@ def run(
                 "track_commit_timestamp": "on",
             }.items():
                 conf.write(f"\n{k} = {literal(v)}\n")
+        if not upgrade_from:
+            file_probe = FileOpenProbe(old_file)
+            file_stamp = arm_file_probe()
         pgctl("start")
         started = True
         with connect("postgres") as c:
@@ -194,7 +218,33 @@ def run(
         if upgrade_from:
             from upgrade import prepare, verify
 
-            prepare(connect)
+            if not sql_only:
+                host = tag + "-upgrade"
+                cmd(
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    host,
+                    "-p",
+                    "127.0.0.1::6379",
+                    image,
+                    "redis-server",
+                    "--save",
+                    "",
+                    "--appendonly",
+                    "no",
+                    "--protected-mode",
+                    "no",
+                )
+                upgrade_host = host
+                port = int(cmd("docker", "port", host, "6379/tcp").split(":")[-1])
+                upgrade_peer = Relay(port)
+                until(
+                    lambda: cmd("docker", "exec", host, "redis-cli", "PING") == "PONG"
+                )
+
+            previous = prepare(connect, pg, sock, upgrade_peer)
             pgctl("stop")
             library = next(
                 path
@@ -204,8 +254,16 @@ def run(
             # Replace only inside the private installation, while PG is stopped.
             private_library = next((root / "installation").rglob(library.name))
             shutil.copy2(library, private_library)
+            extensions = next(
+                (root / "installation").rglob("pg_redis_async.control")
+            ).parent
+            control_file = next(package.rglob("pg_redis_async.control"))
+            for extension_file in control_file.parent.glob("pg_redis_async*"):
+                shutil.copy2(extension_file, extensions / extension_file.name)
+            file_probe = FileOpenProbe(old_file)
+            file_stamp = arm_file_probe()
             pgctl("start")
-            verify(pg, sock, connect, pgtap_sql)
+            verify(pg, sock, connect, pgtap_sql, previous, upgrade_peer)
         # The released library has its own launcher behavior. Exercise the
         # current launcher's database-free contract after the offline swap.
         launcher_startup(connect)
@@ -324,6 +382,7 @@ def run(
             tls / "ca.conf",
             "-extensions",
             "client_ext",
+            "-notext",
             "-startdate",
             "20200101000000Z",
             "-enddate",
@@ -353,21 +412,13 @@ def run(
         )
         (tls / "ca.key").unlink()
 
-        def credentials(a, b):
-            creds.write_text(
-                json.dumps(
-                    {
-                        "credentials": {
-                            "a": {"username": "default", "password": a},
-                            "b": {"username": "default", "password": b},
-                        },
-                        "cas": {"ca": (tls / "ca.crt").read_text()},
-                    }
-                )
-            )
-            creds.chmod(0o600)
-
-        credentials(*passwords)
+        security_a = {
+            "auth": "acl",
+            "username": "default",
+            "password": passwords[0],
+            "ca_certificate": (tls / "ca.crt").read_text(),
+        }
+        security_b = {"auth": "acl", "username": "default", "password": passwords[1]}
         ports = []
         for i in range(2):
             name = f"{tag}-{i}"
@@ -417,12 +468,11 @@ def run(
                 int(cmd("docker", "port", name, f"{inner}/tcp").split(":")[-1])
             )
 
-        def redis(i, *args, db=None):
+        def redis(i, *args, db=None, auth=True):
             return cmd(
                 "docker",
                 "exec",
-                "-e",
-                "REDISCLI_AUTH=" + passwords[i],
+                *(["-e", "REDISCLI_AUTH=" + passwords[i]] if auth else []),
                 hosts[i],
                 "redis-cli",
                 "--raw",
@@ -451,14 +501,16 @@ def run(
             return c.execute(sql, p or None).fetchone()[0]
 
         c.execute("CREATE EXTENSION pg_redis_async")
-        c.execute(
-            "SELECT redis_async.configure_target('a','localhost',%s,2,'verify_full','cache-a.test','ca','a')",
-            [healthy_link.port],
+        add(
+            c,
+            "a",
+            "localhost",
+            security_a,
+            port=healthy_link.port,
+            db=2,
+            tls_server_name="cache-a.test",
         )
-        c.execute(
-            "SELECT redis_async.configure_target('b','localhost',%s,3,'disabled',NULL,NULL,'b')",
-            [relay.port],
-        )
+        add(c, "b", "localhost", security_b, port=relay.port, db=3, tls_mode="disabled")
         c.execute(Path(__file__).with_name("consumer.sql").read_text())
 
         def enqueue(conn, t, k):
@@ -509,6 +561,22 @@ def run(
         put("one", "first")
         a = enqueue(c, "a", "one")
         assert wait("a", a, 50) == "timeout"
+        if not benchmark_case:
+            log_position = log.stat().st_size
+            c.execute(
+                "CREATE ROLE fixture_private_reader NOLOGIN; GRANT SELECT(material) ON redis_async.destination_security TO fixture_private_reader; GRANT fixture_private_reader TO redis_async_sender"
+            )
+            configure_allow("queue")
+            until(
+                lambda: b"database qualification failed"
+                in log.read_bytes()[log_position:]
+            )
+            assert status("a", a) == "pending"
+            assert q("SELECT worker_pid IS NULL FROM redis_async.stats('a')")
+            c.execute(
+                "REVOKE fixture_private_reader FROM redis_async_sender; DROP OWNED BY fixture_private_reader; DROP ROLE fixture_private_reader"
+            )
+            c.execute("SELECT redis_async.request_worker_start()")
         configure_allow("queue")
         initial_wait = q(
             "SELECT to_jsonb(redis_async.wait_synced(ARRAY[('a',%s)::redis_async.receipt],15000))",
@@ -590,10 +658,12 @@ def run(
         sql_faults_and_projection(
             c, connect, q, enqueue, wait, redis, control, quiescent
         )
-        managed_cache(c, q, enqueue, wait, redis, control, quiescent, creds)
+        managed_cache(c, q, enqueue, wait, redis, control, quiescent, security_b)
         projection_diagnostics(c, q, enqueue, wait, control, quiescent)
-        mutual_tls(c, q, enqueue, wait, redis, control, quiescent, creds, tls)
-        many_databases(c, connect, redis, relay)
+        mutual_tls(
+            c, connect, q, enqueue, wait, redis, control, quiescent, security_a, tls
+        )
+        many_databases(c, connect, redis, relay, security_b)
         from review_followup import run as review_followup
 
         review_followup(
@@ -606,7 +676,7 @@ def run(
             relay,
             control,
             quiescent,
-            creds,
+            security_b,
             dns_hosts,
             nss,
         )
@@ -668,12 +738,28 @@ def run(
             old = enqueue(c, "b", "one")
             assert relay.hit.wait(10)
             assert status("b", old) == "pending"
+            if fault == "late_write":
+                rotate(c, "b", {"auth": "password", "password": passwords[1]})
             put("one", fault)
             new = enqueue(c, "b", "one")
             assert wait("b", new) == "applied"
             relay.release.set()
             assert wait("b", old) == "applied"
+            if fault == "late_write":
+                assert relay.executed.wait(5)
             assert redis(1, "GET", "demo:one") == fault
+        relay.fault("late_reply")
+        delayed = enqueue(c, "b", "one")
+        assert relay.hit.wait(5)
+        rotate(c, "b", {**security_b, "password": "wrong-rotation"})
+        until(lambda: q("SELECT error_code='auth' FROM redis_async.stats('b')"))
+        relay.release.set()
+        assert wait("b", delayed, 150) == "timeout"
+        rotate(c, "b", security_b)
+        assert wait("b", delayed) == "applied"
+        put("rotation_proof", "new material")
+        assert wait("b", enqueue(c, "b", "rotation_proof")) == "applied"
+        assert redis(1, "GET", "demo:rotation_proof") == "new material"
         redis(1, "SCRIPT", "FLUSH")
         assert wait("b", enqueue(c, "b", "one")) == "applied"
         token = control("b", False)
@@ -720,16 +806,29 @@ def run(
         until(lambda: status("b", hold) == "unknown")
         control("b", True)
         aepoch = q("SELECT epoch FROM redis_async.stats('a')")
-        credentials(passwords[0], "wrong-fixture-password")
-        c.execute("SELECT redis_async.reload_credentials()")
+        assert not file_probe.opened()
+        assert old_file.stat().st_atime_ns == file_stamp
+        old_file.write_text(
+            json.dumps(
+                {
+                    "credentials": {
+                        "b": {"username": "default", "password": passwords[1]}
+                    }
+                }
+            )
+        )
+        if file_probe.fd is not None:
+            assert file_probe.opened()  # The fixture writer just opened the file.
+        file_stamp = arm_file_probe()
+        c.execute("SELECT pg_reload_conf()")
+        rotate(c, "b", {**security_b, "password": "wrong-fixture-password"})
         until(lambda: q("SELECT error_code='auth' FROM redis_async.stats('b')"))
         assert q("SELECT epoch FROM redis_async.stats('a')") == aepoch
-        credentials(*passwords)
-        c.execute("SELECT redis_async.reload_credentials()")
+        rotate(c, "b", security_b)
         b = enqueue(c, "b", "one")
         assert wait("b", b) == "applied"
         print(
-            "PASS poison/replay, retirement/expiry and targeted credential reload",
+            "PASS poison/replay, retirement/expiry and database credential rotation",
             flush=True,
         )
         stop = q("SELECT redis_async.request_worker_stop()::text")
@@ -765,11 +864,24 @@ def run(
             put,
             q,
             ports,
+            security_a,
+            security_b,
         )
         from identities import identities
 
         identities(
-            c, connect, enqueue, wait, status, redis, relay, control, quiescent, put, q
+            c,
+            connect,
+            enqueue,
+            wait,
+            status,
+            redis,
+            relay,
+            control,
+            quiescent,
+            put,
+            q,
+            security_b,
         )
         from cases import extra
 
@@ -787,6 +899,12 @@ def run(
             q,
             configure_allow,
             pgctl,
+            security_b,
+        )
+        assert old_file.stat().st_atime_ns == file_stamp
+        assert not file_probe.opened()
+        assert all(
+            password not in log.read_text(errors="replace") for password in passwords
         )
         c.close()
     except BaseException:
@@ -818,6 +936,10 @@ def run(
             )
         raise
     finally:
+        if file_probe:
+            file_probe.close()
+        if upgrade_peer:
+            upgrade_peer.close()
         if started:
             subprocess.run(
                 [pg / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"],
@@ -829,9 +951,10 @@ def run(
             relay.close()
         if healthy_link:
             healthy_link.close()
-        if hosts:
+        cleanup_hosts = hosts + ([upgrade_host] if upgrade_host else [])
+        if cleanup_hosts:
             subprocess.run(
-                ["docker", "rm", "-f", "-v", *hosts],
+                ["docker", "rm", "-f", "-v", *cleanup_hosts],
                 check=False,
                 stdout=subprocess.DEVNULL,
             )
@@ -864,7 +987,7 @@ if __name__ == "__main__":
     ap.add_argument(
         "--upgrade-from",
         type=Path,
-        help="Previous 0.0.1 package for a private offline binary/SQL upgrade test",
+        help="Released 0.0.2 package for the offline upgrade to the current destination schema",
     )
     ap.add_argument(
         "--benchmark-case", choices=["B01", "B02", "B03", "B04", "B05", "B06"]

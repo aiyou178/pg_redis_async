@@ -10,3 +10,5 @@ mod delivery;
 mod io;
 #[path = "../src/plan.rs"]
 mod plan;
+#[path = "../src/security.rs"]
+mod security;

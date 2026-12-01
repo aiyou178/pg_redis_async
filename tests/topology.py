@@ -1,5 +1,7 @@
 """Exercise database scheduling, physical standby promotion and final teardown locally."""
 
+from destinations import add
+
 import subprocess
 from pathlib import Path
 
@@ -7,7 +9,7 @@ import psycopg
 from boundaries import eventually
 
 
-def topology(fresh, connect, redis, relay, pgctl):
+def topology(fresh, connect, redis, relay, pgctl, security_b):
     def scalar(s, *p):
         return fresh.execute(s, p or None).fetchone()[0]
 
@@ -16,9 +18,14 @@ def topology(fresh, connect, redis, relay, pgctl):
         def there(s, *p):
             return clone.execute(s, p or None).fetchone()[0]
 
-        there(
-            "SELECT redis_async.configure_target('isolated','127.0.0.1',%s,7,'disabled',NULL,NULL,'b')",
-            relay.port,
+        add(
+            clone,
+            "isolated",
+            "127.0.0.1",
+            security_b,
+            port=relay.port,
+            db=7,
+            tls_mode="disabled",
         )
         assert (
             redis(

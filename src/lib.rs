@@ -10,10 +10,12 @@ use std::{
 
 mod admission;
 mod delivery;
+mod destination;
 mod io;
 mod plan;
 mod quota;
 mod receipts;
+mod security;
 mod shared;
 mod utility;
 mod worker;
@@ -21,11 +23,19 @@ pgrx::pg_module_magic!(name, version);
 pgrx::extension_sql_file!("../sql/storage.sql", name = "storage", bootstrap);
 pgrx::extension_sql_file!("../sql/config.sql", name = "config", requires = ["storage"]);
 pgrx::extension_sql_file!("../sql/api.sql", name = "api", requires = ["config"]);
-pgrx::extension_sql_file!("../sql/sender.sql", name = "sender", requires = ["api"]);
+pgrx::extension_sql_file!(
+    "../sql/destinations.sql",
+    name = "destinations",
+    requires = ["api"]
+);
+pgrx::extension_sql_file!(
+    "../sql/sender.sql",
+    name = "sender",
+    requires = ["destinations"]
+);
 pgrx::extension_sql_file!("../sql/grants.sql", name = "grants", finalize);
 
 static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
-static SECRETS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SENDER_ROLE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static CLEAN_BATCH: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static CLEAN_BUDGET: GucSetting<i32> = GucSetting::<i32>::new(50);
@@ -62,14 +72,6 @@ pub extern "C-unwind" fn _PG_init() {
         c"Comma-separated database allowlist (up to 64).",
         c"Empty disables discovery.",
         &DATABASES,
-        GucContext::Sighup,
-        GucFlags::default(),
-    );
-    GucRegistry::define_string_guc(
-        c"pg_redis_async.credentials_file",
-        c"Absolute path to private credential JSON.",
-        c"Opened by sender only.",
-        &SECRETS,
         GucContext::Sighup,
         GucFlags::default(),
     );

@@ -1,15 +1,11 @@
 //! Network-only code. No PostgreSQL API, SPI, GUC or backend-local memory here.
 use crate::plan::Wire;
+pub use crate::security::Material;
 use redis::{RedisConnectionInfo, aio::MultiplexedConnection as Conn, cmd};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::OpenOptions,
-    io::Read,
     net::{SocketAddr, ToSocketAddrs},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,13 +17,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{
-        ClientConfig, RootCertStore,
-        pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
-    },
-};
+use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
 #[derive(Clone, Deserialize)]
 pub struct Target {
     pub name: String,
@@ -36,8 +26,7 @@ pub struct Target {
     pub db: i64,
     pub tls: String,
     pub server: String,
-    pub cred: Option<String>,
-    pub ca: Option<String>,
+    pub security_configured: bool,
     pub slot: usize,
     #[serde(rename = "gen")]
     pub generation: i64,
@@ -76,7 +65,6 @@ impl Target {
             && self.db >= 0
             && matches!(self.tls.as_str(), "verify_full" | "disabled")
             && !self.server.is_empty()
-            && (self.tls != "disabled" || self.ca.is_none())
             && self.slot < 16
             && self.generation > 0
             && (0..=self.generation).contains(&self.sealed)
@@ -111,162 +99,6 @@ impl Target {
             && (1..=128).contains(&self.batch_keys)
             && self.batch_keys <= self.batch_rows
     }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    #[serde(default)]
-    credentials: BTreeMap<String, Auth>,
-    #[serde(default)]
-    cas: BTreeMap<String, String>,
-}
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Auth {
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    password: String,
-    #[serde(default)]
-    client_certificate: Option<String>,
-    #[serde(default)]
-    client_key: Option<String>,
-}
-fn wipe(v: &mut [u8]) {
-    for x in v {
-        unsafe { std::ptr::write_volatile(x, 0) }
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
-impl Drop for Auth {
-    fn drop(&mut self) {
-        unsafe {
-            wipe(self.password.as_mut_vec());
-            if let Some(k) = &mut self.client_key {
-                wipe(k.as_mut_vec());
-            }
-        }
-    }
-}
-struct SecretBytes(Vec<u8>);
-impl Drop for SecretBytes {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
-#[derive(Clone, Default)]
-pub struct Material {
-    auth: Option<Auth>,
-    pub tls: Option<Arc<ClientConfig>>,
-}
-fn file(path: Option<&str>) -> Result<File, ()> {
-    let path = Path::new(path.ok_or(())?);
-    if !path.is_absolute() {
-        return Err(());
-    }
-    // Follow mounted secret symlinks, then validate the opened inode, never the path.
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| ())?;
-    let m = f.metadata().map_err(|_| ())?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || !matches!(m.mode() & 0o777, 0o400 | 0o600)
-        || m.len() > 1024 * 1024
-    {
-        return Err(());
-    }
-    let mut v = SecretBytes(vec![]);
-    f.take(1024 * 1024 + 1)
-        .read_to_end(&mut v.0)
-        .map_err(|_| ())?;
-    if v.0.len() > 1024 * 1024 {
-        return Err(());
-    }
-    serde_json::from_slice(&v.0).map_err(|_| ())
-}
-pub fn material(t: &Target, path: Option<&str>) -> Result<(Material, String), ()> {
-    if !matches!(t.tls.as_str(), "verify_full" | "disabled") {
-        return Err(());
-    }
-    let f = if t.cred.is_some() || t.ca.is_some() {
-        Some(file(path)?)
-    } else {
-        None
-    };
-    let auth = t
-        .cred
-        .as_ref()
-        .map(|k| {
-            f.as_ref()
-                .and_then(|f| f.credentials.get(k))
-                .cloned()
-                .ok_or(())
-        })
-        .transpose()?;
-    if auth.as_ref().is_some_and(|a| {
-        (a.password.is_empty() && a.client_certificate.is_none())
-            || a.username.as_ref().is_some_and(String::is_empty)
-            || a.client_certificate.is_some() != a.client_key.is_some()
-            || (t.tls == "disabled" && a.client_certificate.is_some())
-    }) {
-        return Err(());
-    }
-    let pem =
-        t.ca.as_ref()
-            .map(|k| f.as_ref().and_then(|f| f.cas.get(k)).cloned().ok_or(()))
-            .transpose()?;
-    let mut digest = Sha256::new();
-    for value in [
-        auth.as_ref().and_then(|a| a.username.as_deref()),
-        auth.as_ref().map(|a| a.password.as_str()),
-        auth.as_ref().and_then(|a| a.client_certificate.as_deref()),
-        auth.as_ref().and_then(|a| a.client_key.as_deref()),
-        pem.as_deref(),
-    ] {
-        digest.update([value.is_some() as u8]);
-        let bytes = value.unwrap_or("").as_bytes();
-        digest.update((bytes.len() as u64).to_be_bytes());
-        digest.update(bytes);
-    }
-    let tls = if t.tls == "verify_full" {
-        let mut roots = RootCertStore::empty();
-        if let Some(p) = pem {
-            for c in CertificateDer::pem_slice_iter(p.as_bytes()) {
-                roots.add(c.map_err(|_| ())?).map_err(|_| ())?;
-            }
-        } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        let b = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ())?
-        .with_root_certificates(roots);
-        let config = if let Some(a) = &auth {
-            if let (Some(cert), Some(key)) = (&a.client_certificate, &a.client_key) {
-                let chain = CertificateDer::pem_slice_iter(cert.as_bytes())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| ())?;
-                b.with_client_auth_cert(
-                    chain,
-                    PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|_| ())?,
-                )
-                .map_err(|_| ())?
-            } else {
-                b.with_no_client_auth()
-            }
-        } else {
-            b.with_no_client_auth()
-        };
-        Some(Arc::new(config))
-    } else {
-        None
-    };
-    Ok((Material { auth, tls }, format!("{:x}", digest.finalize())))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -622,11 +454,10 @@ async fn open(m: &Manager, install: bool) -> Result<Session, Failure> {
         }
         let mut s = Session {live:m.live.clone(),id,broken:false,token:m.token.clone(),conn,driver,sha:String::new(),caps:HashSet::new()};
         if let Some(auth) = &m.material.auth
-            && !auth.password.is_empty()
         {
             let mut command = cmd("AUTH");
-            if let Some(username) = &auth.username { command.arg(username); }
-            command.arg(&auth.password).query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;
+            if let Some(username) = &auth.username { command.arg(username.as_str()); }
+            command.arg(auth.password.as_str()).query_async::<()>(&mut s.conn).await.map_err(|_|Failure::Target("auth"))?;
         }
         cmd("SELECT").arg(t.db).query_async::<()>(&mut s.conn).await.map_err(|e| match classify(&e) {
             Failure::Target("redis_uncertain") | Failure::Event(_) => Failure::Target("select_db"),
@@ -964,8 +795,7 @@ mod tests {
                 db: 0,
                 tls: "disabled".into(),
                 server: "unused.invalid".into(),
-                cred: None,
-                ca: None,
+                security_configured: true,
                 slot: 0,
                 generation: 1,
                 epoch: 1,

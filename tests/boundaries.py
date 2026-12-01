@@ -1,5 +1,7 @@
 """Real SQL privilege, MVCC, version and service-identity boundaries."""
 
+from destinations import add
+
 import concurrent.futures
 import threading
 import time
@@ -23,7 +25,20 @@ def eventually(f, seconds=15):
 
 
 def exercise(
-    c, connect, enqueue, wait, status, redis, relay, control, quiescent, put, q, ports
+    c,
+    connect,
+    enqueue,
+    wait,
+    status,
+    redis,
+    relay,
+    control,
+    quiescent,
+    put,
+    q,
+    ports,
+    security_a,
+    security_b,
 ):
     c.execute("""CREATE FUNCTION demo.changed() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$BEGIN
     PERFORM redis_async.enqueue('a','item',NEW.k); PERFORM redis_async.enqueue('b','item',NEW.k); RETURN NEW; END$$;
@@ -158,14 +173,18 @@ def exercise(
         wait("a", n) == "applied"
         and redis(0, "JSON.GET", "demo:partial2") == '{"fixed":true}'
     )
-    for target, port, db, mode, server, ca, cred, expected in [
-        ("wrongtls", ports[0], 5, "verify_full", "wrong.test", "ca", "a", "tls_verify"),
-        ("wrongdb", relay.port, 100, "disabled", None, None, "b", "select_db"),
+    for target, port, db, security, settings, expected in [
+        (
+            "wrongtls",
+            ports[0],
+            5,
+            security_a,
+            {"tls_server_name": "wrong.test"},
+            "tls_verify",
+        ),
+        ("wrongdb", relay.port, 100, security_b, {"tls_mode": "disabled"}, "select_db"),
     ]:
-        c.execute(
-            "SELECT redis_async.configure_target(%s,'127.0.0.1',%s,%s,%s,%s,%s,%s)",
-            (target, port, db, mode, server, ca, cred),
-        )
+        add(c, target, "127.0.0.1", security, port=port, db=db, **settings)
         control(target, True)
         eventually(
             lambda target=target, expected=expected: (

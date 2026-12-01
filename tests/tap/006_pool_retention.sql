@@ -1,6 +1,6 @@
 BEGIN;
 SELECT plan(42);
-SELECT redis_async.configure_target('pool_test','pool.invalid') \gset
+SELECT redis_async.add_destination('pool_test','{"host":"pool.invalid","security":{"auth":"none"}}') \gset
 SELECT is((SELECT min_pool_size FROM redis_async.target WHERE name='pool_test'),1,'minimum idle pool defaults to one');
 SELECT is((SELECT max_pool_size FROM redis_async.target WHERE name='pool_test'),1,'maximum physical pool defaults to one');
 SELECT redis_async.set_target_pool('pool_test',2,3) \gset

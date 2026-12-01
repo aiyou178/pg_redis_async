@@ -1,55 +1,5 @@
 SET LOCAL search_path = pg_catalog, redis_async, pg_temp;
 
-CREATE FUNCTION redis_async.configure_target (name text, redis_host text, redis_port int DEFAULT 6379, redis_db int DEFAULT 0, tls_mode text DEFAULT 'verify_full', tls_server_name text DEFAULT NULL, ca_ref text DEFAULT NULL, credentials_ref text DEFAULT NULL)
-  RETURNS void
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-#variable_conflict use_column
-DECLARE
-  t redis_async.target;
-BEGIN
-  PERFORM
-    _track ('@control', 0);
-  PERFORM
-  FROM
-    database_control
-  FOR UPDATE;
-  SELECT
-    *
-  INTO
-    t
-  FROM
-    target a
-  WHERE
-    a.name = $1;
-  IF FOUND THEN
-    IF t.retired OR ROW (t.host,
-      t.port,
-      t.db,
-      t.tls,
-      t.server_name,
-      t.ca,
-      t.cred) IS DISTINCT FROM ROW (lower($2),
-    $3,
-    $4,
-    $5,
-    coalesce($6, lower($2)),
-    $7,
-    $8) THEN
-      RAISE EXCEPTION 'target name already bound; use rotation or a new target';
-    END IF;
-    RETURN;
-  END IF;
-  PERFORM _quota_init();
-  INSERT INTO target (name, host, port, db, tls, server_name, ca, cred)
-    VALUES ($1, lower($2), $3, $4, $5, coalesce($6, lower($2)), $7, $8);
-  PERFORM _quota_scope_created($1);
-  PERFORM _quota_init($1);
-END
-$$;
-
 CREATE FUNCTION redis_async._control(t text,a text) RETURNS redis_async.control_token LANGUAGE plpgsql SET search_path=pg_catalog,redis_async,pg_temp AS $$
 #variable_conflict use_column
 DECLARE d database_control; g bigint; offline boolean;
@@ -60,10 +10,14 @@ BEGIN
  IF t IS NULL THEN
   IF a='enable' AND d.desired='stopped' THEN RAISE EXCEPTION 'use request_worker_start';END IF;
   UPDATE database_control SET desired=CASE a WHEN 'stop' THEN 'stopped' WHEN 'pause' THEN 'paused' ELSE 'active' END,generation=generation+1 RETURNING generation INTO g;
-  UPDATE runtime SET sealed=CASE WHEN a IN ('stop','pause') AND writer_epoch=sealed_epoch AND (sealed=generation OR offline) THEN generation+1 ELSE sealed END,generation=generation+1,retry_at=NULL WHERE slot IS NOT NULL;
+  UPDATE runtime SET sealed=CASE WHEN a IN ('stop','pause') AND writer_epoch<=sealed_epoch AND (sealed=generation OR offline) THEN generation+1 ELSE sealed END,generation=generation+1,retry_at=NULL WHERE slot IS NOT NULL;
   IF a IN ('stop','pause') AND NOT EXISTS(SELECT FROM runtime WHERE sealed<>generation) THEN UPDATE database_control SET sealed=g;END IF;
  ELSE
-  UPDATE runtime SET sealed=CASE WHEN a<>'enable' AND writer_epoch=sealed_epoch AND (sealed=generation OR offline) AND (NOT enabled OR a='pause') THEN generation+1 ELSE sealed END, enabled=CASE a WHEN 'enable' THEN true WHEN 'pause' THEN false ELSE enabled END,generation=generation+1,retry_at=NULL WHERE target=t AND slot IS NOT NULL RETURNING generation INTO g;
+  IF a='enable' AND EXISTS(SELECT FROM target WHERE name=t AND NOT retired)
+     AND NOT EXISTS(SELECT FROM destination_security s WHERE s.target=t) THEN
+    RAISE EXCEPTION 'credentials' USING ERRCODE='55000';
+  END IF;
+  UPDATE runtime SET sealed=CASE WHEN a<>'enable' AND writer_epoch<=sealed_epoch AND (sealed=generation OR offline) AND (NOT enabled OR a='pause') THEN generation+1 ELSE sealed END, enabled=CASE a WHEN 'enable' THEN true WHEN 'pause' THEN false ELSE enabled END,generation=generation+1,retry_at=NULL WHERE target=t AND slot IS NOT NULL RETURNING generation INTO g;
   IF NOT FOUND THEN RAISE EXCEPTION 'unknown or retired target';END IF;
  END IF;
  RETURN ROW(d.instance,_database_oid(),t,g,a)::control_token;
@@ -118,55 +72,6 @@ CREATE FUNCTION redis_async.request_worker_stop ()
   AS $$
   SELECT
     _control (NULL, 'stop')
-$$;
-
-CREATE FUNCTION redis_async.rotate_target_security (target text, credentials_ref text, ca_ref text)
-  RETURNS redis_async.control_token
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-#variable_conflict use_column
-DECLARE
-  c control_token;
-BEGIN
-  IF $1 IS NULL THEN
-    RAISE EXCEPTION 'target required';
-  END IF;
-  c := _control ($1, 'rotate');
-  UPDATE
-    target t
-  SET
-    cred = $2,
-    ca = $3
-  WHERE
-    t.name = $1;
-  RETURN c;
-END
-$$;
-
-CREATE FUNCTION redis_async.reload_credentials ()
-  RETURNS bigint
-  LANGUAGE plpgsql
-  SECURITY DEFINER
-  SET search_path = pg_catalog, redis_async, pg_temp
-  AS $$
-#variable_conflict use_column
-DECLARE
-  g bigint;
-BEGIN
-  PERFORM
-    _track ('@control', 0);
-  UPDATE
-    database_control
-  SET
-    reload_generation = reload_generation + 1
-  RETURNING
-    reload_generation
-  INTO
-    g;
-  RETURN g;
-END
 $$;
 
 -- Pool bounds are mutable settings, separate from immutable endpoint identity.

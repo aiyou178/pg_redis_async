@@ -170,7 +170,7 @@ class Relay:
                     if mode in ("late_write", "late_install"):
                         held_executed.set()
                         self.executed.set()
-                    if mode in ("lost_reply", "lost_install"):
+                    if mode in ("lost_reply", "lost_install", "late_reply"):
                         self.hit.set()
                     await replies.put(
                         (self.loop.time() + self.delay, reply, mode, message)
@@ -180,10 +180,11 @@ class Relay:
                 while True:
                     due, reply, mode, message = await replies.get()
                     await asyncio.sleep(max(0, due - self.loop.time()))
-                    if mode in ("lost_reply", "lost_install"):
+                    if mode in ("lost_reply", "lost_install", "late_reply"):
                         while not self.release.is_set():
                             await asyncio.sleep(0.002)
-                        return
+                        if mode != "late_reply":
+                            return
                     outgoing.write(reply)
                     await outgoing.drain()
                     if message is not None:
