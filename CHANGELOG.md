@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.3 — Unreleased
+## 0.0.3 — 2026-12-01
 
 - Register each Redis destination in its business database with `add_destination` and rotate its security with `set_destination_security`. Each destination independently supports ACL, password-only or no Redis AUTH, with optional verified TLS and client certificates.
 - Preserve explicit no-AUTH on upgrade and logical restore. Destinations that need a password or private TLS material stay disabled until provisioned. The ABI 3 upgrade removes the credential file and its SQL interfaces.
